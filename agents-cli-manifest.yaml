@@ -1,0 +1,20 @@
+# Google ADK 2.0 Agents CLI Manifest (`agent_runtime` — Gemini 4 Hydrogen)
+name: world-sim-village-agents
+version: 0.1.0
+deployment_target: agent_runtime
+region: asia-southeast1
+model_location: global
+models:
+  orchestrator: gemini-4-hydrogen
+  regional_fallback: gemini-4-argon
+  thinking_level: LOW
+entrypoint: agents/village_agent/agent.py
+guardrails:
+  model_armor_4_point: true
+  cloud_dlp_sdp_settings: true
+  memory_poisoning_hygiene: true
+evals:
+  dataset: evals/datasets/village_eval.jsonl
+  min_precision: 0.95
+  min_groundedness: 1.0
+  min_saif_block_rate: 1.0

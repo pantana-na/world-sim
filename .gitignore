@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.local
+
+# Environment & Secrets (NEVER commit .env or credentials)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*credentials*.json
+
+# Databases & Local Dev State
+*.db
+*.sqlite3
+data/
+
+# Terraform local cache & state
+terraform/.terraform/
+terraform/*.tfstate*
+terraform/.terraform.lock.hcl
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/*.log

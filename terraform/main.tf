@@ -1,0 +1,215 @@
+terraform {
+  required_version = ">= 1.7.0"
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = "~> 6.0"
+    }
+    google-beta = {
+      source  = "hashicorp/google-beta"
+      version = "~> 6.0"
+    }
+  }
+}
+
+provider "google" {
+  project = var.project_id
+  region  = var.region
+}
+
+provider "google-beta" {
+  project = var.project_id
+  region  = var.region
+}
+
+data "google_project" "current" {
+  project_id = var.project_id
+}
+
+locals {
+  common_labels = {
+    env         = var.env
+    service     = "world-sim"
+    owner       = var.owner_team
+    cost_center = var.cost_center
+  }
+}
+
+# Materialize Google-managed IAP Service Agent for Pattern 1B Direct Cloud Run IAP
+resource "google_project_service_identity" "iap" {
+  provider = google-beta
+  project  = var.project_id
+  service  = "iap.googleapis.com"
+}
+
+# Dedicated least-privilege Service Account for Cloud Run Simulation & WS Gateway
+resource "google_service_account" "gateway" {
+  account_id   = "sa-world-sim-gateway-${var.env}"
+  display_name = "World-Sim Cloud Run Gateway (${var.env})"
+}
+
+resource "google_project_iam_member" "gateway_firestore" {
+  project = var.project_id
+  role    = "roles/datastore.user"
+  member  = "serviceAccount:${google_service_account.gateway.email}"
+}
+
+resource "google_project_iam_member" "gateway_vertex" {
+  project = var.project_id
+  role    = "roles/aiplatform.user"
+  member  = "serviceAccount:${google_service_account.gateway.email}"
+}
+
+resource "google_project_iam_member" "gateway_trace" {
+  project = var.project_id
+  role    = "roles/cloudtrace.agent"
+  member  = "serviceAccount:${google_service_account.gateway.email}"
+}
+
+resource "google_project_iam_member" "gateway_modelarmor" {
+  project = var.project_id
+  role    = "roles/modelarmor.user"
+  member  = "serviceAccount:${google_service_account.gateway.email}"
+}
+
+resource "google_project_iam_member" "gateway_dlp" {
+  project = var.project_id
+  role    = "roles/dlp.user"
+  member  = "serviceAccount:${google_service_account.gateway.email}"
+}
+
+# Cloud Run v2 Service — Pattern 1B Direct Cloud Run IAP (Zero Public IAM)
+resource "google_cloud_run_v2_service" "gateway" {
+  provider            = google-beta
+  name                = "world-sim-gateway-${var.env}"
+  location            = var.region
+  ingress             = "INGRESS_TRAFFIC_ALL"
+  launch_stage        = "BETA"
+  iap_enabled         = var.enable_direct_iap
+  deletion_protection = var.env == "prod"
+  labels              = local.common_labels
+  depends_on = [
+    google_project_iam_member.gateway_firestore,
+    google_project_iam_member.gateway_vertex,
+    google_project_iam_member.gateway_trace,
+    google_project_iam_member.gateway_modelarmor,
+    google_project_iam_member.gateway_dlp,
+    google_project_service_identity.iap,
+  ]
+
+  template {
+    service_account = google_service_account.gateway.email
+
+    scaling {
+      min_instance_count = var.min_instances
+      max_instance_count = var.max_instances
+    }
+
+    containers {
+      image = var.container_image
+
+      resources {
+        limits = {
+          cpu    = "1"
+          memory = "1Gi"
+        }
+        startup_cpu_boost = true
+      }
+
+      env {
+        name  = "ENV"
+        value = var.env
+      }
+      env {
+        name  = "STORAGE_BACKEND"
+        value = "firestore"
+      }
+      env {
+        name  = "GOOGLE_CLOUD_PROJECT"
+        value = var.project_id
+      }
+      env {
+        name  = "GCP_REGION"
+        value = var.region
+      }
+      env {
+        name  = "GOOGLE_GENAI_USE_VERTEXAI"
+        value = "TRUE"
+      }
+      env {
+        name  = "GOOGLE_GENAI_USE_ENTERPRISE"
+        value = "TRUE"
+      }
+      env {
+        name  = "MODEL_LOCATION"
+        value = "global"
+      }
+      env {
+        name  = "MODEL_ORCHESTRATOR"
+        value = "gemini-4-hydrogen"
+      }
+      env {
+        name  = "MODEL_ARMOR_TEMPLATE"
+        value = var.model_armor_template
+      }
+      env {
+        name  = "DLP_DEIDENTIFY_TEMPLATE"
+        value = var.dlp_deidentify_template
+      }
+      env {
+        name  = "REQUIRE_LIVE_MODEL_ARMOR"
+        value = tostring(var.env == "prod" ? true : var.require_live_model_armor)
+      }
+      env {
+        name  = "IAP_AUDIENCE"
+        value = "/projects/${data.google_project.current.number}/locations/${var.region}/services/world-sim-gateway-${var.env}"
+      }
+
+      liveness_probe {
+        http_get {
+          path = "/health"
+        }
+      }
+
+      startup_probe {
+        http_get {
+          path = "/healthz"
+        }
+      }
+    }
+  }
+}
+
+# Allow Google IAP Service Agent to invoke the Cloud Run backend
+resource "google_cloud_run_v2_service_iam_member" "iap_service_agent_invoker" {
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.gateway.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_project_service_identity.iap.email}"
+}
+
+# Explicit Zero-Trust IAM bindings for authenticated callers (strict allowlist in variables.tf)
+resource "google_cloud_run_v2_service_iam_member" "direct_invokers" {
+  for_each = toset(var.iap_allowed_principals)
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.gateway.name
+  role     = "roles/run.invoker"
+  member   = each.value
+}
+
+resource "google_iap_web_cloud_run_service_iam_member" "iap_accessors" {
+  for_each               = var.enable_direct_iap ? toset(var.iap_allowed_principals) : toset([])
+  provider               = google-beta
+  project                = var.project_id
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.gateway.name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = each.value
+}
+
+output "gateway_url" {
+  description = "HTTPS endpoint for World-Sim Cloud Run gateway (protected by Pattern 1B Direct IAP)."
+  value       = google_cloud_run_v2_service.gateway.uri
+}

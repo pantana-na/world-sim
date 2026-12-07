@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>World-Sim — 2D AI Village Simulation Architecture</title>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background: #020617;
+      color: #fff;
+      font-family: 'JetBrains Mono', monospace;
+      min-height: 100vh;
+      padding: 2rem;
+    }
+
+    .container {
+      margin: 0 auto;
+      max-width: 1240px;
+    }
+
+    .header {
+      margin-bottom: 1.75rem;
+    }
+
+    .header-row {
+      align-items: center;
+      display: flex;
+      gap: 1rem;
+      margin-bottom: 0.5rem;
+    }
+
+    .pulse-dot {
+      animation: pulse 2s infinite;
+      background: #22d3ee;
+      border-radius: 50%;
+      height: 12px;
+      width: 12px;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.45; }
+    }
+
+    h1 {
+      font-size: 1.45rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+    }
+
+    .subtitle {
+      color: #94a3b8;
+      font-size: 0.85rem;
+      margin-left: 1.75rem;
+    }
+
+    .diagram-container {
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid #1e293b;
+      border-radius: 1rem;
+      overflow-x: auto;
+      padding: 1.5rem;
+    }
+
+    svg {
+      display: block;
+      min-width: 1020px;
+      width: 100%;
+    }
+
+    .cards {
+      display: grid;
+      gap: 1rem;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      margin-top: 1.75rem;
+    }
+
+    .card {
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid #1e293b;
+      border-radius: 0.75rem;
+      padding: 1.25rem;
+    }
+
+    .card-header {
+      align-items: center;
+      display: flex;
+      gap: 0.5rem;
+      margin-bottom: 0.75rem;
+    }
+
+    .card-dot {
+      border-radius: 50%;
+      height: 8px;
+      width: 8px;
+    }
+
+    .card-dot.cyan { background: #22d3ee; }
+    .card-dot.emerald { background: #34d399; }
+    .card-dot.violet { background: #a78bfa; }
+    .card-dot.amber { background: #fbbf24; }
+    .card-dot.rose { background: #fb7185; }
+
+    .card h3 {
+      font-size: 0.875rem;
+      font-weight: 600;
+    }
+
+    .card ul {
+      color: #94a3b8;
+      font-size: 0.75rem;
+      line-height: 1.55;
+      list-style: none;
+    }
+
+    .card li {
+      margin-bottom: 0.375rem;
+    }
+
+    .footer {
+      color: #475569;
+      font-size: 0.75rem;
+      margin-top: 1.5rem;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- Header -->
+    <div class="header">
+      <div class="header-row">
+        <div class="pulse-dot"></div>
+        <h1>World-Sim — 2D AI Village Life Simulation Architecture</h1>
+      </div>
+      <p class="subtitle">Phaser 3 + React/Vite • Dual-Runtime (Cloud Run + Vertex AI agent_runtime / Gemini 4 Hydrogen) • Pattern 1B IAP • WAF &amp; SAIF 2.0</p>
+    </div>
+
+    <!-- Main SVG Diagram -->
+    <div class="diagram-container">
+      <svg viewBox="0 0 1120 820" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arrow-cyan" markerWidth="9" markerHeight="6" refX="8" refY="3" orient="auto">
+            <polygon points="0 0, 9 3, 0 6" fill="#22d3ee" />
+          </marker>
+          <marker id="arrow-emerald" markerWidth="9" markerHeight="6" refX="8" refY="3" orient="auto">
+            <polygon points="0 0, 9 3, 0 6" fill="#34d399" />
+          </marker>
+          <marker id="arrow-amber" markerWidth="9" markerHeight="6" refX="8" refY="3" orient="auto">
+            <polygon points="0 0, 9 3, 0 6" fill="#fbbf24" />
+          </marker>
+          <marker id="arrow-violet" markerWidth="9" markerHeight="6" refX="8" refY="3" orient="auto">
+            <polygon points="0 0, 9 3, 0 6" fill="#a78bfa" />
+          </marker>
+          <marker id="arrow-rose" markerWidth="9" markerHeight="6" refX="8" refY="3" orient="auto">
+            <polygon points="0 0, 9 3, 0 6" fill="#fb7185" />
+          </marker>
+          <marker id="arrow-orange" markerWidth="9" markerHeight="6" refX="8" refY="3" orient="auto">
+            <polygon points="0 0, 9 3, 0 6" fill="#fb923c" />
+          </marker>
+          <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+            <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5" />
+          </pattern>
+        </defs>
+
+        <!-- Background Grid -->
+        <rect width="100%" height="100%" fill="url(#grid)" />
+
+        <!-- =================================================================
+             BOUNDARY CONTAINERS (Drawn before arrows/boxes)
+             ================================================================= -->
+        <!-- Outer GCP Region Co-Location Boundary (asia-southeast1) -->
+        <rect x="235" y="24" width="862" height="656" rx="14" fill="rgba(15, 23, 42, 0.35)" stroke="#475569" stroke-width="1.2" stroke-dasharray="10,5" />
+        <text x="250" y="44" fill="#94a3b8" font-size="10" font-weight="600">Google Cloud Region: asia-southeast1 (Co-Located Data, Compute &amp; AI Plane — WAF-05)</text>
+
+        <!-- Cloud Run Boundary -->
+        <rect x="255" y="60" width="320" height="436" rx="10" fill="rgba(6, 78, 59, 0.08)" stroke="#34d399" stroke-width="1.2" stroke-dasharray="6,4" />
+        <text x="268" y="79" fill="#34d399" font-size="10" font-weight="600">Google Cloud Run (cloud_run)</text>
+
+        <!-- Vertex AI Agent Runtime Boundary -->
+        <rect x="615" y="60" width="462" height="436" rx="12" fill="rgba(251, 191, 36, 0.06)" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="8,4" />
+        <text x="628" y="79" fill="#fbbf24" font-size="10" font-weight="600">Vertex AI Agent Platform (agent_runtime • ADK 2.0)</text>
+
+        <!-- =================================================================
+             ARROWS & DATA FLOWS (Early Z-Order, behind component boxes)
+             ================================================================= -->
+        <!-- Browser -> Pattern 1B IAP Edge -->
+        <line x1="112" y1="240" x2="112" y2="180" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arrow-rose)" />
+        <text x="120" y="214" fill="#fb7185" font-size="8">Google Auth</text>
+
+        <!-- Pattern 1B IAP -> Cloud Run SPA + WS Gateway -->
+        <line x1="199" y1="138" x2="273" y2="138" stroke="#fb7185" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#arrow-rose)" />
+        <text x="236" y="128" fill="#fb7185" font-size="8" text-anchor="middle">IAP JWT</text>
+
+        <!-- Browser <-> Cloud Run Gateway (WSS/HTTPS via IAP) -->
+        <path d="M 199 285 L 222 285 L 222 158 L 273 158" fill="none" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#arrow-cyan)" />
+        <text x="208" y="302" fill="#22d3ee" font-size="8" text-anchor="end">HTTPS / WSS</text>
+
+        <!-- Gateway <-> Deterministic Sim Engine -->
+        <line x1="415" y1="185" x2="415" y2="225" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrow-emerald)" />
+        <text x="424" y="210" fill="#94a3b8" font-size="8">WS Deltas &amp; Chat</text>
+
+        <!-- Sim Engine <-> Dialogue Dispatcher -->
+        <line x1="415" y1="332" x2="415" y2="372" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrow-emerald)" />
+        <text x="424" y="357" fill="#94a3b8" font-size="8">Proximity / Schedule</text>
+
+        <!-- Dispatcher -> 4-Point Model Armor + Cloud DLP (OIDC + User Auth) -->
+        <path d="M 555 418 L 594 418 L 594 136 L 633 136" fill="none" stroke="#fb7185" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#arrow-rose)" />
+        <text x="594" y="276" fill="#fb7185" font-size="8" text-anchor="middle" transform="rotate(-90 594 276)">OIDC + User Auth (SAIF)</text>
+
+        <!-- 4-Point Guard <-> ADK Village Orchestrator -->
+        <line x1="846" y1="170" x2="846" y2="208" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrow-rose)" />
+        <text x="855" y="193" fill="#fb7185" font-size="8">PIJ + DLP Guard</text>
+
+        <!-- Orchestrator -> 3 Villager Subagents -->
+        <line x1="740" y1="286" x2="700" y2="322" stroke="#fbbf24" stroke-width="1.4" marker-end="url(#arrow-amber)" />
+        <line x1="846" y1="286" x2="846" y2="322" stroke="#fbbf24" stroke-width="1.4" marker-end="url(#arrow-amber)" />
+        <line x1="952" y1="286" x2="992" y2="322" stroke="#fbbf24" stroke-width="1.4" marker-end="url(#arrow-amber)" />
+
+        <!-- Subagents -> Managed Sessions / Memory Bank -->
+        <line x1="700" y1="398" x2="700" y2="424" stroke="#fbbf24" stroke-width="1.3" marker-end="url(#arrow-amber)" />
+        <line x1="846" y1="398" x2="846" y2="424" stroke="#fbbf24" stroke-width="1.3" marker-end="url(#arrow-amber)" />
+        <line x1="992" y1="398" x2="992" y2="424" stroke="#fbbf24" stroke-width="1.3" marker-end="url(#arrow-amber)" />
+
+        <!-- Cloud Run -> Firestore -->
+        <line x1="380" y1="468" x2="380" y2="532" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrow-violet)" />
+        <text x="388" y="514" fill="#a78bfa" font-size="8">Snapshots &amp; Logs</text>
+
+        <!-- Agent Runtime -> Firestore (Vector Memory) -->
+        <path d="M 700 478 L 700 512 L 460 512 L 460 532" fill="none" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrow-violet)" />
+        <text x="580" y="507" fill="#a78bfa" font-size="8" text-anchor="middle">Episodic Vector Memory</text>
+
+        <!-- Cloud Run + Agent Runtime -> Observability -->
+        <line x1="510" y1="468" x2="620" y2="532" stroke="#fb923c" stroke-width="1.2" stroke-dasharray="4,4" marker-end="url(#arrow-orange)" />
+        <line x1="780" y1="478" x2="710" y2="532" stroke="#fb923c" stroke-width="1.2" stroke-dasharray="4,4" marker-end="url(#arrow-orange)" />
+
+        <!-- CI/CD -> Cloud Run & Agent Runtime -->
+        <line x1="948" y1="534" x2="948" y2="498" stroke="#fb923c" stroke-width="1.3" stroke-dasharray="4,4" marker-end="url(#arrow-orange)" />
+        <text x="956" y="518" fill="#fb923c" font-size="8">SLSA L3 Deploy</text>
+
+        <!-- =================================================================
+             COMPONENT BOXES (Double-Rect Masking: #0f172a opaque + styled fill)
+             ================================================================= -->
+
+        <!-- Pattern 1B Direct Cloud Run IAP -->
+        <rect x="24" y="96" width="175" height="82" rx="6" fill="#0f172a" />
+        <rect x="24" y="96" width="175" height="82" rx="6" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.5" />
+        <text x="112" y="118" fill="#fff" font-size="11" font-weight="600" text-anchor="middle">Direct Cloud Run IAP</text>
+        <text x="112" y="135" fill="#fda4af" font-size="8.5" text-anchor="middle">Pattern 1B (--iap)</text>
+        <text x="112" y="150" fill="#94a3b8" font-size="8" text-anchor="middle">• --no-allow-unauthenticated</text>
+        <text x="112" y="164" fill="#94a3b8" font-size="8" text-anchor="middle">• Strict Private IAM (WAF-02)</text>
+
+        <!-- Player Browser Client -->
+        <rect x="24" y="240" width="175" height="118" rx="6" fill="#0f172a" />
+        <rect x="24" y="240" width="175" height="118" rx="6" fill="rgba(8, 51, 68, 0.45)" stroke="#22d3ee" stroke-width="1.5" />
+        <text x="112" y="262" fill="#fff" font-size="11.5" font-weight="600" text-anchor="middle">Player Browser SPA</text>
+        <text x="112" y="279" fill="#67e8f9" font-size="8.5" text-anchor="middle">Phaser 3 + React/Vite/TS</text>
+        <text x="112" y="297" fill="#94a3b8" font-size="8" text-anchor="middle">• Tiled 2D Village Map</text>
+        <text x="112" y="311" fill="#94a3b8" font-size="8" text-anchor="middle">• Sprites &amp; Speech Bubbles</text>
+        <text x="112" y="325" fill="#94a3b8" font-size="8" text-anchor="middle">• Villager Inspector &amp; Chat</text>
+        <text x="112" y="344" fill="#22d3ee" font-size="7.5" text-anchor="middle">Zero Client Model Keys</text>
+
+        <!-- Cloud Run 1: SPA & WebSocket Gateway -->
+        <rect x="275" y="100" width="280" height="84" rx="6" fill="#0f172a" />
+        <rect x="275" y="100" width="280" height="84" rx="6" fill="rgba(8, 51, 68, 0.42)" stroke="#22d3ee" stroke-width="1.5" />
+        <text x="415" y="121" fill="#fff" font-size="11.5" font-weight="600" text-anchor="middle">SPA + WebSocket Gateway</text>
+        <text x="415" y="137" fill="#67e8f9" font-size="8.5" text-anchor="middle">FastAPI • Static Bundle • WSS / SSE</text>
+        <text x="415" y="154" fill="#94a3b8" font-size="8" text-anchor="middle">• Verify x-goog-iap-jwt-assertion</text>
+        <text x="415" y="168" fill="#94a3b8" font-size="8" text-anchor="middle">• Dual /health &amp; /healthz • Scale-to-Zero</text>
+
+        <!-- Cloud Run 2: Deterministic Village Sim Engine -->
+        <rect x="275" y="227" width="280" height="104" rx="6" fill="#0f172a" />
+        <rect x="275" y="227" width="280" height="104" rx="6" fill="rgba(6, 78, 59, 0.42)" stroke="#34d399" stroke-width="1.5" />
+        <text x="415" y="248" fill="#fff" font-size="11.5" font-weight="600" text-anchor="middle">Deterministic Village Sim Engine</text>
+        <text x="415" y="264" fill="#6ee7b7" font-size="8.5" text-anchor="middle">World Clock • A* Pathfinding • State Machine</text>
+        <text x="415" y="282" fill="#94a3b8" font-size="8" text-anchor="middle">• Daily Routines (Work, Eat, Social, Sleep)</text>
+        <text x="415" y="296" fill="#94a3b8" font-size="8" text-anchor="middle">• Spatial Proximity Detection &amp; Collisions</text>
+        <text x="415" y="314" fill="#34d399" font-size="7.5" text-anchor="middle">WAF-03: Never Stalls on LLM Latency</text>
+
+        <!-- Cloud Run 3: Dialogue & Event Dispatcher -->
+        <rect x="275" y="374" width="280" height="94" rx="6" fill="#0f172a" />
+        <rect x="275" y="374" width="280" height="94" rx="6" fill="rgba(6, 78, 59, 0.42)" stroke="#34d399" stroke-width="1.5" />
+        <text x="415" y="395" fill="#fff" font-size="11.5" font-weight="600" text-anchor="middle">Dialogue &amp; Budget Dispatcher</text>
+        <text x="415" y="411" fill="#6ee7b7" font-size="8.5" text-anchor="middle">Circuit Breaker • Cooldowns • Rate Limits</text>
+        <text x="415" y="428" fill="#94a3b8" font-size="8" text-anchor="middle">• NPC-to-NPC &amp; Player-to-NPC Turn Cap</text>
+        <text x="415" y="442" fill="#94a3b8" font-size="8" text-anchor="middle">• SAIF-DMS Token/Concurrency Ceilings</text>
+        <text x="415" y="456" fill="#94a3b8" font-size="8" text-anchor="middle">• Transparent DEGRADED Fallback Status</text>
+
+        <!-- Agent Runtime 1: 4-Point Model Armor + Cloud DLP -->
+        <rect x="635" y="100" width="422" height="70" rx="6" fill="#0f172a" />
+        <rect x="635" y="100" width="422" height="70" rx="6" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.5" />
+        <text x="846" y="121" fill="#fff" font-size="11.5" font-weight="600" text-anchor="middle">4-Point Model Armor + Cloud DLP (sdpSettings)</text>
+        <text x="846" y="138" fill="#fda4af" font-size="8" text-anchor="middle">before_agent / before_model (Direct PIJ + PII Tokenization)</text>
+        <text x="846" y="153" fill="#94a3b8" font-size="8" text-anchor="middle">after_tool (Indirect PIJ / Memory Poisoning) • after_model (Output Scrub)</text>
+
+        <!-- Agent Runtime 2: ADK Village Orchestrator -->
+        <rect x="635" y="210" width="422" height="76" rx="6" fill="#0f172a" />
+        <rect x="635" y="210" width="422" height="76" rx="6" fill="rgba(120, 53, 15, 0.38)" stroke="#fbbf24" stroke-width="1.5" />
+        <text x="846" y="231" fill="#fff" font-size="11.5" font-weight="600" text-anchor="middle">ADK 2.0 Village Cognitive Orchestrator</text>
+        <text x="846" y="248" fill="#fde68a" font-size="8.5" text-anchor="middle">Model: gemini-4-hydrogen • Vertex AI Context Caching</text>
+        <text x="846" y="265" fill="#94a3b8" font-size="8" text-anchor="middle">Hard Step/Token Budgets (SAIF-DMS) • Read-Only World Tools (SAIF-RAC)</text>
+
+        <!-- Agent Runtime 3a: Daily Planner Subagent -->
+        <rect x="635" y="324" width="130" height="74" rx="6" fill="#0f172a" />
+        <rect x="635" y="324" width="130" height="74" rx="6" fill="rgba(120, 53, 15, 0.35)" stroke="#fbbf24" stroke-width="1.5" />
+        <text x="700" y="346" fill="#fff" font-size="10.5" font-weight="600" text-anchor="middle">Daily Planner</text>
+        <text x="700" y="362" fill="#fde68a" font-size="8" text-anchor="middle">Time-Blocked Plans</text>
+        <text x="700" y="378" fill="#94a3b8" font-size="7.5" text-anchor="middle">Persona + Goals</text>
+
+        <!-- Agent Runtime 3b: Dialogue Subagent -->
+        <rect x="781" y="324" width="130" height="74" rx="6" fill="#0f172a" />
+        <rect x="781" y="324" width="130" height="74" rx="6" fill="rgba(120, 53, 15, 0.35)" stroke="#fbbf24" stroke-width="1.5" />
+        <text x="846" y="346" fill="#fff" font-size="10.5" font-weight="600" text-anchor="middle">Dialogue Agent</text>
+        <text x="846" y="362" fill="#fde68a" font-size="8" text-anchor="middle">Natural Multi-Turn</text>
+        <text x="846" y="378" fill="#94a3b8" font-size="7.5" text-anchor="middle">NPC-NPC &amp; Player</text>
+
+        <!-- Agent Runtime 3c: Memory & Reflector Subagent -->
+        <rect x="927" y="324" width="130" height="74" rx="6" fill="#0f172a" />
+        <rect x="927" y="324" width="130" height="74" rx="6" fill="rgba(120, 53, 15, 0.35)" stroke="#fbbf24" stroke-width="1.5" />
+        <text x="992" y="346" fill="#fff" font-size="10.5" font-weight="600" text-anchor="middle">Memory Engine</text>
+        <text x="992" y="362" fill="#fde68a" font-size="8" text-anchor="middle">Stream &amp; Reflect</text>
+        <text x="992" y="378" fill="#94a3b8" font-size="7.5" text-anchor="middle">Importance Score</text>
+
+        <!-- Agent Runtime 4: Managed Sessions / Memory Bank -->
+        <rect x="635" y="426" width="422" height="52" rx="6" fill="#0f172a" />
+        <rect x="635" y="426" width="422" height="52" rx="6" fill="rgba(120, 53, 15, 0.3)" stroke="#fbbf24" stroke-width="1.3" />
+        <text x="846" y="447" fill="#fff" font-size="10.5" font-weight="600" text-anchor="middle">Managed Sessions &amp; Memory Bank (agentengine://)</text>
+        <text x="846" y="464" fill="#94a3b8" font-size="8" text-anchor="middle">Sanitized Per-Villager Episodic Context • Zero Raw PII</text>
+
+        <!-- Bottom Row 1: Cloud Firestore -->
+        <rect x="255" y="534" width="256" height="126" rx="6" fill="#0f172a" />
+        <rect x="255" y="534" width="256" height="126" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5" />
+        <text x="383" y="556" fill="#fff" font-size="11.5" font-weight="600" text-anchor="middle">Cloud Firestore (Native)</text>
+        <text x="383" y="573" fill="#c4b5fd" font-size="8.5" text-anchor="middle">Regional HA • asia-southeast1</text>
+        <text x="383" y="592" fill="#94a3b8" font-size="8" text-anchor="middle">• World State &amp; Villager Schedules</text>
+        <text x="383" y="606" fill="#94a3b8" font-size="8" text-anchor="middle">• Conversation Transcripts</text>
+        <text x="383" y="620" fill="#94a3b8" font-size="8" text-anchor="middle">• Vector Memory Index (Top-K Recall)</text>
+        <text x="383" y="638" fill="#a78bfa" font-size="7.5" text-anchor="middle">90-Day Dark-Data TTL (WAF-06)</text>
+
+        <!-- Bottom Row 2: Observability & FinOps -->
+        <rect x="537" y="534" width="258" height="126" rx="6" fill="#0f172a" />
+        <rect x="537" y="534" width="258" height="126" rx="6" fill="rgba(251, 146, 60, 0.22)" stroke="#fb923c" stroke-width="1.5" />
+        <text x="666" y="556" fill="#fff" font-size="11.5" font-weight="600" text-anchor="middle">Observability &amp; FinOps</text>
+        <text x="666" y="573" fill="#fdba74" font-size="8.5" text-anchor="middle">Cloud Trace • Monitoring • Logging</text>
+        <text x="666" y="592" fill="#94a3b8" font-size="8" text-anchor="middle">• OpenTelemetry TTFT &amp; Sim Tick SLOs</text>
+        <text x="666" y="606" fill="#94a3b8" font-size="8" text-anchor="middle">• Multi-Window Burn-Rate Alerts</text>
+        <text x="666" y="620" fill="#94a3b8" font-size="8" text-anchor="middle">• DLP-Redacted Structured Audit Logs</text>
+        <text x="666" y="638" fill="#fb923c" font-size="7.5" text-anchor="middle">Unit Cost / 1k Turns &amp; Carbon Export</text>
+
+        <!-- Bottom Row 3: CI/CD & Governance -->
+        <rect x="821" y="534" width="256" height="126" rx="6" fill="#0f172a" />
+        <rect x="821" y="534" width="256" height="126" rx="6" fill="rgba(251, 146, 60, 0.22)" stroke="#fb923c" stroke-width="1.5" />
+        <text x="949" y="556" fill="#fff" font-size="11.5" font-weight="600" text-anchor="middle">Cloud Build &amp; AI-SDLC CI</text>
+        <text x="949" y="573" fill="#fdba74" font-size="8.5" text-anchor="middle">SLSA L3 • Infra Manager • HITL</text>
+        <text x="949" y="592" fill="#94a3b8" font-size="8" text-anchor="middle">• Unit + Hypothesis/fast-check PBT</text>
+        <text x="949" y="606" fill="#94a3b8" font-size="8" text-anchor="middle">• CodeMender SAST &amp; CVE Gate</text>
+        <text x="949" y="620" fill="#94a3b8" font-size="8" text-anchor="middle">• Post-Merge POST /v1/specs/sync</text>
+        <text x="949" y="638" fill="#fb923c" font-size="7.5" text-anchor="middle">Externalized HITL Phase Gates</text>
+
+        <!-- =================================================================
+             LEGEND (Placed outside all boundary boxes: y >= 708, >20px below y=680)
+             ================================================================= -->
+        <rect x="24" y="708" width="1073" height="90" rx="8" fill="rgba(15, 23, 42, 0.7)" stroke="#1e293b" stroke-width="1" />
+        <text x="42" y="730" fill="#fff" font-size="10" font-weight="600">Legend</text>
+
+        <rect x="42" y="744" width="16" height="10" rx="2" fill="rgba(8, 51, 68, 0.45)" stroke="#22d3ee" stroke-width="1.2" />
+        <text x="65" y="752" fill="#94a3b8" font-size="8.5">Frontend / SPA Gateway (cloud_run)</text>
+
+        <rect x="295" y="744" width="16" height="10" rx="2" fill="rgba(6, 78, 59, 0.42)" stroke="#34d399" stroke-width="1.2" />
+        <text x="318" y="752" fill="#94a3b8" font-size="8.5">Deterministic Sim &amp; Dispatcher (cloud_run)</text>
+
+        <rect x="595" y="744" width="16" height="10" rx="2" fill="rgba(120, 53, 15, 0.38)" stroke="#fbbf24" stroke-width="1.2" />
+        <text x="618" y="752" fill="#94a3b8" font-size="8.5">ADK 2.0 + Gemini 4 Hydrogen (agent_runtime)</text>
+
+        <rect x="900" y="744" width="16" height="10" rx="2" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.2" />
+        <text x="923" y="752" fill="#94a3b8" font-size="8.5">Firestore &amp; Vector Store</text>
+
+        <rect x="42" y="768" width="16" height="10" rx="2" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.2" />
+        <text x="65" y="776" fill="#94a3b8" font-size="8.5">Zero-Trust IAP &amp; SAIF 2.0 Guardrails</text>
+
+        <rect x="295" y="768" width="16" height="10" rx="2" fill="rgba(251, 146, 60, 0.22)" stroke="#fb923c" stroke-width="1.2" />
+        <text x="318" y="776" fill="#94a3b8" font-size="8.5">Observability, FinOps &amp; CI/CD (SLSA L3)</text>
+
+        <line x1="595" y1="773" x2="615" y2="773" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" />
+        <text x="622" y="776" fill="#94a3b8" font-size="8.5">IAP / OIDC / Model Armor Security Flow</text>
+
+        <rect x="900" y="768" width="16" height="10" rx="2" fill="transparent" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="4,2" />
+        <text x="923" y="776" fill="#94a3b8" font-size="8.5">Runtime Boundary</text>
+      </svg>
+    </div>
+
+    <!-- Summary Info Cards -->
+    <div class="cards">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot cyan"></div>
+          <h3>2D Engine &amp; Simulation Split</h3>
+        </div>
+        <ul>
+          <li>• Phaser 3 (MIT) + React/Vite/TypeScript client SPA</li>
+          <li>• Native Tiled tilemaps, depth sorting &amp; A* pathfinding</li>
+          <li>• Deterministic Cloud Run clock &amp; daily routine loop</li>
+          <li>• WAF-03 graceful degradation: never freezes on LLM lag</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot amber"></div>
+          <h3>Gemini 4 Hydrogen &amp; ADK 2.0</h3>
+        </div>
+        <ul>
+          <li>• Multi-turn NPC-to-NPC &amp; Player-to-NPC natural dialogue</li>
+          <li>• Episodic memory stream, reflections &amp; daily planning</li>
+          <li>• Vertex AI Context Caching (50%–90% prompt token savings)</li>
+          <li>• SAIF-DMS cooldowns, turn ceilings &amp; token budgets</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot rose"></div>
+          <h3>Zero-Trust WAF &amp; SAIF 2.0</h3>
+        </div>
+        <ul>
+          <li>• Pattern 1B Direct Cloud Run IAP (private IAM, $0 idle)</li>
+          <li>• Backend x-goog-iap-jwt-assertion cryptographic validation</li>
+          <li>• 4-point Model Armor + Cloud DLP (anti-PIJ &amp; memory hygiene)</li>
+          <li>• Governed by live Spanner SdlcGraph &amp; HITL phase gates</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- Footer -->
+    <p class="footer">
+      pantana-na/world-sim • Phase 1 Inception Architecture • Co-Located asia-southeast1 • Google Cloud WAF &amp; SAIF 2.0 Compliant
+    </p>
+  </div>
+</body>
+</html>

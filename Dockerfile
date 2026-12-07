@@ -1,0 +1,33 @@
+# Stage 1: Build Phaser 3 + React/Vite/TypeScript SPA
+FROM node:22-slim AS frontend-builder
+WORKDIR /app/frontend
+ENV NODE_OPTIONS=--max-old-space-size=2048
+COPY frontend/package.json ./
+RUN npm install --no-audit --no-fund --fetch-retries=5 --maxsockets=4
+COPY frontend/ ./
+RUN npm run build
+
+# Stage 2: Non-root Python 3.12 Cloud Run Runtime
+FROM python:3.12-slim AS runtime
+WORKDIR /app
+
+RUN groupadd --gid 10001 appgroup && \
+    useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser
+
+COPY pyproject.toml ./
+COPY backend/ ./backend/
+COPY agents/ ./agents/
+RUN pip install --no-cache-dir ".[gcp]"
+
+COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
+
+RUN chown -R appuser:appgroup /app
+USER 10001
+
+ENV PORT=8080 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/backend:/app \
+    FRONTEND_DIST_DIR=/app/frontend/dist
+
+EXPOSE 8080
+CMD ["uvicorn", "world_sim.app:app", "--host", "0.0.0.0", "--port", "8080"]

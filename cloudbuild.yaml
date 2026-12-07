@@ -1,0 +1,48 @@
+# Cloud Build CI/CD Pipeline for pantana-na/world-sim (SLSA Level 3 + AI-SDLC Gates)
+options:
+  logging: CLOUD_LOGGING_ONLY
+  requestedVerifyOption: VERIFIED
+
+substitutions:
+  _REGION: asia-southeast1
+  _ENV: nonprod
+  _IMAGE_REPO: world-sim
+  _MIDDLEWARE_URL: https://ai-sdlc-mcp-middleware-nonprod-ck6hhzxnia-as.a.run.app
+
+steps:
+  # 1. Python Static Quality, Bandit SAST & Unit + Hypothesis PBT Gate
+  - id: python-quality-and-tests
+    name: python:3.12-slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        pip install --no-cache-dir -e ".[dev]"
+        ruff check backend/ agents/ tests/
+        mypy backend/ agents/
+        pytest -v
+
+  # 2. Frontend TypeScript, Vitest + fast-check PBT & Production Build
+  - id: frontend-tests-and-build
+    name: node:22-slim
+    dir: frontend
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        npm ci --no-audit --no-fund
+        npm run typecheck
+        npm run test
+        npm run build
+
+  # 3. Build & Push Immutable Container Image (SLSA Level 3 provenance via Artifact Registry)
+  - id: build-container
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_IMAGE_REPO}/gateway:${_ENV}-${SHORT_SHA}
+      - .
+
+images:
+  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_IMAGE_REPO}/gateway:${_ENV}-${SHORT_SHA}

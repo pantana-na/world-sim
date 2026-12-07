@@ -158,7 +158,7 @@ resource "google_cloud_run_v2_service" "gateway" {
       }
       env {
         name  = "REQUIRE_LIVE_MODEL_ARMOR"
-        value = tostring(var.require_live_model_armor)
+        value = tostring(var.env == "prod" ? true : var.require_live_model_armor)
       }
       env {
         name  = "IAP_AUDIENCE"

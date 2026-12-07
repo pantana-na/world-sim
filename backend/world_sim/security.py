@@ -151,6 +151,12 @@ class IdempotencyStore:
 
     def lock_for(self, composite_key: str) -> asyncio.Lock:
         with self._lock:
+            if len(self._flight_locks) >= self.max_entries:
+                for k in list(self._flight_locks):
+                    if len(self._flight_locks) < self.max_entries:
+                        break
+                    if not self._flight_locks[k].locked():
+                        del self._flight_locks[k]
             lk = self._flight_locks.get(composite_key)
             if lk is None:
                 lk = asyncio.Lock()

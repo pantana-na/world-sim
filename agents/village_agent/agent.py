@@ -101,6 +101,11 @@ class CircuitBreaker:
         """Remain DEGRADED during HALF_OPEN until a probe actually succeeds."""
         return self.state == "CLOSED"
 
+    def release_probe(self) -> None:
+        """Release HALF_OPEN probe slot on cancellation or non-upstream guardrail abort (R-01)."""
+        with self._lock:
+            self._half_open_probe_in_flight = False
+
     def record_success(self) -> None:
         with self._lock:
             self._failures = 0
@@ -282,40 +287,47 @@ class VillageCognitiveClient:
         return CognitiveStatus.ONLINE if self.circuit_breaker.is_healthy() else CognitiveStatus.DEGRADED
 
     async def _call_model_with_resilience(self, system_prompt: str, user_prompt: str) -> str:
+        # Point 2 guardrail runs BEFORE acquiring HALF_OPEN probe slot (R-01)
+        safe_prompt = before_model_callback(user_prompt).sanitized_text
         if not self.circuit_breaker.allow_request():
             raise CognitiveDegradedError("Cognitive circuit breaker OPEN (cool-off active)")
 
-        # Point 2 guardrail: pre-model DLP + Model Armor check (policy blocks do NOT trip circuit breaker)
-        safe_prompt = before_model_callback(user_prompt).sanitized_text
         last_exc: Exception | None = None
+        settled = False
+        try:
+            async with self._semaphore:
+                for attempt in range(self.config.max_retries + 1):
+                    try:
+                        raw = await asyncio.wait_for(
+                            asyncio.to_thread(self._generate_fn, self.config, system_prompt, safe_prompt),
+                            timeout=self.config.timeout_sec,
+                        )
+                        # Point 4 guardrail: outbound DLP + URL blocklist
+                        cleaned = after_model_callback(raw).sanitized_text
+                        if not cleaned:
+                            raise CognitiveDegradedError("Model response became empty after outbound sanitization")
+                        self.circuit_breaker.record_success()
+                        settled = True
+                        self.last_error = None
+                        return cleaned
+                    except GuardrailBlockedError:
+                        # Outbound policy blocks are security verdicts, never upstream outages
+                        self.circuit_breaker.record_success()
+                        settled = True
+                        raise
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempt < self.config.max_retries:
+                            backoff = (0.4 * (2**attempt)) + random.uniform(0.05, 0.2)  # noqa: S311 - jitter only
+                            await asyncio.sleep(backoff)
 
-        async with self._semaphore:
-            for attempt in range(self.config.max_retries + 1):
-                try:
-                    raw = await asyncio.wait_for(
-                        asyncio.to_thread(self._generate_fn, self.config, system_prompt, safe_prompt),
-                        timeout=self.config.timeout_sec,
-                    )
-                    # Point 4 guardrail: outbound DLP + URL blocklist
-                    cleaned = after_model_callback(raw).sanitized_text
-                    if not cleaned:
-                        raise CognitiveDegradedError("Model response became empty after outbound sanitization")
-                    self.circuit_breaker.record_success()
-                    self.last_error = None
-                    return cleaned
-                except GuardrailBlockedError:
-                    # Outbound/inbound policy blocks are security verdicts, never upstream outages!
-                    self.circuit_breaker.record_success()
-                    raise
-                except Exception as exc:
-                    last_exc = exc
-                    if attempt < self.config.max_retries:
-                        backoff = (0.4 * (2**attempt)) + random.uniform(0.05, 0.2)  # noqa: S311 - jitter only
-                        await asyncio.sleep(backoff)
-
-        self.circuit_breaker.record_failure()
-        self.last_error = str(last_exc)
-        raise CognitiveDegradedError(f"Upstream Gemini 4 Hydrogen unavailable: {last_exc}") from last_exc
+            self.circuit_breaker.record_failure()
+            settled = True
+            self.last_error = str(last_exc)
+            raise CognitiveDegradedError(f"Upstream Gemini 4 Hydrogen unavailable: {last_exc}") from last_exc
+        finally:
+            if not settled:
+                self.circuit_breaker.release_probe()
 
     async def generate_player_reply(
         self,

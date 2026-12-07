@@ -110,12 +110,9 @@ sequenceDiagram
 - **Service & Component Interaction Flow:**
   1. **Browser SPA (`frontend/`):** Phaser 3 renders the procedural 32×24 pixel-art Tiled map (`ground`, `paths`, `buildings`, `roofs`, `props`) and 6 animated villagers with smooth client-side interpolation between server ticks. React renders the village clock HUD, speed controls, villager inspector, transcript log, and Player-to-NPC chat drawer.
   2. **Simulation & WS Gateway (`backend/` on `cloud_run`):** FastAPI hosts the built SPA static bundle (in container deployment), verifies `x-goog-iap-jwt-assertion` (or enforces explicit `ENV=local` loopback identity in local dev), drives the deterministic `VillageSimulation` engine (A* pathfinding on the 32×24 walkability grid, daily schedule state machine, proximity conversation detector), and bridges async cognitive requests to `agent_runtime` behind a circuit breaker.
-  3. **Storage Abstraction (`WorldRepository`):** Clean repository interface with `FirestoreWorldRepository` (production/nonprod GCP) and `SqliteWorldRepository` (local dev mode) storing world snapshots, villager state, schedules, transcripts, and episodic memories.
-- **ADK 2.0 Agent Topology & Orchestration Flow (`agent_runtime`):**
-  - **Root Orchestrator (`village_orchestrator_agent`, `gemini-4-hydrogen`):** Pure LLM cognitive router (zero regex/keyword intent routing per `GOV-R13`) dispatching to 3 read-only specialized subagents:
-    1. `daily_planner_agent`: Synthesizes or adapts a villager's time-blocked schedule based on persona, time of day, and reflections.
-    2. `dialogue_agent`: Generates natural, persona-authentic multi-turn dialogue for both NPC-to-NPC encounters and Player-to-NPC conversations.
-    3. `memory_reflector_agent`: Summarizes completed conversations/events into importance-scored (`1`–`10`) episodic memories and periodic high-level reflections.
+  3. **Storage Abstraction (`WorldRepository`):** Clean repository interface with `FirestoreWorldRepository` (production/nonprod GCP using per-villager subcollections `worlds/{world_id}/villagers/{villager_id}/memories` with single-field `createdAt` indexing — zero composite indexes — and `5.0s` RPC timeouts) and `SqliteWorldRepository` (local dev mode), paired with an in-memory `deque(maxlen=40)` dialogue cache (`0` per-tick DB reads) and `asyncio.Lock` + monotonic `world_epoch` concurrency guards.
+- **ADK 2.0 Agent Topology & Orchestration Flow (`agent_runtime` & v1 Gateway Execution):**
+  - **v1 Live Runtime Path & v1.1 `agent_runtime` Cutover:** v1 executes `gemini-4-hydrogen` (`ThinkingConfig`, automatic regional fallback to `gemini-4-argon`) via the shared thread-safe `_VertexGenAiCaller` client behind `asyncio.Semaphore(3)`, a single-probe `HALF_OPEN` `CircuitBreaker`, and 4-point Model Armor + Cloud DLP (`deidentify_content`) guardrails. `build_adk_village_orchestrator()` (`agents/village_agent/agent.py`) + `agents-cli-manifest.yaml` codify the ADK 2.0 `LlmAgent` hierarchy (`village_orchestrator_agent` → `daily_planner_agent`, `dialogue_agent`, `memory_reflector_agent`) for v1.1 `agent_runtime` deployment cutover and Vertex AI `CachedContent` activation.
   - **Canonical MECE Intent Topology:**
     - `PLAN_DAILY_ROUTINE`: Generate or adjust time-blocked daily activities for a villager.
     - `NPC_TO_NPC_DIALOGUE`: Generate next natural conversational turn between two nearby villagers.
@@ -261,9 +258,9 @@ export interface WorldSnapshot {
 
 ### 3.2 Identity Delegation, Authorization & Execution Sandboxing
 - **Zero-Trust IAM & Ingress (`WAF-02`):**
-  - Production & Non-Prod Cloud Run deploy with **Pattern 1B Direct Cloud Run IAP (`--iap`)**, `--no-allow-unauthenticated`, and zero public IAM bindings. Backend middleware cryptographically verifies `x-goog-iap-jwt-assertion` (audience + Google IAP public keys).
-  - **Local Dev Exception Guard:** Local bypass identity (`local-dev@localhost`) is permitted **only** when `ENV=local` AND bound strictly to `127.0.0.1` — hard-rejected if `K_SERVICE` (Cloud Run) is detected in the environment!
-  - Dedicated least-privilege Service Accounts: `sa-world-sim-gateway` (Firestore RW + `agent_runtime` invoker only) and `sa-world-sim-agent` (Vertex AI + Model Armor + DLP + Firestore RO). Non-root container user (`uid=10001`).
+  - Production & Non-Prod Cloud Run deploy declaratively via Terraform (`google-beta`, `iap_enabled = true`) with **Pattern 1B Direct Cloud Run IAP (`--iap`)**, Google-managed IAP Service Agent (`roles/run.invoker`), explicit `roles/iap.httpsResourceAccessor` bindings, and zero public IAM bindings. Backend middleware (`authenticate_headers`, shared across HTTP & `/ws/world`) cryptographically verifies ES256 `x-goog-iap-jwt-assertion` via `https://www.gstatic.com/iap/verify/public_key-jwk`, validating both `aud` (`IAP_AUDIENCE`) and `iss == "https://cloud.google.com/iap"`.
+  - **Local Dev Exception Guard (Fail-Closed Default):** `ENV` defaults to `""` (fail-closed; `Dockerfile` sets `ENV=prod`). Local bypass identity (`local-dev@localhost`) is permitted **only** when `ENV=local` explicitly, `K_SERVICE` is unset, AND client host is loopback (`127.0.0.1` / `::1`).
+  - Dedicated least-privilege Service Account (`sa-world-sim-gateway-{env}`) with `roles/datastore.user`, `roles/aiplatform.user`, `roles/cloudtrace.agent`, `roles/modelarmor.user`, and `roles/dlp.user`. Multi-stage SHA-256 pinned `Dockerfile` running as non-root `USER 10001`.
 - **Agentic Identity & Anti-Confused-Deputy (`SAIF-RAC`):**
   - End-user email from verified IAP JWT (`caller_email`) propagates to `agent_runtime` alongside attested service identity. Villager subagents possess strictly read-only lookup tools.
 

@@ -11,8 +11,9 @@
 | **2D Browser Engine** | **Phaser 3** (MIT) + **React + Vite + TypeScript** (Tiled `.json` tilemaps, multi-layer depth sorting, `easystarjs` A* pathfinding, sprite animations, speech bubbles & inspector HUD) |
 | **Conversation Model** | Natural multi-turn **NPC-to-NPC** & **Player-to-NPC** text dialogue + transcript log powered by **Gemini 4 Hydrogen** (`gemini-4-hydrogen`) |
 | **Runtime Topology** | **Dual-Runtime** co-located in **`asia-southeast1`**: `Cloud Run` (Phaser 3 SPA + FastAPI/WebSocket Deterministic Simulation Engine) + **Vertex AI `agent_runtime`** (ADK 2.0 Villager Cognitive Agents) |
-| **Data & Memory Store** | **Cloud Firestore (Native, `asia-southeast1`)** for world snapshots, villager profiles/schedules, conversation logs, and vector memory index (with clean repository interface for local SQLite/in-memory dev mode) |
-| **Zero-Trust Edge** | **Pattern 1B — Direct Cloud Run IAP (`--iap`)** (`INGRESS_TRAFFIC_ALL` + `--no-allow-unauthenticated` + mandatory backend `x-goog-iap-jwt-assertion` JWT verification; zero `allUsers`, `$0` idle baseline in Non-Prod) |
+| **Data & Memory Store** | **Cloud Firestore (Native, `asia-southeast1`)** with per-villager memory subcollections (`worlds/{id}/villagers/{vid}/memories`, zero composite indexes, `5.0s` timeout) + in-memory dialogue ring buffer (`0` idle reads/tick); local dev uses SQLite |
+| **Zero-Trust Edge** | **Pattern 1B — Direct Cloud Run IAP (`--iap`)** declared in Terraform (`iap_enabled = true`, `roles/iap.httpsResourceAccessor`) + backend ES256 `public_key-jwk` & `iss` JWT verification + CSP headers; zero public IAM, `$0` idle baseline in Non-Prod |
+| **Live Non-Prod Endpoint** | `https://world-sim-gateway-nonprod-u7g6uumgtq-as.a.run.app` (`world-sim-np-516608`, revision `world-sim-gateway-nonprod-00002-4gm`, `sha256:8ac793ae1fbefcc8bb77ef6f410599528a42f80b4333ad834b4a6ffb80aff5e8`) |
 | **Governing Policy Source** | Live Cloud Spanner `SdlcGraph` via Unified MCP (`query_governing_policies` — 25 active policies verified) |
 
 ---

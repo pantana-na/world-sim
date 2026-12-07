@@ -31,7 +31,7 @@ steps:
     args:
       - -c
       - |
-        npm install --no-audit --no-fund --no-save --fetch-retries=5 --maxsockets=4
+        npm ci --no-audit --no-fund
         npm run typecheck
         npm run test
         npm run build

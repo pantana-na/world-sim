@@ -3,7 +3,7 @@ FROM node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df93
 WORKDIR /app/frontend
 ENV NODE_OPTIONS=--max-old-space-size=2048
 COPY frontend/package.json frontend/package-lock.json ./
-RUN npm install --no-audit --no-fund --no-save --fetch-retries=5 --maxsockets=4
+RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 

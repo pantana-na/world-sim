@@ -14,6 +14,15 @@ function randomKey(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+async function safeJson(res: Response): Promise<Record<string, unknown>> {
+  try {
+    const parsed = await res.json();
+    return typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
 export function App() {
   const [state, dispatch] = useReducer(worldReducer, initialWorldUiState);
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
@@ -25,7 +34,6 @@ export function App() {
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<VillageScene | null>(null);
 
-  // Boot Phaser 3 canvas once
   useEffect(() => {
     if (!canvasHostRef.current) return;
     const scene = new VillageScene();
@@ -52,11 +60,11 @@ export function App() {
     };
   }, []);
 
-  // Load 32x24 Tiled map + connect WebSocket with auto-reconnect
   useEffect(() => {
     let closed = false;
     let ws: WebSocket | null = null;
     let retryTimer: number | null = null;
+    let retryAttempt = 0;
 
     async function loadMapAndState(): Promise<void> {
       try {
@@ -64,6 +72,15 @@ export function App() {
           fetch('/api/v1/world/map'),
           fetch('/api/v1/world/state'),
         ]);
+        if (mapRes.status === 401 || mapRes.status === 403 || stateRes.status === 401 || stateRes.status === 403) {
+          if (!closed) {
+            dispatch({
+              type: 'AUTH_ERROR',
+              message: 'Authentication required — please refresh or sign in via Google IAP.',
+            });
+          }
+          return;
+        }
         if (!mapRes.ok || !stateRes.ok) {
           throw new Error(`HTTP ${mapRes.status}/${stateRes.status}`);
         }
@@ -84,11 +101,16 @@ export function App() {
       if (closed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${proto}//${window.location.host}/ws/world`);
+      ws.onopen = () => {
+        retryAttempt = 0;
+      };
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data);
-          if (msg.snapshot) {
+          if (msg.type === 'world_snapshot' && msg.snapshot) {
             dispatch({ type: 'SNAPSHOT_RECEIVED', snapshot: msg.snapshot });
+          } else if (msg.snapshot) {
+            dispatch({ type: 'TICK_RECEIVED', snapshot: msg.snapshot });
           }
           if (msg.type === 'dialogue_turn' && Array.isArray(msg.turns)) {
             dispatch({ type: 'DIALOGUE_APPENDED', turns: msg.turns });
@@ -97,11 +119,19 @@ export function App() {
           // Ignore malformed non-JSON frames
         }
       };
-      ws.onclose = () => {
-        if (!closed) {
-          dispatch({ type: 'CONNECTION_LOST' });
-          retryTimer = window.setTimeout(connectWs, 2000);
+      ws.onclose = (ev) => {
+        if (closed) return;
+        if (ev.code === 1008) {
+          dispatch({
+            type: 'AUTH_ERROR',
+            message: 'WebSocket authentication rejected (1008) — please refresh your IAP session.',
+          });
+          return;
         }
+        dispatch({ type: 'CONNECTION_LOST' });
+        const delayMs = Math.min(15_000, 1_000 * 2 ** Math.min(retryAttempt, 4)) + Math.floor(Math.random() * 400);
+        retryAttempt += 1;
+        retryTimer = window.setTimeout(connectWs, delayMs);
       };
     }
 
@@ -115,7 +145,6 @@ export function App() {
     };
   }, []);
 
-  // Push map & snapshot updates into Phaser scene
   useEffect(() => {
     if (state.map && sceneRef.current) sceneRef.current.setMap(state.map);
   }, [state.map]);
@@ -128,7 +157,6 @@ export function App() {
     sceneRef.current?.setSelectedVillager(state.selectedVillagerId);
   }, [state.selectedVillagerId]);
 
-  // Fetch selected villager episodic memories
   useEffect(() => {
     if (!state.selectedVillagerId) return;
     let active = true;
@@ -141,32 +169,53 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [state.selectedVillagerId, state.transcript.length]);
+  }, [state.selectedVillagerId, state.transcript.length, state.resetGeneration]);
 
   const selectedVillager =
     state.snapshot?.villagers.find((v) => v.id === state.selectedVillagerId) ?? null;
 
   async function setSpeed(speed: 0 | 1 | 2 | 4): Promise<void> {
-    await fetch('/api/v1/world/control', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Idempotency-Key': randomKey('speed'),
-      },
-      body: JSON.stringify({ speed }),
-    });
+    try {
+      const res = await fetch('/api/v1/world/control', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Idempotency-Key': randomKey('speed'),
+        },
+        body: JSON.stringify({ speed }),
+      });
+      if (!res.ok) {
+        const errBody = await safeJson(res);
+        setChatFeedback(String(errBody.detail ?? `Speed change failed (HTTP ${res.status})`));
+      }
+    } catch (err) {
+      setChatFeedback(`Network error changing speed: ${String(err)}`);
+    }
   }
 
   async function confirmReset(): Promise<void> {
     setConfirmResetOpen(false);
-    await fetch('/api/v1/world/reset', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Idempotency-Key': randomKey('reset'),
-      },
-      body: JSON.stringify({ confirm: true }),
-    });
+    try {
+      const res = await fetch('/api/v1/world/reset', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Idempotency-Key': randomKey('reset'),
+        },
+        body: JSON.stringify({ confirm: true }),
+      });
+      if (res.ok) {
+        const snap = (await res.json()) as WorldSnapshot;
+        dispatch({ type: 'SNAPSHOT_RECEIVED', snapshot: snap });
+        setMemories([]);
+        setChatFeedback(null);
+      } else {
+        const errBody = await safeJson(res);
+        setChatFeedback(String(errBody.detail ?? `Reset failed (HTTP ${res.status})`));
+      }
+    } catch (err) {
+      setChatFeedback(`Network error resetting world: ${String(err)}`);
+    }
   }
 
   async function sendChat(e: React.FormEvent): Promise<void> {
@@ -189,18 +238,23 @@ export function App() {
         },
         body: JSON.stringify({ message: validation.cleaned }),
       });
-      const body = await res.json();
-      if (res.ok) {
+      const body = await safeJson(res);
+      if (res.ok && body.turn && body.reply) {
         setChatDraft('');
-        dispatch({ type: 'DIALOGUE_APPENDED', turns: [body.turn, body.reply] });
+        dispatch({
+          type: 'DIALOGUE_APPENDED',
+          turns: [body.turn as never, body.reply as never],
+        });
+      } else if (res.status === 401) {
+        dispatch({ type: 'AUTH_ERROR', message: 'Session expired — please refresh your IAP sign-in.' });
       } else if (res.status === 403) {
-        setChatFeedback(`Blocked by SAIF Model Armor: ${body.detail ?? 'Policy violation'}`);
+        setChatFeedback(`Blocked by SAIF Model Armor: ${String(body.detail ?? 'Policy violation')}`);
       } else if (res.status === 429) {
         setChatFeedback('Rate limit reached (max 10 messages/min). Please wait a moment.');
       } else if (res.status === 503) {
         setChatFeedback('AI cognition temporarily degraded — villager daily routines remain active.');
       } else {
-        setChatFeedback(body.detail ?? `Error HTTP ${res.status}`);
+        setChatFeedback(String(body.detail ?? `Error HTTP ${res.status}`));
       }
     } catch (err) {
       setChatFeedback(`Network error: ${String(err)}`);
@@ -241,7 +295,7 @@ export function App() {
         </div>
       </header>
 
-      {(state.phase === 'Degraded' || state.errorBanner) && (
+      {(state.phase === 'Degraded' || state.phase === 'AuthError' || state.errorBanner) && (
         <div className="degraded-banner" role="alert">
           {state.errorBanner ??
             'AI Cognition Temporarily Degraded (WAF-03) — Villagers continue their deterministic daily routines.'}

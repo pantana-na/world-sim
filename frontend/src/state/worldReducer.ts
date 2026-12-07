@@ -3,7 +3,14 @@ import type { DialogueTurn, VillageMapPayload, VillagerState, WorldSnapshot } fr
 export const MAX_TRANSCRIPT_ENTRIES = 100;
 export const MAX_CHAT_LENGTH = 400;
 
-export type ConnectionPhase = 'Connecting' | 'Running' | 'Paused' | 'Degraded' | 'Reconnecting' | 'Error';
+export type ConnectionPhase =
+  | 'Connecting'
+  | 'Running'
+  | 'Paused'
+  | 'Degraded'
+  | 'Reconnecting'
+  | 'AuthError'
+  | 'Error';
 
 export interface WorldUiState {
   phase: ConnectionPhase;
@@ -11,15 +18,18 @@ export interface WorldUiState {
   snapshot: WorldSnapshot | null;
   selectedVillagerId: string | null;
   transcript: DialogueTurn[];
+  resetGeneration: number;
   errorBanner: string | null;
 }
 
 export type WorldAction =
   | { type: 'MAP_LOADED'; map: VillageMapPayload }
   | { type: 'SNAPSHOT_RECEIVED'; snapshot: WorldSnapshot }
+  | { type: 'TICK_RECEIVED'; snapshot: WorldSnapshot }
   | { type: 'DIALOGUE_APPENDED'; turns: DialogueTurn[] }
   | { type: 'SELECT_VILLAGER'; villagerId: string | null }
   | { type: 'CONNECTION_LOST' }
+  | { type: 'AUTH_ERROR'; message: string }
   | { type: 'ERROR'; message: string };
 
 export const initialWorldUiState: WorldUiState = {
@@ -28,6 +38,7 @@ export const initialWorldUiState: WorldUiState = {
   snapshot: null,
   selectedVillagerId: null,
   transcript: [],
+  resetGeneration: 0,
   errorBanner: null,
 };
 
@@ -79,37 +90,52 @@ export function formatGameClock(gameMinute: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
+function applySnapshotState(
+  state: WorldUiState,
+  incoming: WorldSnapshot,
+  replaceTranscript: boolean,
+): WorldUiState {
+  const cleanVillagers = dedupeVillagers(incoming.villagers);
+  const cleanSnapshot: WorldSnapshot = {
+    ...incoming,
+    villagers: cleanVillagers,
+  };
+  const phase: ConnectionPhase =
+    cleanSnapshot.cognitiveStatus === 'DEGRADED'
+      ? 'Degraded'
+      : cleanSnapshot.speed === 0
+        ? 'Paused'
+        : 'Running';
+  const selectedVillagerId =
+    state.selectedVillagerId && cleanVillagers.some((v) => v.id === state.selectedVillagerId)
+      ? state.selectedVillagerId
+      : (cleanVillagers[0]?.id ?? null);
+
+  return {
+    ...state,
+    phase,
+    snapshot: cleanSnapshot,
+    selectedVillagerId,
+    transcript: replaceTranscript
+      ? mergeTranscript([], cleanSnapshot.recentDialogue)
+      : mergeTranscript(state.transcript, cleanSnapshot.recentDialogue),
+    resetGeneration: replaceTranscript ? state.resetGeneration + 1 : state.resetGeneration,
+    errorBanner: null,
+  };
+}
+
 export function worldReducer(state: WorldUiState, action: WorldAction): WorldUiState {
   switch (action.type) {
     case 'MAP_LOADED':
       return { ...state, map: action.map };
 
-    case 'SNAPSHOT_RECEIVED': {
-      const cleanVillagers = dedupeVillagers(action.snapshot.villagers);
-      const cleanSnapshot: WorldSnapshot = {
-        ...action.snapshot,
-        villagers: cleanVillagers,
-      };
-      const phase: ConnectionPhase =
-        cleanSnapshot.cognitiveStatus === 'DEGRADED'
-          ? 'Degraded'
-          : cleanSnapshot.speed === 0
-            ? 'Paused'
-            : 'Running';
-      const selectedVillagerId =
-        state.selectedVillagerId && cleanVillagers.some((v) => v.id === state.selectedVillagerId)
-          ? state.selectedVillagerId
-          : (cleanVillagers[0]?.id ?? null);
+    case 'SNAPSHOT_RECEIVED':
+      // Authoritative full snapshot (connect or world reset): replaces transcript cleanly
+      return applySnapshotState(state, action.snapshot, true);
 
-      return {
-        ...state,
-        phase,
-        snapshot: cleanSnapshot,
-        selectedVillagerId,
-        transcript: mergeTranscript(state.transcript, cleanSnapshot.recentDialogue),
-        errorBanner: null,
-      };
-    }
+    case 'TICK_RECEIVED':
+      // Incremental tick update: preserves accumulated transcript entries
+      return applySnapshotState(state, action.snapshot, false);
 
     case 'DIALOGUE_APPENDED':
       return {
@@ -121,7 +147,10 @@ export function worldReducer(state: WorldUiState, action: WorldAction): WorldUiS
       return { ...state, selectedVillagerId: action.villagerId };
 
     case 'CONNECTION_LOST':
-      return { ...state, phase: 'Reconnecting' };
+      return state.phase === 'AuthError' ? state : { ...state, phase: 'Reconnecting' };
+
+    case 'AUTH_ERROR':
+      return { ...state, phase: 'AuthError', errorBanner: action.message };
 
     case 'ERROR':
       return { ...state, phase: 'Error', errorBanner: action.message };

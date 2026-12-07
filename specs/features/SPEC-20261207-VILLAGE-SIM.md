@@ -3,7 +3,7 @@ spec_id: SPEC-20261207-VILLAGE-SIM
 repo: pantana-na/world-sim
 spec_kind: FEATURE
 workload_type: Hybrid
-lifecycle_status: DRAFT
+lifecycle_status: ACTIVE
 owner_id: team-world-sim
 services: [svc-world-sim-gateway, svc-world-sim-agents]
 apis: [world-sim-ws-v1, world-sim-rest-v1]
@@ -18,7 +18,7 @@ requirements: [WAF-01, WAF-02, WAF-03, WAF-04, WAF-05, WAF-06, SAIF-PIJ, SAIF-ED
 | :--- | :--- |
 | **Spec ID** | `SPEC-20261207-VILLAGE-SIM` |
 | **Workload Type** | `Hybrid` |
-| **Status** | `In Review` |
+| **Status** | `Implemented` |
 | **Author** | `admin@pantana.altostrat.com` |
 | **Date** | `2026-12-07` |
 | **Version** | `1.0` |

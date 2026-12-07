@@ -30,7 +30,7 @@ ZONES: tuple[ZoneMetadata, ...] = (
         description="Warm brick bakery smelling of sourdough, cinnamon rolls, and morning coffee.",
         bounds={"x": 2, "y": 2, "width": 6, "height": 5},
         door=TileCoord(x=5, y=6),
-        focalPoint=TileCoord(x=5, y=7),
+        focalPoint=TileCoord(x=5, y=4),
         color="#f59e0b",
     ),
     ZoneMetadata(
@@ -48,7 +48,7 @@ ZONES: tuple[ZoneMetadata, ...] = (
         description="Stone smithy with a glowing hearth, anvil, and racks of iron farm tools.",
         bounds={"x": 24, "y": 2, "width": 6, "height": 5},
         door=TileCoord(x=26, y=6),
-        focalPoint=TileCoord(x=26, y=7),
+        focalPoint=TileCoord(x=26, y=4),
         color="#ef4444",
     ),
     ZoneMetadata(
@@ -75,7 +75,7 @@ ZONES: tuple[ZoneMetadata, ...] = (
         description="Cozy timber herbal shop filled with dried chamomile, mint, and glass tinctures.",
         bounds={"x": 2, "y": 17, "width": 6, "height": 5},
         door=TileCoord(x=5, y=17),
-        focalPoint=TileCoord(x=5, y=16),
+        focalPoint=TileCoord(x=5, y=19),
         color="#10b981",
     ),
     ZoneMetadata(
@@ -84,7 +84,7 @@ ZONES: tuple[ZoneMetadata, ...] = (
         description="Welcoming two-story timber tavern with warm lanterns and evening stew.",
         bounds={"x": 12, "y": 17, "width": 8, "height": 5},
         door=TileCoord(x=15, y=17),
-        focalPoint=TileCoord(x=15, y=16),
+        focalPoint=TileCoord(x=15, y=19),
         color="#a855f7",
     ),
     ZoneMetadata(
@@ -93,7 +93,7 @@ ZONES: tuple[ZoneMetadata, ...] = (
         description="Peaceful brick archive packed with village chronicles, maps, and reading desks.",
         bounds={"x": 24, "y": 17, "width": 6, "height": 5},
         door=TileCoord(x=26, y=17),
-        focalPoint=TileCoord(x=26, y=16),
+        focalPoint=TileCoord(x=26, y=19),
         color="#6366f1",
     ),
 )

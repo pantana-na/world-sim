@@ -26,7 +26,7 @@ variable "container_image" {
 }
 
 variable "iap_allowed_principals" {
-  description = "Explicit Zero-Trust IAM principals (user:, group:, serviceAccount:, domain:) granted Cloud Run invoker."
+  description = "Explicit Zero-Trust IAM principals (user:, group:, serviceAccount:, domain:) granted IAP & Cloud Run access."
   type        = list(string)
 
   validation {
@@ -35,6 +35,30 @@ variable "iap_allowed_principals" {
     ])
     error_message = "All principals must use explicit user:, group:, serviceAccount:, or domain: prefixes (WAF-02 Zero Trust)."
   }
+}
+
+variable "enable_direct_iap" {
+  description = "Enable Pattern 1B Direct Cloud Run IAP declaratively."
+  type        = bool
+  default     = true
+}
+
+variable "model_armor_template" {
+  description = "Optional Google Cloud Model Armor template resource name (required in prod when require_live_model_armor=true)."
+  type        = string
+  default     = ""
+}
+
+variable "dlp_deidentify_template" {
+  description = "Optional Google Cloud DLP deidentify template resource name for SAIF-EDH tokenization."
+  type        = string
+  default     = ""
+}
+
+variable "require_live_model_armor" {
+  description = "Fail closed if MODEL_ARMOR_TEMPLATE is unset (recommended true in prod)."
+  type        = bool
+  default     = false
 }
 
 variable "min_instances" {

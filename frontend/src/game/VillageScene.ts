@@ -16,6 +16,7 @@ const ACTIVITY_EMOJI: Record<string, string> = {
 
 interface VillagerVisual {
   container: Phaser.GameObjects.Container;
+  bubbleContainer: Phaser.GameObjects.Container;
   sprite: Phaser.GameObjects.Image;
   ring: Phaser.GameObjects.Arc;
   nameTag: Phaser.GameObjects.Text;
@@ -77,12 +78,10 @@ export class VillageScene extends Phaser.Scene {
     this.cameras.main.setBounds(0, 0, worldW, worldH);
     this.cameras.main.centerOn(worldW / 2, worldH / 2);
 
-    // Subtle day/night tint overlay rendered above map
     this.ambientOverlay = this.add
       .rectangle(worldW / 2, worldH / 2, worldW, worldH, 0x0f172a, 0)
-      .setDepth(900);
+      .setDepth(180);
 
-    // Drag-to-pan + wheel zoom
     this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
       if (!pointer.isDown) return;
       const cam = this.cameras.main;
@@ -123,9 +122,8 @@ export class VillageScene extends Phaser.Scene {
     drawLayer(map.layers.ground, 0);
     drawLayer(map.layers.buildings, 10);
     drawLayer(map.layers.props, 20);
-    drawLayer(map.layers.roofs, 120); // Roofs sit above villagers for cozy depth
+    drawLayer(map.layers.roofs, 120);
 
-    // Zone nameplates
     for (const z of map.zones) {
       const cx = (z.bounds.x + z.bounds.width / 2) * TILE_SIZE;
       const cy = z.bounds.y * TILE_SIZE + 8;
@@ -145,13 +143,13 @@ export class VillageScene extends Phaser.Scene {
   private updateAmbientLighting(gameMinute: number): void {
     if (!this.ambientOverlay) return;
     if (gameMinute < 330 || gameMinute >= 1260) {
-      this.ambientOverlay.setFillStyle(0x0b1530, 0.36); // Night
+      this.ambientOverlay.setFillStyle(0x0b1530, 0.36);
     } else if (gameMinute < 450) {
-      this.ambientOverlay.setFillStyle(0xf59e0b, 0.08); // Dawn warmth
+      this.ambientOverlay.setFillStyle(0xf59e0b, 0.08);
     } else if (gameMinute >= 1080) {
-      this.ambientOverlay.setFillStyle(0xd97706, 0.14); // Golden dusk
+      this.ambientOverlay.setFillStyle(0xd97706, 0.14);
     } else {
-      this.ambientOverlay.setFillStyle(0x000000, 0); // Clear daylight
+      this.ambientOverlay.setFillStyle(0x000000, 0);
     }
   }
 
@@ -179,13 +177,17 @@ export class VillageScene extends Phaser.Scene {
         })
         .setOrigin(0.5, 0.5);
 
+      const container = this.add.container(px, py, [ring, sprite, nameTag]);
+      container.setDepth(50 + v.position.y);
+
+      // Render speech bubbles on dedicated overlay container above roofs (120) and nameplates (150)
       const bubbleBg = this.add
-        .rectangle(0, -28, 168, 28, 0x0f172a, 0.92)
+        .rectangle(0, -30, 168, 28, 0x0f172a, 0.94)
         .setStrokeStyle(1, 0x38bdf8)
         .setVisible(false);
 
       const bubbleText = this.add
-        .text(0, -28, '', {
+        .text(0, -30, '', {
           fontFamily: 'Inter, system-ui, sans-serif',
           fontSize: '10px',
           color: '#f8fafc',
@@ -195,10 +197,20 @@ export class VillageScene extends Phaser.Scene {
         .setOrigin(0.5, 0.5)
         .setVisible(false);
 
-      const container = this.add.container(px, py, [ring, sprite, nameTag, bubbleBg, bubbleText]);
-      container.setDepth(50 + v.position.y);
+      const bubbleContainer = this.add.container(px, py, [bubbleBg, bubbleText]);
+      bubbleContainer.setDepth(220 + v.position.y);
 
-      vis = { container, sprite, ring, nameTag, bubbleBg, bubbleText, targetX: px, targetY: py };
+      vis = {
+        container,
+        bubbleContainer,
+        sprite,
+        ring,
+        nameTag,
+        bubbleBg,
+        bubbleText,
+        targetX: px,
+        targetY: py,
+      };
       this.visuals.set(v.id, vis);
     }
 
@@ -210,10 +222,10 @@ export class VillageScene extends Phaser.Scene {
     if (v.speechBubble) {
       const snippet = v.speechBubble.length > 72 ? `${v.speechBubble.slice(0, 69)}...` : v.speechBubble;
       vis.bubbleText.setText(snippet).setVisible(true);
-      const bounds = vis.bubbleText.getBounds();
-      vis.bubbleBg
-        .setSize(Math.min(185, Math.max(84, bounds.width + 12)), Math.max(24, bounds.height + 10))
-        .setVisible(true);
+      // Use unzoomed local text width/height (never camera-zoomed getBounds())
+      const w = Math.min(185, Math.max(84, vis.bubbleText.width + 14));
+      const h = Math.max(24, vis.bubbleText.height + 10);
+      vis.bubbleBg.setSize(w, h).setVisible(true);
     } else {
       vis.bubbleBg.setVisible(false);
       vis.bubbleText.setVisible(false);
@@ -228,7 +240,11 @@ export class VillageScene extends Phaser.Scene {
       if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
         vis.container.x += dx * lerp;
         vis.container.y += dy * lerp;
-        vis.container.setDepth(50 + Math.round(vis.container.y / TILE_SIZE));
+        vis.bubbleContainer.x = vis.container.x;
+        vis.bubbleContainer.y = vis.container.y;
+        const tileY = Math.round(vis.container.y / TILE_SIZE);
+        vis.container.setDepth(50 + tileY);
+        vis.bubbleContainer.setDepth(220 + tileY);
       }
     }
   }

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import threading
 from pathlib import Path
 from typing import Protocol
 
 from world_sim.models import DialogueTurn, MemoryEntry, WorldSnapshot
+
+logger = logging.getLogger("world_sim.repository")
+FIRESTORE_TIMEOUT_SEC = 5.0
 
 
 class WorldRepository(Protocol):
@@ -147,13 +151,14 @@ class SqliteWorldRepository:
         try:
             with self._lock:
                 self._conn.execute("SELECT 1").fetchone()
-            return True, f"sqlite:{self._db_path}"
-        except Exception as exc:
-            return False, f"sqlite_error:{exc}"
+            return True, "sqlite:ready"
+        except Exception:
+            logger.exception("SQLite health check failed")
+            return False, "sqlite:unavailable"
 
 
 class FirestoreWorldRepository:
-    """Google Cloud Firestore (Native) repository for Cloud Run nonprod/prod deployments."""
+    """Google Cloud Firestore (Native) repository using single-field indexed subcollections."""
 
     def __init__(self, project_id: str, database: str = "(default)") -> None:
         from google.cloud import firestore  # Lazy import so local dev works without GCP SDK
@@ -165,8 +170,12 @@ class FirestoreWorldRepository:
     def _world_doc(self, world_id: str):
         return self._client.collection("worlds").document(world_id)
 
+    def _villager_memories_col(self, world_id: str, villager_id: str):
+        # Per-villager subcollection avoids composite index requirement on (villagerId, createdAt DESC)
+        return self._world_doc(world_id).collection("villagers").document(villager_id).collection("memories")
+
     def load_snapshot(self, world_id: str) -> WorldSnapshot | None:
-        doc = self._world_doc(world_id).get()
+        doc = self._world_doc(world_id).get(timeout=FIRESTORE_TIMEOUT_SEC)
         if not doc.exists:
             return None
         data = doc.to_dict() or {}
@@ -178,11 +187,13 @@ class FirestoreWorldRepository:
         self._world_doc(snapshot.world_id).set(
             {"snapshot": snapshot.model_dump(mode="json", by_alias=True)},
             merge=True,
+            timeout=FIRESTORE_TIMEOUT_SEC,
         )
 
     def append_dialogue(self, world_id: str, turn: DialogueTurn) -> None:
         self._world_doc(world_id).collection("dialogue").document(turn.turn_id).set(
-            turn.model_dump(mode="json", by_alias=True)
+            turn.model_dump(mode="json", by_alias=True),
+            timeout=FIRESTORE_TIMEOUT_SEC,
         )
 
     def list_recent_dialogue(self, world_id: str, limit: int = 50) -> list[DialogueTurn]:
@@ -195,13 +206,14 @@ class FirestoreWorldRepository:
             .order_by("createdAt", direction=firestore.Query.DESCENDING)
             .limit(safe_limit)
         )
-        turns = [DialogueTurn.model_validate(d.to_dict()) for d in query.stream()]
+        turns = [DialogueTurn.model_validate(d.to_dict()) for d in query.stream(timeout=FIRESTORE_TIMEOUT_SEC)]
         turns.reverse()
         return turns
 
     def append_memory(self, world_id: str, memory: MemoryEntry) -> None:
-        self._world_doc(world_id).collection("memories").document(memory.memory_id).set(
-            memory.model_dump(mode="json", by_alias=True)
+        self._villager_memories_col(world_id, memory.villager_id).document(memory.memory_id).set(
+            memory.model_dump(mode="json", by_alias=True),
+            timeout=FIRESTORE_TIMEOUT_SEC,
         )
 
     def list_memories(self, world_id: str, villager_id: str, limit: int = 10) -> list[MemoryEntry]:
@@ -209,24 +221,26 @@ class FirestoreWorldRepository:
 
         safe_limit = max(1, min(limit, 50))
         query = (
-            self._world_doc(world_id)
-            .collection("memories")
-            .where("villagerId", "==", villager_id)
+            self._villager_memories_col(world_id, villager_id)
             .order_by("createdAt", direction=firestore.Query.DESCENDING)
             .limit(safe_limit)
         )
-        return [MemoryEntry.model_validate(d.to_dict()) for d in query.stream()]
+        return [MemoryEntry.model_validate(d.to_dict()) for d in query.stream(timeout=FIRESTORE_TIMEOUT_SEC)]
 
     def clear_world(self, world_id: str) -> None:
         wdoc = self._world_doc(world_id)
-        for col in ("dialogue", "memories"):
-            for snap in wdoc.collection(col).stream():
-                snap.reference.delete()
-        wdoc.delete()
+        for snap in wdoc.collection("dialogue").stream(timeout=FIRESTORE_TIMEOUT_SEC):
+            snap.reference.delete(timeout=FIRESTORE_TIMEOUT_SEC)
+        for vdoc in wdoc.collection("villagers").list_documents():
+            for msnap in vdoc.collection("memories").stream(timeout=FIRESTORE_TIMEOUT_SEC):
+                msnap.reference.delete(timeout=FIRESTORE_TIMEOUT_SEC)
+            vdoc.delete(timeout=FIRESTORE_TIMEOUT_SEC)
+        wdoc.delete(timeout=FIRESTORE_TIMEOUT_SEC)
 
     def health_check(self) -> tuple[bool, str]:
         try:
-            self._client.collection("worlds").limit(1).get()
-            return True, f"firestore:{self._project_id}/{self._database}"
-        except Exception as exc:
-            return False, f"firestore_error:{exc}"
+            self._client.collection("worlds").limit(1).get(timeout=FIRESTORE_TIMEOUT_SEC)
+            return True, "firestore:ready"
+        except Exception:
+            logger.exception("Firestore health check failed")
+            return False, "firestore:unavailable"

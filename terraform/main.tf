@@ -5,10 +5,19 @@ terraform {
       source  = "hashicorp/google"
       version = "~> 6.0"
     }
+    google-beta = {
+      source  = "hashicorp/google-beta"
+      version = "~> 6.0"
+    }
   }
 }
 
 provider "google" {
+  project = var.project_id
+  region  = var.region
+}
+
+provider "google-beta" {
   project = var.project_id
   region  = var.region
 }
@@ -24,6 +33,13 @@ locals {
     owner       = var.owner_team
     cost_center = var.cost_center
   }
+}
+
+# Materialize Google-managed IAP Service Agent for Pattern 1B Direct Cloud Run IAP
+resource "google_project_service_identity" "iap" {
+  provider = google-beta
+  project  = var.project_id
+  service  = "iap.googleapis.com"
 }
 
 # Dedicated least-privilege Service Account for Cloud Run Simulation & WS Gateway
@@ -50,17 +66,35 @@ resource "google_project_iam_member" "gateway_trace" {
   member  = "serviceAccount:${google_service_account.gateway.email}"
 }
 
+resource "google_project_iam_member" "gateway_modelarmor" {
+  project = var.project_id
+  role    = "roles/modelarmor.user"
+  member  = "serviceAccount:${google_service_account.gateway.email}"
+}
+
+resource "google_project_iam_member" "gateway_dlp" {
+  project = var.project_id
+  role    = "roles/dlp.user"
+  member  = "serviceAccount:${google_service_account.gateway.email}"
+}
+
 # Cloud Run v2 Service — Pattern 1B Direct Cloud Run IAP (Zero Public IAM)
 resource "google_cloud_run_v2_service" "gateway" {
+  provider            = google-beta
   name                = "world-sim-gateway-${var.env}"
   location            = var.region
   ingress             = "INGRESS_TRAFFIC_ALL"
+  launch_stage        = "BETA"
+  iap_enabled         = var.enable_direct_iap
   deletion_protection = var.env == "prod"
   labels              = local.common_labels
   depends_on = [
     google_project_iam_member.gateway_firestore,
     google_project_iam_member.gateway_vertex,
     google_project_iam_member.gateway_trace,
+    google_project_iam_member.gateway_modelarmor,
+    google_project_iam_member.gateway_dlp,
+    google_project_service_identity.iap,
   ]
 
   template {
@@ -95,6 +129,10 @@ resource "google_cloud_run_v2_service" "gateway" {
         value = var.project_id
       }
       env {
+        name  = "GCP_REGION"
+        value = var.region
+      }
+      env {
         name  = "GOOGLE_GENAI_USE_VERTEXAI"
         value = "TRUE"
       }
@@ -109,6 +147,18 @@ resource "google_cloud_run_v2_service" "gateway" {
       env {
         name  = "MODEL_ORCHESTRATOR"
         value = "gemini-4-hydrogen"
+      }
+      env {
+        name  = "MODEL_ARMOR_TEMPLATE"
+        value = var.model_armor_template
+      }
+      env {
+        name  = "DLP_DEIDENTIFY_TEMPLATE"
+        value = var.dlp_deidentify_template
+      }
+      env {
+        name  = "REQUIRE_LIVE_MODEL_ARMOR"
+        value = tostring(var.require_live_model_armor)
       }
       env {
         name  = "IAP_AUDIENCE"
@@ -130,8 +180,17 @@ resource "google_cloud_run_v2_service" "gateway" {
   }
 }
 
-# Explicit Zero-Trust IAM bindings (strictly validated allowlist in variables.tf)
-resource "google_cloud_run_v2_service_iam_member" "iap_invokers" {
+# Allow Google IAP Service Agent to invoke the Cloud Run backend
+resource "google_cloud_run_v2_service_iam_member" "iap_service_agent_invoker" {
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.gateway.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_project_service_identity.iap.email}"
+}
+
+# Explicit Zero-Trust IAM bindings for authenticated callers (strict allowlist in variables.tf)
+resource "google_cloud_run_v2_service_iam_member" "direct_invokers" {
   for_each = toset(var.iap_allowed_principals)
   project  = var.project_id
   location = var.region
@@ -140,7 +199,17 @@ resource "google_cloud_run_v2_service_iam_member" "iap_invokers" {
   member   = each.value
 }
 
+resource "google_iap_web_cloud_run_service_iam_member" "iap_accessors" {
+  for_each               = var.enable_direct_iap ? toset(var.iap_allowed_principals) : toset([])
+  provider               = google-beta
+  project                = var.project_id
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.gateway.name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = each.value
+}
+
 output "gateway_url" {
-  description = "HTTPS endpoint for World-Sim Cloud Run gateway (protected by Pattern 1B IAP)."
+  description = "HTTPS endpoint for World-Sim Cloud Run gateway (protected by Pattern 1B Direct IAP)."
   value       = google_cloud_run_v2_service.gateway.uri
 }

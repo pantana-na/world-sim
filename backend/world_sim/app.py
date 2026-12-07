@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -29,12 +29,13 @@ from world_sim.repository import FirestoreWorldRepository, SqliteWorldRepository
 from world_sim.security import (
     IdempotencyStore,
     SlidingWindowRateLimiter,
+    authenticate_headers,
     is_local_dev_allowed,
     resolve_authenticated_caller,
-    verify_iap_jwt,
 )
 
 logger = logging.getLogger("world_sim.app")
+MAX_WS_MESSAGE_BYTES = 4096
 
 
 class WebSocketHub:
@@ -42,6 +43,10 @@ class WebSocketHub:
 
     def __init__(self) -> None:
         self._clients: set[WebSocket] = set()
+
+    @property
+    def client_count(self) -> int:
+        return len(self._clients)
 
     async def connect(self, ws: WebSocket) -> None:
         await ws.accept()
@@ -51,6 +56,8 @@ class WebSocketHub:
         self._clients.discard(ws)
 
     async def broadcast_json(self, payload: dict[str, Any]) -> None:
+        if not self._clients:
+            return
         stale: list[WebSocket] = []
         for ws in list(self._clients):
             try:
@@ -95,15 +102,24 @@ def create_app(
             async def _loop() -> None:
                 while True:
                     await asyncio.sleep(tick_interval_sec)
-                    pairs = sim.step_deterministic(ticks=1)
-                    for a_id, b_id in pairs:
-                        sim.schedule_npc_conversation(a_id, b_id)
-                    await ws_hub.broadcast_json(
-                        {
-                            "type": "world_tick",
-                            "snapshot": sim.get_snapshot().model_dump(mode="json", by_alias=True),
-                        }
-                    )
+                    try:
+                        # Skip idle tick work when paused and no clients are listening
+                        if sim.speed == 0 and ws_hub.client_count == 0:
+                            continue
+                        pairs, snap = await sim.step_async(ticks=1)
+                        for a_id, b_id in pairs:
+                            sim.schedule_npc_conversation(a_id, b_id)
+                        if ws_hub.client_count > 0:
+                            await ws_hub.broadcast_json(
+                                {
+                                    "type": "world_tick",
+                                    "snapshot": snap.model_dump(mode="json", by_alias=True),
+                                }
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("Simulation tick error; continuing loop safely")
 
             tick_task = asyncio.create_task(_loop())
         try:
@@ -129,6 +145,19 @@ def create_app(
             allow_headers=["*"],
         )
 
+    @app.middleware("http")
+    async def _security_headers_middleware(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none';",
+        )
+        return response
+
     @app.exception_handler(Exception)
     async def _safe_exception_handler(_request: Any, exc: Exception) -> JSONResponse:
         # Never leak stack traces in API responses (SPEC §9 Step 3)
@@ -144,14 +173,14 @@ def create_app(
 
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
-        repo_ok, repo_detail = sim.repo.health_check()
+        repo_ok, repo_status = await asyncio.to_thread(sim.repo.health_check)
         cog_status = sim.cognitive.cognitive_status.value
         code = status.HTTP_200_OK if repo_ok else status.HTTP_503_SERVICE_UNAVAILABLE
         return JSONResponse(
             status_code=code,
             content={
                 "status": "ok" if repo_ok else "UPSTREAM_UNAVAILABLE_DEGRADED",
-                "repository": repo_detail,
+                "repository": repo_status,
                 "cognitiveStatus": cog_status,
                 "as_of_timestamp": datetime.now(tz=UTC).isoformat(),
             },
@@ -173,7 +202,7 @@ def create_app(
     ) -> dict[str, Any]:
         if villager_id not in sim.villagers:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Villager not found")
-        memories = sim.repo.list_memories(sim.world_id, villager_id, limit=limit)
+        memories = await asyncio.to_thread(sim.repo.list_memories, sim.world_id, villager_id, limit)
         return {
             "villagerId": villager_id,
             "memories": [m.model_dump(mode="json", by_alias=True) for m in memories],
@@ -185,14 +214,19 @@ def create_app(
         caller: str = Depends(resolve_authenticated_caller),
         x_idempotency_key: str | None = Header(default=None),
     ) -> JSONResponse:
-        if x_idempotency_key:
-            cached = idempotency.get(f"{caller}:control:{x_idempotency_key}")
-            if cached:
-                return JSONResponse(status_code=cached.status_code, content=cached.payload)
-        snap = sim.set_speed(body.speed).model_dump(mode="json", by_alias=True)
+        composite = f"{caller}:control:{x_idempotency_key}" if x_idempotency_key else None
+        if composite:
+            async with idempotency.lock_for(composite):
+                cached = idempotency.get(composite)
+                if cached:
+                    return JSONResponse(status_code=cached.status_code, content=cached.payload)
+                snap = (await sim.set_speed_async(body.speed)).model_dump(mode="json", by_alias=True)
+                await ws_hub.broadcast_json({"type": "world_tick", "snapshot": snap})
+                idempotency.put(composite, status.HTTP_200_OK, snap)
+                return JSONResponse(status_code=status.HTTP_200_OK, content=snap)
+
+        snap = (await sim.set_speed_async(body.speed)).model_dump(mode="json", by_alias=True)
         await ws_hub.broadcast_json({"type": "world_tick", "snapshot": snap})
-        if x_idempotency_key:
-            idempotency.put(f"{caller}:control:{x_idempotency_key}", status.HTTP_200_OK, snap)
         return JSONResponse(status_code=status.HTTP_200_OK, content=snap)
 
     @app.post("/api/v1/world/reset")
@@ -206,14 +240,19 @@ def create_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Explicit human confirmation (confirm=true) required to reset village",
             )
-        if x_idempotency_key:
-            cached = idempotency.get(f"{caller}:reset:{x_idempotency_key}")
-            if cached:
-                return JSONResponse(status_code=cached.status_code, content=cached.payload)
-        snap = sim.reset_world().model_dump(mode="json", by_alias=True)
+        composite = f"{caller}:reset:{x_idempotency_key}" if x_idempotency_key else None
+        if composite:
+            async with idempotency.lock_for(composite):
+                cached = idempotency.get(composite)
+                if cached:
+                    return JSONResponse(status_code=cached.status_code, content=cached.payload)
+                snap = (await sim.reset_world_async()).model_dump(mode="json", by_alias=True)
+                await ws_hub.broadcast_json({"type": "world_snapshot", "snapshot": snap})
+                idempotency.put(composite, status.HTTP_200_OK, snap)
+                return JSONResponse(status_code=status.HTTP_200_OK, content=snap)
+
+        snap = (await sim.reset_world_async()).model_dump(mode="json", by_alias=True)
         await ws_hub.broadcast_json({"type": "world_snapshot", "snapshot": snap})
-        if x_idempotency_key:
-            idempotency.put(f"{caller}:reset:{x_idempotency_key}", status.HTTP_200_OK, snap)
         return JSONResponse(status_code=status.HTTP_200_OK, content=snap)
 
     @app.post("/api/v1/villagers/{villager_id}/chat", response_model=PlayerChatResponse)
@@ -226,62 +265,64 @@ def create_app(
         if villager_id not in sim.villagers:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Villager not found")
 
-        if x_idempotency_key:
-            cached = idempotency.get(f"{caller}:chat:{villager_id}:{x_idempotency_key}")
-            if cached:
-                return JSONResponse(status_code=cached.status_code, content=cached.payload)
+        async def _execute_chat() -> JSONResponse:
+            if not rate_limiter.check_and_record(caller):
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Player chat rate limit exceeded (max 10 messages per minute)",
+                )
+            try:
+                resp = await sim.handle_player_chat(
+                    villager_id=villager_id,
+                    message=body.message,
+                    caller_email=caller,
+                )
+            except GuardrailBlockedError as exc:
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
+                )
+            except CognitiveDegradedError:
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={
+                        "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
+                        "as_of_timestamp": datetime.now(tz=UTC).isoformat(),
+                        "detail": "Cognitive engine temporarily unavailable; villager daily routines remain active.",
+                    },
+                )
 
-        if not rate_limiter.check_and_record(caller):
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Player chat rate limit exceeded (max 10 messages per minute)",
+            payload = resp.model_dump(mode="json", by_alias=True)
+            await ws_hub.broadcast_json(
+                {
+                    "type": "dialogue_turn",
+                    "turns": [payload["turn"], payload["reply"]],
+                    "snapshot": sim.get_snapshot().model_dump(mode="json", by_alias=True),
+                }
             )
+            return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
 
-        try:
-            resp = await sim.handle_player_chat(
-                villager_id=villager_id,
-                message=body.message,
-                caller_email=caller,
-            )
-        except GuardrailBlockedError as exc:
-            return JSONResponse(
-                status_code=status.HTTP_403_FORBIDDEN,
-                content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
-            )
-        except CognitiveDegradedError:
-            return JSONResponse(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                content={
-                    "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
-                    "as_of_timestamp": datetime.now(tz=UTC).isoformat(),
-                    "detail": "Cognitive engine temporarily unavailable; villager daily routines remain active.",
-                },
-            )
+        composite = f"{caller}:chat:{villager_id}:{x_idempotency_key}" if x_idempotency_key else None
+        if composite:
+            async with idempotency.lock_for(composite):
+                cached = idempotency.get(composite)
+                if cached:
+                    return JSONResponse(status_code=cached.status_code, content=cached.payload)
+                response = await _execute_chat()
+                if response.status_code == status.HTTP_200_OK:
+                    import json
 
-        payload = resp.model_dump(mode="json", by_alias=True)
-        await ws_hub.broadcast_json(
-            {
-                "type": "dialogue_turn",
-                "turns": [payload["turn"], payload["reply"]],
-                "snapshot": sim.get_snapshot().model_dump(mode="json", by_alias=True),
-            }
-        )
-        if x_idempotency_key:
-            idempotency.put(f"{caller}:chat:{villager_id}:{x_idempotency_key}", status.HTTP_200_OK, payload)
-        return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
+                    idempotency.put(composite, response.status_code, json.loads(bytes(response.body).decode("utf-8")))
+                return response
+
+        return await _execute_chat()
 
     @app.websocket("/ws/world")
     async def ws_world(ws: WebSocket) -> None:
-        # Enforce same Pattern 1B IAP check on WebSocket handshake
-        iap_jwt = ws.headers.get("x-goog-iap-jwt-assertion", "").strip()
-        audience = os.getenv("IAP_AUDIENCE", "").strip()
-        if iap_jwt:
-            try:
-                verify_iap_jwt(iap_jwt, audience)
-            except Exception:
-                await ws.close(code=1008)
-                return
-        elif not is_local_dev_allowed():
+        client_host = ws.client.host if ws.client else None
+        try:
+            authenticate_headers(ws.headers, client_host=client_host)
+        except HTTPException:
             await ws.close(code=1008)
             return
 
@@ -295,9 +336,14 @@ def create_app(
             )
             while True:
                 msg = await ws.receive_text()
+                if len(msg.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
+                    await ws.close(code=1009)
+                    return
                 if msg.strip().lower() == "ping":
                     await ws.send_json({"type": "pong"})
         except WebSocketDisconnect:
+            pass
+        finally:
             ws_hub.disconnect(ws)
 
     # Mount built Phaser 3 + React SPA bundle when present (Cloud Run single-origin Pattern 1B)

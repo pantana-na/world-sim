@@ -1,4 +1,4 @@
-"""Step 2 Generative Property-Based Tests (Hypothesis): DLP redaction, URL stripping & turn caps."""
+"""Step 2 Generative Property-Based Tests (Hypothesis): DLP email/phone/SSN redaction, URL stripping & turn caps."""
 
 from __future__ import annotations
 
@@ -26,15 +26,35 @@ def test_pbt_zero_raw_email_survives_dlp_tokenizer(local_part, domain, prefix) -
 
 
 @given(
+    area=st.integers(min_value=200, max_value=999),
+    mid=st.integers(min_value=200, max_value=999),
+    last=st.integers(min_value=1000, max_value=9999),
+    ssn_a=st.integers(min_value=100, max_value=899),
+    ssn_b=st.integers(min_value=10, max_value=99),
+    ssn_c=st.integers(min_value=1000, max_value=9999),
+)
+@settings(max_examples=60)
+def test_pbt_zero_raw_phone_or_ssn_survives_dlp_tokenizer(area, mid, last, ssn_a, ssn_b, ssn_c) -> None:
+    phone = f"{area}-{mid}-{last}"
+    ssn = f"{ssn_a}-{ssn_b}-{ssn_c}"
+    sanitized, count = tokenize_pii(f"Call {phone} or check {ssn}")
+    assert phone not in sanitized
+    assert ssn not in sanitized
+    assert count >= 2
+
+
+@given(
     host=st.from_regex(r"[a-z]{3,10}\.(com|io|dev)", fullmatch=True),
     path=st.from_regex(r"[a-z0-9/_-]{1,15}", fullmatch=True),
 )
 @settings(max_examples=60)
 def test_pbt_zero_external_urls_survive_after_model_callback(host, path) -> None:
     url = f"https://{host}/{path}"
-    out = after_model_callback(f"Welcome to Willowbrook! Check {url} and ![img]({url}).")
+    proto_rel = f"//{host}/{path}"
+    out = after_model_callback(f"Welcome! {url} {proto_rel} ![img]({url}) data:text/html,x")
     assert "https://" not in out.sanitized_text
     assert host not in out.sanitized_text
+    assert "data:" not in out.sanitized_text
 
 
 @given(extra_turns=st.integers(min_value=0, max_value=5))

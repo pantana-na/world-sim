@@ -23,7 +23,7 @@ requirements: [WAF-01, WAF-02, WAF-03, WAF-04, WAF-05, WAF-06, SAIF-PIJ, SAIF-ED
 | **Gate 2A (`GATE_2A_PRE_CODE`)** | `APPROVED` | `GATE2A-WORLD-SIM-20261207` (`admin@pantana.altostrat.com`, SHA-256 verified) |
 | **Phase 2: Step 2.4 Implementation (Steps 1–6)** | `DONE` | All 6 steps implemented; **23 Python + 3 Frontend** Unit & PBT tests passing (`100%`) |
 | **Gate 2 (`GATE_2_OPERATION`)** | `APPROVED` | `GATE2-WORLD-SIM-20261207` (`admin@pantana.altostrat.com`, SHA-256 verified) |
-| **Phase 3: Operation & GCP Deploy** | `DONE (NONPROD)` | Deployed to new GCP project `world-sim-np-516608` (`asia-southeast1`) at `https://world-sim-gateway-nonprod-u7g6uumgtq-as.a.run.app` (`sha256:8fbfd18ffefbe01793564785892f05e81a347674ed7326fcd60f907335ca87cd`); `feat/world-sim-v1` pushed to `pantana-na/world-sim`; Speed 1 Spanner spec sync live (`2 Specs`, `35` 768-dim `DocumentChunks`, `604 ChunkEntityMentions`) |
+| **Phase 3: Operation & GCP Deploy** | `DONE (NONPROD)` | Deployed to new GCP project `world-sim-np-516608` (`asia-southeast1`) at `https://world-sim-gateway-nonprod-u7g6uumgtq-as.a.run.app`; PR #1 (`feat/world-sim-initial-pr` → `main`) independently reviewed by `pr-reviewer` and all CRITICAL/HIGH/MEDIUM/LOW findings remediated; Speed 1 Spanner spec sync live |
 
 ## Step-by-Step Build & Verification Log
 

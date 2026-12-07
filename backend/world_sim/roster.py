@@ -194,6 +194,14 @@ def create_initial_villagers() -> list[VillagerState]:
 
 def active_schedule_block(villager: VillagerState, game_minute: int) -> ScheduleBlock:
     """Return the schedule block covering `game_minute` (0..1439)."""
+    if not villager.schedule:
+        return ScheduleBlock(
+            startMinute=0,
+            endMinute=1440,
+            zoneId=villager.home_zone,
+            activity=ActivityType.IDLE,
+            description="Taking a quiet moment in Willowbrook",
+        )
     minute = game_minute % 1440
     for block in villager.schedule:
         if block.start_minute <= minute < block.end_minute:

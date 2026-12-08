@@ -23,8 +23,8 @@ requirements: [WAF-01, WAF-02, WAF-03, WAF-04, WAF-05, WAF-06, SAIF-PIJ, SAIF-ED
 | **Gate 2A (`GATE_2A_PRE_CODE`)** | `APPROVED` | `GATE2A-WORLD-SIM-20261207` (`admin@pantana.altostrat.com`, SHA-256 verified) |
 | **Phase 2: Step 2.4 Implementation (Steps 1–6)** | `DONE` | All 6 steps implemented & hardened; **28 Python + 3 Frontend** Unit & PBT tests + **5/5** safety evals passing (`100%`) |
 | **Gate 2 (`GATE_2_OPERATION`)** | `APPROVED` | `GATE2-WORLD-SIM-20261207` (`admin@pantana.altostrat.com`, SHA-256 verified) |
-| **Independent PR #1 Review** | `APPROVE_WITH_NITS` | PR #1 (`https://github.com/pantana-na/world-sim/pull/1`, `feat/world-sim-initial-pr` → `main`) audited by independent `pr-reviewer` (`REQUEST_CHANGES` → all F-01–F-15 + R-01/R-02/R-04 remediated → `APPROVE_WITH_NITS`) |
-| **Phase 3: Non-Prod Deployment** | `DONE (LIVE)` | Deployed to dedicated new GCP project `world-sim-np-516608` (`asia-southeast1`) at `https://world-sim-gateway-nonprod-u7g6uumgtq-as.a.run.app` (revision `world-sim-gateway-nonprod-00002-4gm`, `sha256:8ac793ae1fbefcc8bb77ef6f410599528a42f80b4333ad834b4a6ffb80aff5e8`, declarative Direct IAP `HTTP 302`); Speed 1 Spanner spec sync live |
+| **Independent PR #1 Review** | `MERGED` | PR #1 (`https://github.com/pantana-na/world-sim/pull/1`, `feat/world-sim-initial-pr` → `main`) audited by independent `pr-reviewer` (`APPROVE_WITH_NITS`) and merged into `main` (`d990511`) |
+| **Phase 3: Non-Prod Deployment & Full 10-Stage Cloud Build CI/CD** | `DONE (LIVE)` | Live at `https://world-sim-gateway-nonprod-u7g6uumgtq-as.a.run.app` (`world-sim-np-516608`, `asia-southeast1`, revision `world-sim-gateway-nonprod-00010-h9p`, `100% LATEST`, Direct IAP `HTTP 302`). Verified 10/10 green Cloud Build runs (`733a9665` repo `cloudbuild.yaml` & `5158403e` upstream `cloudbuild.app-template.yaml` verbatim; `requestedVerifyOption: VERIFIED`, `CLOUD_LOGGING_ONLY`, `0` HIGH/CRITICAL CVEs, Speed-1 Spanner sync `45` chunks / `633` mentions) |
 
 ## Step-by-Step Build & Verification Log
 

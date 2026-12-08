@@ -203,7 +203,7 @@ steps:
 
         gate_stage, proposal_id, hitl_url, token, iap_aud = sys.argv[1:6]
         root = pathlib.Path(".")
-        patterns = [("specs/features", "*.md"), ("specs/plan", "*.md"), ("artifacts", "*.xml"), ("artifacts", "*.json")]
+        patterns = [("specs/features", "*.md"), ("specs/plan", "*.md")]
         if gate_stage == "GATE_3_PROD_DEPLOY":
             patterns.append(("docs", "codemender-*.md"))
         files = []

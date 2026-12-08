@@ -123,7 +123,10 @@ def _invoke_live_model_armor(text: str, stage: str) -> None:
     try:
         from google.cloud import modelarmor_v1  # type: ignore[import-untyped]
 
-        client = modelarmor_v1.ModelArmorClient()
+        loc_match = re.search(r"/locations/([^/]+)/templates/", template)
+        loc = loc_match.group(1) if loc_match else os.getenv("GCP_REGION", "asia-southeast1")
+        client_opts = {"api_endpoint": f"modelarmor.{loc}.rep.googleapis.com"} if loc and loc != "global" else None
+        client = modelarmor_v1.ModelArmorClient(client_options=client_opts)
         if stage in ("before_agent", "before_model", "after_tool"):
             req = modelarmor_v1.SanitizeUserPromptRequest(
                 name=template,

@@ -157,6 +157,10 @@ resource "google_cloud_run_v2_service" "gateway" {
         value = var.dlp_deidentify_template
       }
       env {
+        name  = "DLP_INSPECT_TEMPLATE"
+        value = var.dlp_inspect_template
+      }
+      env {
         name  = "REQUIRE_LIVE_MODEL_ARMOR"
         value = tostring(var.env == "prod" ? true : var.require_live_model_armor)
       }

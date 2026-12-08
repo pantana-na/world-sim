@@ -5,8 +5,26 @@ spec_kind: PLAN
 workload_type: Hybrid
 lifecycle_status: ACTIVE
 owner_id: team-world-sim
+owner_email: admin@pantana.altostrat.com
 services: [svc-world-sim-gateway, svc-world-sim-agents]
-apis: [world-sim-ws-v1, world-sim-rest-v1]
+apis:
+  - id: world-sim-rest-v1
+    service_id: svc-world-sim-gateway
+    method: POST
+    path: /api/v1/world
+    version: v1
+    is_public: false
+    latency_budget_ms: 400
+    criticality: HIGH
+  - id: world-sim-ws-v1
+    service_id: svc-world-sim-gateway
+    method: GET
+    path: /ws/world
+    version: v1
+    is_public: false
+    latency_budget_ms: 250
+    criticality: HIGH
+adrs: [ADR-338002]
 requirements: [WAF-01, WAF-02, WAF-03, WAF-04, WAF-05, WAF-06, SAIF-PIJ, SAIF-EDH, SAIF-RAC, SAIF-DMS, SAIF-MST, GOV-R13]
 ---
 

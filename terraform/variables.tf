@@ -55,6 +55,12 @@ variable "dlp_deidentify_template" {
   default     = ""
 }
 
+variable "dlp_inspect_template" {
+  description = "Optional Google Cloud DLP inspect template resource name paired with dlp_deidentify_template."
+  type        = string
+  default     = ""
+}
+
 variable "require_live_model_armor" {
   description = "Fail closed if MODEL_ARMOR_TEMPLATE is unset (recommended true in prod)."
   type        = bool

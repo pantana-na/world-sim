@@ -61,6 +61,8 @@ class ScheduleBlock(BaseModel):
     zone_id: ZoneId = Field(alias="zoneId")
     activity: ActivityType
     description: str = Field(min_length=1, max_length=200)
+    is_adapted: bool = Field(alias="isAdapted", default=False)
+    reason: str | None = Field(default=None, max_length=160)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -69,6 +71,55 @@ class ScheduleBlock(BaseModel):
         if self.end_minute <= self.start_minute:
             raise ValueError("endMinute must be strictly greater than startMinute")
         return self
+
+
+class ScheduleMutation(BaseModel):
+    """Advisory same-day schedule adaptation proposed by Gemini 4 and validated deterministically."""
+
+    start_minute: int = Field(alias="startMinute", ge=0, le=1439)
+    end_minute: int = Field(alias="endMinute", ge=1, le=1440)
+    zone_id: ZoneId = Field(alias="zoneId")
+    activity: ActivityType
+    description: str = Field(min_length=1, max_length=160)
+    reason: str = Field(min_length=1, max_length=160)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    @model_validator(mode="after")
+    def _validate_range(self) -> ScheduleMutation:
+        if self.end_minute <= self.start_minute:
+            raise ValueError("endMinute must be strictly greater than startMinute")
+        return self
+
+
+class ConversationReaction(BaseModel):
+    """Structured single-call Gemini 4 Player-to-NPC reaction (reply + optional mood/schedule change)."""
+
+    reply: str = Field(min_length=1, max_length=400)
+    mood: str | None = Field(default=None, max_length=32)
+    schedule_change: ScheduleMutation | None = Field(alias="scheduleChange", default=None)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class NpcConversationOutcome(BaseModel):
+    """Structured single-call outcome for both participants at the end of an NPC-to-NPC chat."""
+
+    v1_mood: str | None = Field(alias="v1Mood", default=None, max_length=32)
+    v1_schedule_change: ScheduleMutation | None = Field(alias="v1ScheduleChange", default=None)
+    v2_mood: str | None = Field(alias="v2Mood", default=None, max_length=32)
+    v2_schedule_change: ScheduleMutation | None = Field(alias="v2ScheduleChange", default=None)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class NextDaySchedulePlan(BaseModel):
+    """Structured Next-Day Re-Planning output (`PLAN_DAILY_ROUTINE`) normalized onto [0, 1440)."""
+
+    blocks: list[ScheduleBlock] = Field(default_factory=list, max_length=16)
+    reflection: str = Field(min_length=1, max_length=240)
+
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class VillagerState(BaseModel):
@@ -189,5 +240,8 @@ class PlayerChatResponse(BaseModel):
     turn: DialogueTurn
     reply: DialogueTurn
     cognitive_status: CognitiveStatus = Field(alias="cognitiveStatus")
+    mood: str | None = None
+    schedule_adapted: bool = Field(alias="scheduleAdapted", default=False)
+    adaptation_summary: str | None = Field(alias="adaptationSummary", default=None)
 
     model_config = ConfigDict(populate_by_name=True)

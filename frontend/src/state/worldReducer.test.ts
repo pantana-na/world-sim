@@ -132,6 +132,46 @@ describe('worldReducer deterministic unit tests', () => {
     expect(resolvePauseToggleSpeed(0, 1)).toBe(1);
   });
 
+  it('preserves adapted schedule metadata across ticks and clears on reset snapshot', () => {
+    const adaptedVillager: VillagerState = {
+      ...sampleVillager('clara-baker'),
+      mood: 'excited',
+      schedule: [
+        {
+          startMinute: 0,
+          endMinute: 1440,
+          zoneId: 'inn',
+          activity: 'SOCIALIZING',
+          description: 'Meeting visitor at Lantern Inn',
+          isAdapted: true,
+          reason: 'Visitor invited Clara to Lantern Inn',
+        },
+      ],
+    };
+    const snap: WorldSnapshot = {
+      worldId: 'willowbrook-v1',
+      day: 1,
+      gameMinute: 400,
+      speed: 1,
+      cognitiveStatus: 'ONLINE',
+      cognitiveStatusDetail: null,
+      villagers: [adaptedVillager],
+      recentDialogue: [],
+    };
+    const state1 = worldReducer(initialWorldUiState, { type: 'TICK_RECEIVED', snapshot: snap });
+    expect(state1.snapshot?.villagers[0].mood).toBe('excited');
+    expect(state1.snapshot?.villagers[0].schedule[0].isAdapted).toBe(true);
+    expect(state1.snapshot?.villagers[0].schedule[0].reason).toBe('Visitor invited Clara to Lantern Inn');
+
+    const resetSnap: WorldSnapshot = {
+      ...snap,
+      gameMinute: 360,
+      villagers: [sampleVillager('clara-baker')],
+    };
+    const state2 = worldReducer(state1, { type: 'SNAPSHOT_RECEIVED', snapshot: resetSnap });
+    expect(state2.snapshot?.villagers[0].schedule).toHaveLength(0);
+  });
+
   it('validates chat drafts and formats game clock accurately', () => {
     expect(validateChatDraft('   ').valid).toBe(false);
     expect(validateChatDraft('a'.repeat(MAX_CHAT_LENGTH + 1)).valid).toBe(false);

@@ -302,6 +302,10 @@ body {
   margin-top: 0.35rem;
 }
 
+.chat-feedback.info {
+  color: #6ee7b7;
+}
+
 .schedule-strip,
 .memories {
   margin-top: 0.6rem;
@@ -338,6 +342,21 @@ body {
   border-color: #38bdf8;
   color: #f8fafc;
   font-weight: 600;
+}
+
+.sched-item.adapted {
+  border-color: #f59e0b;
+}
+
+.adapted-tag {
+  background: rgba(245, 158, 11, 0.22);
+  border-radius: 3px;
+  color: #fcd34d;
+  font-size: 0.62rem;
+  font-weight: 700;
+  margin-left: 0.3rem;
+  padding: 0.04rem 0.26rem;
+  text-transform: uppercase;
 }
 
 .memories ul {

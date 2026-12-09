@@ -95,6 +95,17 @@ def create_app(
     rate_limiter = SlidingWindowRateLimiter(max_requests=10, window_sec=60.0)
     idempotency = IdempotencyStore(ttl_sec=300.0)
 
+    async def _broadcast_async_snapshot(snap: Any) -> None:
+        if ws_hub.client_count > 0:
+            await ws_hub.broadcast_json(
+                {
+                    "type": "world_tick",
+                    "snapshot": snap.model_dump(mode="json", by_alias=True),
+                }
+            )
+
+    sim.on_snapshot_updated = _broadcast_async_snapshot
+
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         tick_task: asyncio.Task[None] | None = None
@@ -240,20 +251,36 @@ def create_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Explicit human confirmation (confirm=true) required to reset village",
             )
+        async def _execute_reset() -> JSONResponse:
+            try:
+                snap = (await sim.reset_world_async()).model_dump(mode="json", by_alias=True)
+            except TimeoutError:
+                logger.warning("World reset timed out against repository")
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={
+                        "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
+                        "as_of_timestamp": datetime.now(tz=UTC).isoformat(),
+                        "detail": "World reset timed out while clearing storage; please retry in a moment.",
+                    },
+                )
+            await ws_hub.broadcast_json({"type": "world_snapshot", "snapshot": snap})
+            return JSONResponse(status_code=status.HTTP_200_OK, content=snap)
+
         composite = f"{caller}:reset:{x_idempotency_key}" if x_idempotency_key else None
         if composite:
             async with idempotency.lock_for(composite):
                 cached = idempotency.get(composite)
                 if cached:
                     return JSONResponse(status_code=cached.status_code, content=cached.payload)
-                snap = (await sim.reset_world_async()).model_dump(mode="json", by_alias=True)
-                await ws_hub.broadcast_json({"type": "world_snapshot", "snapshot": snap})
-                idempotency.put(composite, status.HTTP_200_OK, snap)
-                return JSONResponse(status_code=status.HTTP_200_OK, content=snap)
+                resp = await _execute_reset()
+                if resp.status_code == status.HTTP_200_OK:
+                    import json
 
-        snap = (await sim.reset_world_async()).model_dump(mode="json", by_alias=True)
-        await ws_hub.broadcast_json({"type": "world_snapshot", "snapshot": snap})
-        return JSONResponse(status_code=status.HTTP_200_OK, content=snap)
+                    idempotency.put(composite, resp.status_code, json.loads(bytes(resp.body).decode("utf-8")))
+                return resp
+
+        return await _execute_reset()
 
     @app.post("/api/v1/villagers/{villager_id}/chat", response_model=PlayerChatResponse)
     async def chat_with_villager(

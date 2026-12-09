@@ -30,7 +30,9 @@ export function App() {
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
   const [chatSending, setChatSending] = useState(false);
-  const [chatFeedbackById, setChatFeedbackById] = useState<Record<string, string | null>>({});
+  const [chatFeedbackById, setChatFeedbackById] = useState<
+    Record<string, { text: string; tone: 'error' | 'info' } | null>
+  >({});
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
@@ -194,22 +196,25 @@ export function App() {
     [state.transcript, state.selectedVillagerId],
   );
 
-  // Scoped memory fetch: triggers only on villager switch, reset, or when the selected villager actually speaks/listens
+  // Scoped, debounced memory fetch: avoids double-fetching on multi-turn NPC bursts or initial WS handshakes
   useEffect(() => {
     const vid = state.selectedVillagerId;
     if (!vid) return;
     const controller = new AbortController();
-    fetch(`/api/v1/villagers/${vid}/memories?limit=8`, { signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!controller.signal.aborted && data && Array.isArray(data.memories)) {
-          setMemories(data.memories);
-        }
-      })
-      .catch(() => {
-        // Ignore aborted fetches cleanly
-      });
+    const timer = window.setTimeout(() => {
+      fetch(`/api/v1/villagers/${vid}/memories?limit=8`, { signal: controller.signal })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!controller.signal.aborted && data && Array.isArray(data.memories)) {
+            setMemories(data.memories);
+          }
+        })
+        .catch(() => {
+          // Ignore aborted fetches cleanly
+        });
+    }, 250);
     return () => {
+      window.clearTimeout(timer);
       controller.abort();
     };
   }, [state.selectedVillagerId, latestRelevantTurnId, state.resetGeneration]);
@@ -237,8 +242,15 @@ export function App() {
   const activeDraft = selectedVillager ? (chatDrafts[selectedVillager.id] ?? '') : '';
   const activeFeedback = selectedVillager ? (chatFeedbackById[selectedVillager.id] ?? null) : null;
 
-  function setVillagerFeedback(villagerId: string, msg: string | null): void {
-    setChatFeedbackById((prev) => ({ ...prev, [villagerId]: msg }));
+  function setVillagerFeedback(
+    villagerId: string,
+    msg: string | null,
+    tone: 'error' | 'info' = 'error',
+  ): void {
+    setChatFeedbackById((prev) => ({
+      ...prev,
+      [villagerId]: msg ? { text: msg, tone } : null,
+    }));
   }
 
   async function setSpeed(speed: 0 | 1 | 2 | 4): Promise<void> {
@@ -327,6 +339,9 @@ export function App() {
       const body = await safeJson(res);
       if (res.ok && body.turn && body.reply) {
         setChatDrafts((prev) => ({ ...prev, [vid]: '' }));
+        if (body.scheduleAdapted && typeof body.adaptationSummary === 'string') {
+          setVillagerFeedback(vid, `Plan adapted — ${body.adaptationSummary}`, 'info');
+        }
         dispatch({
           type: 'DIALOGUE_APPENDED',
           turns: [body.turn as never, body.reply as never],
@@ -495,8 +510,13 @@ export function App() {
                 </button>
               </form>
               {activeFeedback && (
-                <p className="chat-feedback" role="status">
-                  {activeFeedback}
+                <p
+                  className={
+                    activeFeedback.tone === 'info' ? 'chat-feedback info' : 'chat-feedback'
+                  }
+                  role="status"
+                >
+                  {activeFeedback.text}
                 </p>
               )}
 
@@ -507,15 +527,24 @@ export function App() {
                     {selectedVillager.schedule.map((block) => {
                       const isActive =
                         currentMinute >= block.startMinute && currentMinute < block.endMinute;
+                      const itemClass = [
+                        'sched-item',
+                        isActive ? 'active' : '',
+                        block.isAdapted ? 'adapted' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ');
                       return (
                         <li
-                          key={`${block.startMinute}-${block.endMinute}`}
-                          className={isActive ? 'sched-item active' : 'sched-item'}
+                          key={`${block.startMinute}-${block.endMinute}-${block.zoneId}`}
+                          className={itemClass}
+                          title={block.reason ?? block.description}
                         >
                           <span className="mem-meta">
                             {formatGameClock(block.startMinute)}–{formatGameClock(block.endMinute)}
                           </span>{' '}
                           <span>{zoneNameById.get(block.zoneId) ?? block.zoneId}</span>
+                          {block.isAdapted && <span className="adapted-tag">Adapted</span>}
                         </li>
                       );
                     })}

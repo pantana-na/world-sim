@@ -12,6 +12,7 @@ from world_sim.models import DialogueTurn, MemoryEntry, WorldSnapshot
 
 logger = logging.getLogger("world_sim.repository")
 FIRESTORE_TIMEOUT_SEC = 5.0
+FIRESTORE_BATCH_LIMIT = 400
 
 
 class WorldRepository(Protocol):
@@ -227,15 +228,31 @@ class FirestoreWorldRepository:
         )
         return [MemoryEntry.model_validate(d.to_dict()) for d in query.stream(timeout=FIRESTORE_TIMEOUT_SEC)]
 
+    def _delete_refs_batched(self, refs: list[object]) -> None:
+        """Delete Firestore DocumentReferences in 400-doc WriteBatches (fixes BUG-RESET-500)."""
+        if not refs:
+            return
+        for i in range(0, len(refs), FIRESTORE_BATCH_LIMIT):
+            chunk = refs[i : i + FIRESTORE_BATCH_LIMIT]
+            batch = self._client.batch()
+            for ref in chunk:
+                batch.delete(ref)
+            batch.commit(timeout=FIRESTORE_TIMEOUT_SEC)
+
     def clear_world(self, world_id: str) -> None:
         wdoc = self._world_doc(world_id)
-        for snap in wdoc.collection("dialogue").stream(timeout=FIRESTORE_TIMEOUT_SEC):
-            snap.reference.delete(timeout=FIRESTORE_TIMEOUT_SEC)
+        refs_to_delete: list[object] = []
+
+        # Stream ID-only projections (`select([])`) and delete in chunked WriteBatches
+        for snap in wdoc.collection("dialogue").select([]).stream(timeout=FIRESTORE_TIMEOUT_SEC):
+            refs_to_delete.append(snap.reference)
         for vdoc in wdoc.collection("villagers").list_documents():
-            for msnap in vdoc.collection("memories").stream(timeout=FIRESTORE_TIMEOUT_SEC):
-                msnap.reference.delete(timeout=FIRESTORE_TIMEOUT_SEC)
-            vdoc.delete(timeout=FIRESTORE_TIMEOUT_SEC)
-        wdoc.delete(timeout=FIRESTORE_TIMEOUT_SEC)
+            for msnap in vdoc.collection("memories").select([]).stream(timeout=FIRESTORE_TIMEOUT_SEC):
+                refs_to_delete.append(msnap.reference)
+            refs_to_delete.append(vdoc)
+        refs_to_delete.append(wdoc)
+
+        self._delete_refs_batched(refs_to_delete)
 
     def health_check(self) -> tuple[bool, str]:
         try:

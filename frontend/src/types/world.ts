@@ -30,6 +30,8 @@ export interface ScheduleBlock {
   zoneId: ZoneId;
   activity: ActivityType;
   description: string;
+  isAdapted?: boolean;
+  reason?: string | null;
 }
 
 export interface VillagerState {

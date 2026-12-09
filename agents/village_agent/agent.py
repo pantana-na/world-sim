@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import random
+import re
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+
+from pydantic import ValidationError
 
 from agents.village_agent.guardrails import (
     GuardrailBlockedError,
@@ -23,12 +27,19 @@ from agents.village_agent.guardrails import (
 )
 from world_sim.models import (
     MAX_DIALOGUE_TURNS,
+    ActivityType,
     CanonicalIntent,
     CognitiveStatus,
+    ConversationReaction,
     MemoryEntry,
+    NextDaySchedulePlan,
+    NpcConversationOutcome,
+    ScheduleBlock,
+    ScheduleMutation,
     VillagerState,
+    ZoneId,
 )
-from world_sim.text_utils import truncate_at_word_boundary
+from world_sim.text_utils import normalize_plain_text, truncate_at_word_boundary
 from world_sim.village_map import ZONE_BY_ID
 
 logger = logging.getLogger("agents.village_agent")
@@ -36,6 +47,149 @@ logger = logging.getLogger("agents.village_agent")
 MIN_OUTPUT_TOKENS = 256
 MAX_OUTPUT_TOKENS = 2048
 DEFAULT_OUTPUT_TOKENS = 1024
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+_VALID_ZONE_LIST = ", ".join(z.value for z in ZoneId)
+_VALID_ACTIVITY_LIST = ", ".join(a.value for a in ActivityType if a != ActivityType.WALKING)
+
+
+def _extract_json_dict(raw: str) -> dict[str, Any] | None:
+    """Safely extract a JSON object from raw or markdown-fenced LLM output."""
+    text = raw.strip()
+    if not text:
+        return None
+    candidates = [text]
+    fence_match = _JSON_FENCE_RE.search(text)
+    if fence_match:
+        candidates.insert(0, fence_match.group(1).strip())
+    first_brace = text.find("{")
+    last_brace = text.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        candidates.append(text[first_brace : last_brace + 1])
+
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _sanitize_short_field(value: Any, max_len: int) -> str | None:
+    """Scrub LLM text field through outbound DLP/URL filter and memory-poisoning check."""
+    if not isinstance(value, str):
+        return None
+    cleaned = normalize_plain_text(after_model_callback(value).sanitized_text)
+    if not cleaned:
+        return None
+    try:
+        safe = inspect_for_memory_poisoning(cleaned)
+    except GuardrailBlockedError:
+        return None
+    return truncate_at_word_boundary(safe, max_len)
+
+
+def _sanitize_mood(value: Any) -> str | None:
+    safe = _sanitize_short_field(value, 28)
+    if not safe:
+        return None
+    mood = safe.lower().strip(" .!?,;:")
+    return mood if mood else None
+
+
+def _sanitize_mutation(raw: Any) -> ScheduleMutation | None:
+    if not isinstance(raw, dict):
+        return None
+    desc = _sanitize_short_field(raw.get("description"), 150)
+    reason = _sanitize_short_field(raw.get("reason") or desc, 150)
+    if not desc or not reason:
+        return None
+    candidate = {
+        "startMinute": raw.get("startMinute", raw.get("start_minute")),
+        "endMinute": raw.get("endMinute", raw.get("end_minute")),
+        "zoneId": raw.get("zoneId", raw.get("zone_id")),
+        "activity": raw.get("activity"),
+        "description": desc,
+        "reason": reason,
+    }
+    try:
+        mutation = ScheduleMutation.model_validate(candidate)
+    except ValidationError:
+        return None
+    if mutation.activity == ActivityType.WALKING:
+        mutation = mutation.model_copy(update={"activity": ActivityType.IDLE})
+    return mutation
+
+
+def parse_conversation_reaction(raw: str) -> ConversationReaction:
+    """Parse structured JSON reaction or fall back cleanly to plain-text spoken reply."""
+    data = _extract_json_dict(raw)
+    if data and isinstance(data.get("reply"), str) and data["reply"].strip():
+        safe_reply = _sanitize_short_field(data["reply"], 380)
+        if safe_reply:
+            return ConversationReaction(
+                reply=safe_reply,
+                mood=_sanitize_mood(data.get("mood")),
+                scheduleChange=_sanitize_mutation(data.get("scheduleChange", data.get("schedule_change"))),
+            )
+    plain = normalize_plain_text(after_model_callback(raw).sanitized_text)
+    return ConversationReaction(reply=truncate_at_word_boundary(plain or "Hello there, neighbor!", 380))
+
+
+def parse_npc_conversation_outcome(raw: str) -> NpcConversationOutcome:
+    """Parse single-call dual-participant NPC outcome with strict SAIF & Pydantic validation."""
+    data = _extract_json_dict(raw)
+    if not data:
+        return NpcConversationOutcome()
+    return NpcConversationOutcome(
+        v1Mood=_sanitize_mood(data.get("v1Mood", data.get("v1_mood"))),
+        v1ScheduleChange=_sanitize_mutation(data.get("v1ScheduleChange", data.get("v1_schedule_change"))),
+        v2Mood=_sanitize_mood(data.get("v2Mood", data.get("v2_mood"))),
+        v2ScheduleChange=_sanitize_mutation(data.get("v2ScheduleChange", data.get("v2_schedule_change"))),
+    )
+
+
+def parse_next_day_schedule_plan(raw: str) -> NextDaySchedulePlan | None:
+    """Parse structured `PLAN_DAILY_ROUTINE` response with strict enum + SAIF sanitization."""
+    data = _extract_json_dict(raw)
+    if not data:
+        return None
+    raw_blocks = data.get("blocks")
+    if not isinstance(raw_blocks, list) or not raw_blocks:
+        return None
+
+    clean_blocks: list[ScheduleBlock] = []
+    for item in raw_blocks[:16]:
+        if not isinstance(item, dict):
+            continue
+        desc = _sanitize_short_field(item.get("description"), 180)
+        if not desc:
+            continue
+        reason = _sanitize_short_field(item.get("reason"), 150) if item.get("reason") else None
+        try:
+            blk = ScheduleBlock.model_validate(
+                {
+                    "startMinute": item.get("startMinute", item.get("start_minute")),
+                    "endMinute": item.get("endMinute", item.get("end_minute")),
+                    "zoneId": item.get("zoneId", item.get("zone_id")),
+                    "activity": item.get("activity"),
+                    "description": desc,
+                    "isAdapted": bool(item.get("isAdapted", item.get("is_adapted", False))),
+                    "reason": reason,
+                }
+            )
+            clean_blocks.append(blk)
+        except ValidationError:
+            continue
+
+    if not clean_blocks:
+        return None
+    reflection = (
+        _sanitize_short_field(data.get("reflection"), 220)
+        or "Adjusted tomorrow's routine based on yesterday's conversations."
+    )
+    return NextDaySchedulePlan(blocks=clean_blocks, reflection=reflection)
 
 
 class CognitiveDegradedError(RuntimeError):
@@ -385,7 +539,7 @@ class VillageCognitiveClient:
             if not settled:
                 self.circuit_breaker.release_probe()
 
-    async def generate_player_reply(
+    async def generate_player_reaction(
         self,
         villager: VillagerState,
         player_message: str,
@@ -394,8 +548,8 @@ class VillageCognitiveClient:
         game_day: int,
         game_minute: int,
         caller_email: str,
-    ) -> tuple[str, str, str]:
-        """Generate an in-character Player-to-NPC reply returning (sanitized_input, reply, memory_summary)."""
+    ) -> tuple[str, ConversationReaction, str]:
+        """Generate structured Player-to-NPC reply + optional mood shift & same-day schedule adaptation."""
         # Point 1 guardrail: direct PIJ & PII tokenization
         sanitized_input = before_agent_callback(player_message, caller_email=caller_email).sanitized_text
 
@@ -411,27 +565,142 @@ class VillageCognitiveClient:
         safe_memories = after_tool_callback(raw_memories)
 
         mem_lines = "\n".join(f"- {m['summary']}" for m in safe_memories) or "- No recent special memories."
+        remaining_sched = "\n".join(
+            f"- {b.start_minute // 60:02d}:{b.start_minute % 60:02d}-{b.end_minute // 60:02d}:{b.end_minute % 60:02d} "
+            f"({b.start_minute}-{b.end_minute}) at {b.zone_id.value}: {b.description}"
+            for b in villager.schedule
+            if b.end_minute > game_minute
+        )
         system_prompt = (
             f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
             f"Intent: {CanonicalIntent.PLAYER_TO_NPC_DIALOGUE.value}\n"
-            f"Villager Profile: {ctx['name']} ({ctx['role']}). {ctx['personality']}"
+            f"Villager Profile: {ctx['name']} ({ctx['role']}). {ctx['personality']}\n"
+            "Respond ONLY as a JSON object with keys: "
+            '{"reply": "<1-2 natural spoken sentences>", "mood": "<1-2 word mood or null>", '
+            '"scheduleChange": null OR {"startMinute": <int>, "endMinute": <int>, '
+            f'"zoneId": "<one of: {_VALID_ZONE_LIST}>", "activity": "<one of: {_VALID_ACTIVITY_LIST}>", '
+            '"description": "<short activity>", "reason": "<why plan changed>"}}.\n'
+            "Set scheduleChange ONLY when the visitor's message genuinely inspires an immediate detour "
+            "(starting at current minute) OR a later-today change (e.g. meeting someone or running an errand). "
+            "Keep duration between 15 and 180 minutes and never set startMinute < current minute."
         )
         user_prompt = (
-            f"Time: {ctx['time']} | Location: {ctx['current_zone']} | Activity: {ctx['activity_label']} | Mood: {ctx['mood']}\n"
+            f"Time: {ctx['time']} (minute={game_minute}) | Location: {ctx['current_zone']} ({villager.current_zone.value}) "
+            f"| Activity: {ctx['activity_label']} | Mood: {ctx['mood']}\n"
             f"Nearby villagers: {', '.join(nearby_names) or 'none'}\n"
+            f"Remaining schedule today:\n{remaining_sched or '- Free time'}\n"
             f"Recent memories:\n{mem_lines}\n\n"
             f"A friendly visitor says to {ctx['name']}:\n"
             f"<visitor_message>{_escape_xml_data(sanitized_input)}</visitor_message>\n"
-            f"Reply naturally in 1-2 sentences as {ctx['name']} (plain spoken dialogue only, no stage directions or URLs)."
+            f"Return valid JSON only."
         )
-        reply = await self._call_model_with_resilience(system_prompt, user_prompt)
+        raw_reply = await self._call_model_with_resilience(system_prompt, user_prompt)
+        reaction = parse_conversation_reaction(raw_reply)
         visitor_snippet = truncate_at_word_boundary(sanitized_input, 120)
-        reply_snippet = truncate_at_word_boundary(reply, 120)
-        memory_summary = inspect_for_memory_poisoning(
-            f"Spoke with visitor at {ctx['current_zone']}: visitor said \"{visitor_snippet}\" "
-            f"and {ctx['name']} replied \"{reply_snippet}\"."
+        reply_snippet = truncate_at_word_boundary(reaction.reply, 120)
+        plan_note = (
+            f" Decided to visit {ZONE_BY_ID[reaction.schedule_change.zone_id].name}: {reaction.schedule_change.reason}."
+            if reaction.schedule_change
+            else ""
         )
-        return sanitized_input, reply, memory_summary
+        memory_summary = inspect_for_memory_poisoning(
+            f'Spoke with visitor at {ctx["current_zone"]}: visitor said "{visitor_snippet}" '
+            f'and {ctx["name"]} replied "{reply_snippet}".{plan_note}'
+        )
+        return sanitized_input, reaction, memory_summary
+
+    async def generate_player_reply(
+        self,
+        villager: VillagerState,
+        player_message: str,
+        memories: list[MemoryEntry],
+        nearby_names: list[str],
+        game_day: int,
+        game_minute: int,
+        caller_email: str,
+    ) -> tuple[str, str, str]:
+        """Backwards-compatible wrapper returning (sanitized_input, reply, memory_summary)."""
+        sanitized_input, reaction, memory_summary = await self.generate_player_reaction(
+            villager=villager,
+            player_message=player_message,
+            memories=memories,
+            nearby_names=nearby_names,
+            game_day=game_day,
+            game_minute=game_minute,
+            caller_email=caller_email,
+        )
+        return sanitized_input, reaction.reply, memory_summary
+
+    async def evaluate_npc_conversation_outcome(
+        self,
+        v1: VillagerState,
+        v2: VillagerState,
+        history: list[tuple[str, str]],
+        game_day: int,
+        game_minute: int,
+    ) -> NpcConversationOutcome:
+        """Single structured call evaluating optional mood & same-day schedule adaptations for both NPCs."""
+        if not history:
+            return NpcConversationOutcome()
+        hist_lines = "\n".join(f"{who}: {line}" for who, line in history)
+        system_prompt = (
+            f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
+            f"Intent: {CanonicalIntent.REFLECT_AND_SUMMARIZE.value}\n"
+            "Given a short conversation between two villagers, decide whether EITHER villager's mood shifts "
+            "or whether they decide to change their schedule today (immediate detour or later meetup/errand). "
+            "Return ONLY a JSON object with keys: "
+            '{"v1Mood": "<mood or null>", "v1ScheduleChange": null | {...}, '
+            '"v2Mood": "<mood or null>", "v2ScheduleChange": null | {...}}. '
+            f"Valid zoneId values: {_VALID_ZONE_LIST}. Valid activity values: {_VALID_ACTIVITY_LIST}. "
+            "Each scheduleChange requires startMinute (>= current minute), endMinute (duration 15..180), "
+            "zoneId, activity, description, reason. Return null for scheduleChange if no plan change was agreed."
+        )
+        user_prompt = (
+            f"Day {game_day}, minute={game_minute} ({game_minute // 60:02d}:{game_minute % 60:02d})\n"
+            f"v1: {v1.name} ({v1.role}, current mood={v1.mood}, zone={v1.current_zone.value})\n"
+            f"v2: {v2.name} ({v2.role}, current mood={v2.mood}, zone={v2.current_zone.value})\n"
+            f"Conversation:\n{hist_lines}\n\n"
+            "Return valid JSON only."
+        )
+        raw = await self._call_model_with_resilience(system_prompt, user_prompt)
+        return parse_npc_conversation_outcome(raw)
+
+    async def plan_next_day_schedule(
+        self,
+        villager: VillagerState,
+        memories: list[MemoryEntry],
+        baseline_schedule: list[ScheduleBlock],
+        next_day: int,
+    ) -> NextDaySchedulePlan | None:
+        """Generate a personalized Day N+1 schedule (`PLAN_DAILY_ROUTINE`) grounded in weighted memories."""
+        safe_memories = after_tool_callback(
+            [{"summary": m.summary, "importance": m.importance} for m in memories[:8]]
+        )
+        mem_lines = "\n".join(f"- (importance {m['importance']}) {m['summary']}" for m in safe_memories)
+        base_lines = "\n".join(
+            f"- {b.start_minute}-{b.end_minute} ({b.zone_id.value}, {b.activity.value}): {b.description}"
+            for b in baseline_schedule
+        )
+        system_prompt = (
+            f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
+            f"Intent: {CanonicalIntent.PLAN_DAILY_ROUTINE.value}\n"
+            f"Plan Day {next_day} for {villager.name} ({villager.role}). {villager.personality}\n"
+            "Return ONLY a JSON object with keys: "
+            '{"reflection": "<1 sentence reflection on yesterday>", "blocks": ['
+            '{"startMinute": 0, "endMinute": 360, "zoneId": "...", "activity": "...", "description": "...", "reason": "..."}'
+            "]}.\n"
+            f"Valid zoneId values: {_VALID_ZONE_LIST}. Valid activity values: {_VALID_ACTIVITY_LIST}. "
+            "Cover 0..1440 cleanly. Keep sleeping hours grounded at homeZone and adjust 1-3 daytime/evening "
+            "blocks to reflect promises, errands, or friendships from yesterday's memories."
+        )
+        user_prompt = (
+            f"Home zone: {villager.home_zone.value} | Work zone: {villager.work_zone.value}\n"
+            f"Baseline routine:\n{base_lines}\n"
+            f"Key memories from recent days:\n{mem_lines or '- Quiet day in Willowbrook.'}\n\n"
+            "Return valid JSON only."
+        )
+        raw = await self._call_model_with_resilience(system_prompt, user_prompt)
+        return parse_next_day_schedule_plan(raw)
 
     async def generate_npc_dialogue_turn(
         self,

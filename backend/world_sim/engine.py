@@ -6,6 +6,7 @@ import asyncio
 import logging
 import uuid
 from collections import deque
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -17,6 +18,8 @@ from world_sim.models import (
     DialogueTurn,
     MemoryEntry,
     PlayerChatResponse,
+    ScheduleBlock,
+    ScheduleMutation,
     TileCoord,
     VillagerState,
     WorldSnapshot,
@@ -24,6 +27,11 @@ from world_sim.models import (
 )
 from world_sim.repository import SqliteWorldRepository, WorldRepository
 from world_sim.roster import active_schedule_block, create_initial_villagers
+from world_sim.schedule_planner import (
+    apply_same_day_schedule_mutation,
+    normalize_daily_schedule,
+    select_weighted_memories,
+)
 from world_sim.text_utils import format_conversation_memory
 from world_sim.village_map import TILE_DOOR, ZONE_BY_ID, astar_path, build_village_map, find_zone_for_coord
 
@@ -34,6 +42,7 @@ MAX_CONCURRENT_CONVERSATIONS = 2
 NPC_CONVERSATION_TURNS = 2
 MAX_CACHED_DIALOGUE = 40
 REPO_IO_TIMEOUT_SEC = 5.0
+RESET_IO_TIMEOUT_SEC = 25.0
 
 
 class VillageSimulation:
@@ -57,6 +66,12 @@ class VillageSimulation:
         self._subtick_counter = 0
         self._recent_dialogue: deque[DialogueTurn] = deque(maxlen=MAX_CACHED_DIALOGUE)
         self._dirty_snapshot = False
+        self._baseline_schedules: dict[str, list[ScheduleBlock]] = {
+            v.id: [b.model_copy(deep=True) for b in v.schedule] for v in create_initial_villagers()
+        }
+        self._villager_active_day: dict[str, int] = {}
+        self._pending_replan_day: int | None = None
+        self.on_snapshot_updated: Callable[[WorldSnapshot], Awaitable[None]] | None = None
 
         loaded = self.repo.load_snapshot(self.world_id)
         if loaded is not None:
@@ -72,6 +87,7 @@ class VillageSimulation:
             self.speed = 1
             self.villagers = {v.id: v for v in create_initial_villagers()}
             self.repo.save_snapshot(self.get_snapshot())
+        self._last_planned_day = self.day
 
     def _total_minutes(self) -> int:
         return (self.day - 1) * 1440 + self.game_minute
@@ -90,8 +106,54 @@ class VillageSimulation:
             recentDialogue=list(self._recent_dialogue),
         )
 
-    async def _repo_call(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
-        return await asyncio.wait_for(asyncio.to_thread(fn, *args, **kwargs), timeout=REPO_IO_TIMEOUT_SEC)
+    async def _repo_call(self, fn: Any, *args: Any, timeout: float = REPO_IO_TIMEOUT_SEC, **kwargs: Any) -> Any:
+        return await asyncio.wait_for(asyncio.to_thread(fn, *args, **kwargs), timeout=timeout)
+
+    async def _notify_snapshot(self, snap: WorldSnapshot) -> None:
+        if self.on_snapshot_updated is not None:
+            try:
+                await self.on_snapshot_updated(snap)
+            except Exception:
+                logger.warning("Failed to broadcast async snapshot update")
+
+    @staticmethod
+    def _format_hhmm(minute: int) -> str:
+        clamped = max(0, min(1440, minute))
+        if clamped == 1440:
+            return "24:00"
+        return f"{clamped // 60:02d}:{clamped % 60:02d}"
+
+    def _apply_villager_reaction_locked(
+        self,
+        villager: VillagerState,
+        mood: str | None,
+        mutation: ScheduleMutation | None,
+        cur_min: int,
+    ) -> tuple[bool, str | None]:
+        """Apply validated mood shift & same-day schedule splice under self._lock; clear stale path."""
+        if mood:
+            villager.mood = mood
+        if mutation is None:
+            return False, None
+
+        prev_zone = active_schedule_block(villager, cur_min).zone_id
+        updated_sched, applied = apply_same_day_schedule_mutation(villager.schedule, mutation, cur_min)
+        if not applied:
+            return False, None
+
+        villager.schedule = updated_sched
+        new_active = active_schedule_block(villager, cur_min)
+        if new_active.zone_id != prev_zone or villager.current_zone != new_active.zone_id:
+            villager.path = []
+            if villager.current_zone == new_active.zone_id:
+                villager.activity = new_active.activity
+                villager.activity_label = new_active.description
+
+        start_eff = max(cur_min, mutation.start_minute)
+        end_eff = min(1440, mutation.end_minute, start_eff + 240)
+        zone_name = ZONE_BY_ID[mutation.zone_id].name
+        summary = f"{zone_name} ({self._format_hhmm(start_eff)}–{self._format_hhmm(end_eff)}): {mutation.reason}"
+        return True, summary
 
     def set_speed(self, speed: int) -> WorldSnapshot:
         if speed not in (0, 1, 2, 4):
@@ -117,10 +179,13 @@ class VillageSimulation:
         self._active_tasks.clear()
         self._bubble_ttl.clear()
         self._recent_dialogue.clear()
+        self._villager_active_day.clear()
+        self._pending_replan_day = None
         self.repo.clear_world(self.world_id)
         self.day = 1
         self.game_minute = 360
         self.speed = 1
+        self._last_planned_day = 1
         self.villagers = {v.id: v for v in create_initial_villagers()}
         snap = self.get_snapshot()
         self.repo.save_snapshot(snap)
@@ -135,13 +200,16 @@ class VillageSimulation:
                 task.cancel()
             self._bubble_ttl.clear()
             self._recent_dialogue.clear()
+            self._villager_active_day.clear()
+            self._pending_replan_day = None
             self.day = 1
             self.game_minute = 360
             self.speed = 1
+            self._last_planned_day = 1
             self.villagers = {v.id: v for v in create_initial_villagers()}
             snap = self.get_snapshot()
-        await self._repo_call(self.repo.clear_world, self.world_id)
-        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._repo_call(self.repo.clear_world, self.world_id, timeout=RESET_IO_TIMEOUT_SEC)
+        await self._repo_call(self.repo.save_snapshot, snap, timeout=RESET_IO_TIMEOUT_SEC)
         return snap
 
     def _pick_zone_target_tile(self, zone_id: ZoneId, villager_index: int) -> TileCoord:
@@ -171,10 +239,13 @@ class VillageSimulation:
 
         for _ in range(ticks):
             self._subtick_counter += 1
+            prev_day = self.day
             new_min = self.game_minute + self.speed
             if new_min >= 1440:
                 self.day += new_min // 1440
                 self.game_minute = new_min % 1440
+                if self.day > prev_day:
+                    self._pending_replan_day = self.day
             else:
                 self.game_minute = new_min
 
@@ -251,18 +322,123 @@ class VillageSimulation:
         return proximity_pairs
 
     async def step_async(self, ticks: int = 1) -> tuple[list[tuple[str, str]], WorldSnapshot]:
-        """Thread/task-safe async simulation tick that offloads snapshot writes off the event loop."""
+        """Thread/task-safe async simulation tick that offloads snapshot writes & midnight re-planning."""
+        replan_day: int | None = None
         async with self._lock:
             pairs = self.step_deterministic(ticks=ticks, persist=False)
             snap = self.get_snapshot()
             should_persist = self._dirty_snapshot
             self._dirty_snapshot = False
+            if self._pending_replan_day is not None and self._pending_replan_day > self._last_planned_day:
+                replan_day = self._pending_replan_day
+                self._last_planned_day = replan_day
+                self._pending_replan_day = None
+        if replan_day is not None:
+            self.schedule_next_day_replanning(replan_day)
         if should_persist:
             try:
                 await self._repo_call(self.repo.save_snapshot, snap)
             except Exception:
                 logger.warning("Snapshot persistence failed during tick; keeping in-memory state alive")
         return pairs, snap
+
+    def schedule_next_day_replanning(self, new_day: int) -> None:
+        """Spawn non-blocking Next-Day Re-Planning task (`PLAN_DAILY_ROUTINE`) on day rollover."""
+        task = asyncio.create_task(self.run_next_day_replanning(new_day))
+        self._active_tasks.add(task)
+        task.add_done_callback(self._active_tasks.discard)
+
+    async def run_next_day_replanning(self, new_day: int) -> list[str]:
+        """Selectively re-plan Day N+1 schedules for villagers who conversed on Day N (WAF-04)."""
+        prev_day = new_day - 1
+        async with self._lock:
+            epoch = self._world_epoch
+            active_ids = [vid for vid, d in self._villager_active_day.items() if d == prev_day and vid in self.villagers]
+            idle_ids = [vid for vid in self.villagers if vid not in active_ids]
+            # Idle villagers start the fresh day cleanly on their baseline routine
+            for vid in idle_ids:
+                base = self._baseline_schedules.get(vid)
+                if base:
+                    self.villagers[vid].schedule = [b.model_copy(deep=True) for b in base]
+            active_copies = {vid: self.villagers[vid].model_copy(deep=True) for vid in active_ids}
+
+        replanned: list[str] = []
+        if active_copies and self.cognitive.cognitive_status == CognitiveStatus.ONLINE:
+            async def _plan_one(vid: str, vcopy: VillagerState) -> tuple[str, list[ScheduleBlock], str | None]:
+                base = self._baseline_schedules.get(vid, vcopy.schedule)
+                raw_mems = await self._repo_call(self.repo.list_memories, self.world_id, vid, 30)
+                weighted = select_weighted_memories(raw_mems, current_day=new_day, current_minute=0, limit=8)
+                try:
+                    plan = await self.cognitive.plan_next_day_schedule(
+                        villager=vcopy,
+                        memories=weighted,
+                        baseline_schedule=base,
+                        next_day=new_day,
+                    )
+                except (CognitiveDegradedError, GuardrailBlockedError) as exc:
+                    logger.warning("Next-day planning skipped safely for %s: %s", vid, exc)
+                    plan = None
+                if plan and plan.blocks:
+                    normalized = normalize_daily_schedule(plan.blocks, base)
+                    return vid, normalized, plan.reflection
+                return vid, [b.model_copy(deep=True) for b in base], None
+
+            results = await asyncio.gather(
+                *(_plan_one(vid, vcopy) for vid, vcopy in active_copies.items()),
+                return_exceptions=True,
+            )
+
+            reflections_to_save: list[tuple[str, str]] = []
+            async with self._lock:
+                if self._world_epoch != epoch:
+                    return []
+                for res in results:
+                    if isinstance(res, BaseException):
+                        logger.warning("Next-day planner task failed: %s", res)
+                        continue
+                    vid, new_sched, reflection = res
+                    if vid in self.villagers:
+                        self.villagers[vid].schedule = new_sched
+                        self.villagers[vid].path = []
+                        if reflection:
+                            replanned.append(vid)
+                            reflections_to_save.append((vid, reflection))
+                snap_to_save = self.get_snapshot()
+
+            for vid, reflection in reflections_to_save:
+                try:
+                    safe_ref = inspect_for_memory_poisoning(f"Day {new_day} plan: {reflection}")
+                    await self._repo_call(
+                        self.repo.append_memory,
+                        self.world_id,
+                        MemoryEntry(
+                            memoryId=f"mem-{uuid.uuid4().hex[:10]}",
+                            villagerId=vid,
+                            kind="REFLECTION",
+                            summary=safe_ref[:480],
+                            importance=8,
+                            gameDay=new_day,
+                            gameMinute=0,
+                        ),
+                    )
+                except (GuardrailBlockedError, Exception):
+                    logger.warning("Failed to persist next-day reflection for %s", vid)
+        else:
+            async with self._lock:
+                if self._world_epoch != epoch:
+                    return []
+                for vid in active_copies:
+                    base = self._baseline_schedules.get(vid)
+                    if base and vid in self.villagers:
+                        self.villagers[vid].schedule = [b.model_copy(deep=True) for b in base]
+                snap_to_save = self.get_snapshot()
+
+        try:
+            await self._repo_call(self.repo.save_snapshot, snap_to_save)
+        except Exception:
+            logger.warning("Failed to persist next-day re-planned snapshot")
+        await self._notify_snapshot(snap_to_save)
+        return replanned
 
     def schedule_npc_conversation(self, v1_id: str, v2_id: str) -> None:
         """Spawn non-blocking background NPC-to-NPC conversation task."""
@@ -302,7 +478,8 @@ class VillageSimulation:
                     listener_state = self.villagers[v2_id if turn_idx % 2 == 0 else v1_id].model_copy(deep=True)
                     cur_day, cur_min = self.day, self.game_minute
 
-                memories = await self._repo_call(self.repo.list_memories, self.world_id, speaker_state.id, 5)
+                raw_memories = await self._repo_call(self.repo.list_memories, self.world_id, speaker_state.id, 30)
+                memories = select_weighted_memories(raw_memories, current_day=cur_day, current_minute=cur_min, limit=5)
                 line = await self.cognitive.generate_npc_dialogue_turn(
                     speaker=speaker_state,
                     listener=listener_state,
@@ -340,7 +517,46 @@ class VillageSimulation:
                         return []
                     cur_day, cur_min = self.day, self.game_minute
                     v1_cur = self.villagers.get(v1_id)
+                    v2_cur = self.villagers.get(v2_id)
+                    v1_copy = v1_cur.model_copy(deep=True) if v1_cur else None
+                    v2_copy = v2_cur.model_copy(deep=True) if v2_cur else None
                     zone_name = ZONE_BY_ID[v1_cur.current_zone].name if v1_cur else "Willowbrook"
+                    self._villager_active_day[v1_id] = cur_day
+                    self._villager_active_day[v2_id] = cur_day
+
+                # Single dual-participant reaction call for mood + same-day schedule adaptation (ADR-07)
+                outcome = None
+                if v1_copy and v2_copy and self.cognitive.cognitive_status == CognitiveStatus.ONLINE:
+                    try:
+                        outcome = await self.cognitive.evaluate_npc_conversation_outcome(
+                            v1=v1_copy,
+                            v2=v2_copy,
+                            history=history,
+                            game_day=cur_day,
+                            game_minute=cur_min,
+                        )
+                    except (CognitiveDegradedError, GuardrailBlockedError) as exc:
+                        logger.warning("NPC outcome evaluation skipped safely (%s <-> %s): %s", v1_id, v2_id, exc)
+
+                adaptation_notes: list[tuple[str, str]] = []
+                if outcome is not None:
+                    async with self._lock:
+                        if self._world_epoch != epoch:
+                            return []
+                        cur_min = self.game_minute
+                        if v1_id in self.villagers:
+                            adapted1, note1 = self._apply_villager_reaction_locked(
+                                self.villagers[v1_id], outcome.v1_mood, outcome.v1_schedule_change, cur_min
+                            )
+                            if adapted1 and note1:
+                                adaptation_notes.append((v1_id, note1))
+                        if v2_id in self.villagers:
+                            adapted2, note2 = self._apply_villager_reaction_locked(
+                                self.villagers[v2_id], outcome.v2_mood, outcome.v2_schedule_change, cur_min
+                            )
+                            if adapted2 and note2:
+                                adaptation_notes.append((v2_id, note2))
+
                 digest_text = format_conversation_memory(
                     zone_name=zone_name,
                     turns=[(t.speaker_name, t.text) for t in produced],
@@ -357,6 +573,21 @@ class VillageSimulation:
                             kind="CONVERSATION",
                             summary=safe_summary[:480],
                             importance=6,
+                            gameDay=cur_day,
+                            gameMinute=cur_min,
+                        ),
+                    )
+                for vid, note in adaptation_notes:
+                    safe_note = inspect_for_memory_poisoning(f"Updated today's plan after chatting: {note}")
+                    await self._repo_call(
+                        self.repo.append_memory,
+                        self.world_id,
+                        MemoryEntry(
+                            memoryId=f"mem-{uuid.uuid4().hex[:10]}",
+                            villagerId=vid,
+                            kind="REFLECTION",
+                            summary=safe_note[:480],
+                            importance=8,
                             gameDay=cur_day,
                             gameMinute=cur_min,
                         ),
@@ -381,6 +612,7 @@ class VillageSimulation:
                     await self._repo_call(self.repo.save_snapshot, snap_to_save)
                 except Exception:
                     logger.warning("Failed to persist post-conversation snapshot")
+                await self._notify_snapshot(snap_to_save)
         return produced
 
     async def handle_player_chat(
@@ -389,7 +621,7 @@ class VillageSimulation:
         message: str,
         caller_email: str,
     ) -> PlayerChatResponse:
-        """Process Player-to-NPC conversation via Gemini 4 Hydrogen + 4-point SAIF guardrails."""
+        """Process Player-to-NPC conversation via Gemini 4 Hydrogen + immediate mood/schedule adaptation."""
         async with self._lock:
             epoch = self._world_epoch
             villager = self.villagers.get(villager_id)
@@ -403,8 +635,9 @@ class VillageSimulation:
             ]
             cur_day, cur_min = self.day, self.game_minute
 
-        memories = await self._repo_call(self.repo.list_memories, self.world_id, villager_id, 8)
-        sanitized_message, reply_text, memory_summary = await self.cognitive.generate_player_reply(
+        raw_memories = await self._repo_call(self.repo.list_memories, self.world_id, villager_id, 30)
+        memories = select_weighted_memories(raw_memories, current_day=cur_day, current_minute=cur_min, limit=8)
+        sanitized_message, reaction, memory_summary = await self.cognitive.generate_player_reaction(
             villager=villager_copy,
             player_message=message,
             memories=memories,
@@ -413,6 +646,7 @@ class VillageSimulation:
             game_minute=cur_min,
             caller_email=caller_email,
         )
+        reply_text = reaction.reply
 
         conv_id = f"pchat-{uuid.uuid4().hex[:10]}"
         now_iso = datetime.now(tz=UTC).isoformat()
@@ -439,14 +673,22 @@ class VillageSimulation:
         )
 
         snap_to_save: WorldSnapshot | None = None
+        schedule_adapted = False
+        adaptation_summary: str | None = None
+        applied_mood: str | None = reaction.mood
         async with self._lock:
             if self._world_epoch == epoch:
                 self._recent_dialogue.append(player_turn)
                 self._recent_dialogue.append(npc_turn)
+                self._villager_active_day[villager_id] = cur_day
                 live_v = self.villagers.get(villager_id)
                 if live_v:
                     live_v.speech_bubble = reply_text[:200]
                     self._bubble_ttl[villager_id] = 18
+                    schedule_adapted, adaptation_summary = self._apply_villager_reaction_locked(
+                        live_v, reaction.mood, reaction.schedule_change, self.game_minute
+                    )
+                    applied_mood = live_v.mood
                 snap_to_save = self.get_snapshot()
 
         if snap_to_save is not None:
@@ -460,7 +702,7 @@ class VillageSimulation:
                     villagerId=villager_id,
                     kind="CONVERSATION",
                     summary=memory_summary[:480],
-                    importance=7,
+                    importance=8 if schedule_adapted else 7,
                     gameDay=cur_day,
                     gameMinute=cur_min,
                 ),
@@ -471,4 +713,7 @@ class VillageSimulation:
             turn=player_turn,
             reply=npc_turn,
             cognitiveStatus=self.cognitive.cognitive_status,
+            mood=applied_mood,
+            scheduleAdapted=schedule_adapted,
+            adaptationSummary=adaptation_summary,
         )

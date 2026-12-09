@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 import random
 import threading
@@ -27,11 +28,31 @@ from world_sim.models import (
     MemoryEntry,
     VillagerState,
 )
+from world_sim.text_utils import truncate_at_word_boundary
 from world_sim.village_map import ZONE_BY_ID
+
+logger = logging.getLogger("agents.village_agent")
+
+MIN_OUTPUT_TOKENS = 256
+MAX_OUTPUT_TOKENS = 2048
+DEFAULT_OUTPUT_TOKENS = 1024
 
 
 class CognitiveDegradedError(RuntimeError):
     """Raised on transient LLM/Vertex AI outages so callers degrade transparently (WAF-03 / GOV-R13)."""
+
+
+class CognitiveConfigError(CognitiveDegradedError):
+    """Non-retryable configuration error (e.g., unset GOOGLE_CLOUD_PROJECT) that immediately signals DEGRADED."""
+
+
+def sanitize_cognitive_error_detail(exc: Exception | None) -> str:
+    """Return a safe, client-facing operational summary without leaking credentials or tracebacks."""
+    if exc is None:
+        return "AI cognition temporarily degraded; villager daily routines remain active."
+    if isinstance(exc, CognitiveConfigError):
+        return "Vertex AI project is not configured; villager daily routines remain active."
+    return "Upstream Gemini 4 Hydrogen cognition temporarily unreachable; villager daily routines remain active."
 
 
 @dataclass(frozen=True)
@@ -40,7 +61,7 @@ class ModelRuntimeConfig:
     location: str
     thinking_level: str
     project_id: str
-    max_output_tokens: int = 180
+    max_output_tokens: int = DEFAULT_OUTPUT_TOKENS
     timeout_sec: float = 8.0
     max_retries: int = 2
     max_llm_calls: int = 6
@@ -56,18 +77,27 @@ class ModelRuntimeConfig:
         if thinking_level not in {"LOW", "MEDIUM", "HIGH", "XHIGH"}:
             thinking_level = "LOW"
         project_id = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
+        raw_tokens = os.getenv("MODEL_MAX_OUTPUT_TOKENS", "").strip()
+        max_output_tokens = DEFAULT_OUTPUT_TOKENS
+        if raw_tokens:
+            try:
+                parsed = int(raw_tokens)
+                max_output_tokens = max(MIN_OUTPUT_TOKENS, min(MAX_OUTPUT_TOKENS, parsed))
+            except ValueError:
+                max_output_tokens = DEFAULT_OUTPUT_TOKENS
         return cls(
             model_id=resolved_model,
             location=location,
             thinking_level=thinking_level,
             project_id=project_id,
+            max_output_tokens=max_output_tokens,
         )
 
 
 class CircuitBreaker:
     """Thread-safe 3-state circuit breaker (CLOSED -> OPEN -> HALF_OPEN single-probe) for WAF-03."""
 
-    def __init__(self, failure_threshold: int = 3, recovery_timeout_sec: float = 30.0) -> None:
+    def __init__(self, failure_threshold: int = 2, recovery_timeout_sec: float = 30.0) -> None:
         self.failure_threshold = failure_threshold
         self.recovery_timeout_sec = recovery_timeout_sec
         self._lock = threading.Lock()
@@ -118,6 +148,13 @@ class CircuitBreaker:
             self._half_open_probe_in_flight = False
             if self._failures >= self.failure_threshold or self._opened_at is not None:
                 self._opened_at = time.monotonic()
+
+    def trip_open(self) -> None:
+        """Immediately open circuit breaker on deterministic non-retryable configuration failures."""
+        with self._lock:
+            self._failures = max(self._failures + 1, self.failure_threshold)
+            self._half_open_probe_in_flight = False
+            self._opened_at = time.monotonic()
 
 
 VILLAGE_LORE_SYSTEM_CONTEXT = (
@@ -242,7 +279,7 @@ class _VertexGenAiCaller:
         from google.genai import types
 
         if not config.project_id:
-            raise CognitiveDegradedError(
+            raise CognitiveConfigError(
                 "GOOGLE_CLOUD_PROJECT is not set; configure .env or ADC for Vertex AI Gemini 4 Hydrogen."
             )
         client = self._get_client(config)
@@ -260,6 +297,19 @@ class _VertexGenAiCaller:
         )
         text = (response.text or "").strip()
         if not text:
+            finish_reason = None
+            candidates = getattr(response, "candidates", None) or []
+            if candidates:
+                finish_reason = getattr(candidates[0], "finish_reason", None)
+            usage = getattr(response, "usage_metadata", None)
+            logger.warning(
+                "Vertex AI returned empty text (model=%s, max_output_tokens=%s, finish_reason=%s, thoughts=%s, candidates=%s)",
+                config.model_id,
+                config.max_output_tokens,
+                finish_reason,
+                getattr(usage, "thoughts_token_count", None),
+                getattr(usage, "candidates_token_count", None),
+            )
             raise CognitiveDegradedError("Vertex AI returned an empty response")
         return text
 
@@ -315,6 +365,12 @@ class VillageCognitiveClient:
                         self.circuit_breaker.record_success()
                         settled = True
                         raise
+                    except CognitiveConfigError as exc:
+                        # Non-retryable configuration error: fail fast and immediately expose DEGRADED
+                        self.circuit_breaker.trip_open()
+                        settled = True
+                        self.last_error = sanitize_cognitive_error_detail(exc)
+                        raise
                     except Exception as exc:
                         last_exc = exc
                         if attempt < self.config.max_retries:
@@ -323,7 +379,7 @@ class VillageCognitiveClient:
 
             self.circuit_breaker.record_failure()
             settled = True
-            self.last_error = str(last_exc)
+            self.last_error = sanitize_cognitive_error_detail(last_exc)
             raise CognitiveDegradedError(f"Upstream Gemini 4 Hydrogen unavailable: {last_exc}") from last_exc
         finally:
             if not settled:
@@ -369,9 +425,11 @@ class VillageCognitiveClient:
             f"Reply naturally in 1-2 sentences as {ctx['name']} (plain spoken dialogue only, no stage directions or URLs)."
         )
         reply = await self._call_model_with_resilience(system_prompt, user_prompt)
+        visitor_snippet = truncate_at_word_boundary(sanitized_input, 120)
+        reply_snippet = truncate_at_word_boundary(reply, 120)
         memory_summary = inspect_for_memory_poisoning(
-            f"Spoke with visitor at {ctx['current_zone']}: visitor said '{sanitized_input[:120]}' "
-            f"and {ctx['name']} replied '{reply[:120]}'."
+            f"Spoke with visitor at {ctx['current_zone']}: visitor said \"{visitor_snippet}\" "
+            f"and {ctx['name']} replied \"{reply_snippet}\"."
         )
         return sanitized_input, reply, memory_summary
 

@@ -24,7 +24,8 @@ from world_sim.models import (
 )
 from world_sim.repository import SqliteWorldRepository, WorldRepository
 from world_sim.roster import active_schedule_block, create_initial_villagers
-from world_sim.village_map import ZONE_BY_ID, astar_path, build_village_map, find_zone_for_coord
+from world_sim.text_utils import format_conversation_memory
+from world_sim.village_map import TILE_DOOR, ZONE_BY_ID, astar_path, build_village_map, find_zone_for_coord
 
 logger = logging.getLogger("world_sim.engine")
 
@@ -146,12 +147,20 @@ class VillageSimulation:
     def _pick_zone_target_tile(self, zone_id: ZoneId, villager_index: int) -> TileCoord:
         zone = ZONE_BY_ID[zone_id]
         base = zone.focal_point
-        offsets = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1)]
-        dx, dy = offsets[villager_index % len(offsets)]
-        cx = max(1, min(self.vmap.width - 2, base.x + dx))
-        cy = max(1, min(self.vmap.height - 2, base.y + dy))
-        if self.vmap.walkable[cy][cx] and find_zone_for_coord(TileCoord(x=cx, y=cy)) == zone_id:
-            return TileCoord(x=cx, y=cy)
+        offsets = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1)]
+        ground = self.vmap.layers["ground"]
+        roofs = self.vmap.layers["roofs"]
+        for step in range(len(offsets)):
+            dx, dy = offsets[(villager_index + step) % len(offsets)]
+            cx = max(1, min(self.vmap.width - 2, base.x + dx))
+            cy = max(1, min(self.vmap.height - 2, base.y + dy))
+            if (
+                self.vmap.walkable[cy][cx]
+                and roofs[cy][cx] == -1
+                and ground[cy][cx] != TILE_DOOR
+                and find_zone_for_coord(TileCoord(x=cx, y=cy)) == zone_id
+            ):
+                return TileCoord(x=cx, y=cy)
         return base
 
     def step_deterministic(self, ticks: int = 1, persist: bool = True) -> list[tuple[str, str]]:
@@ -326,12 +335,18 @@ class VillageSimulation:
                 await self._repo_call(self.repo.append_dialogue, self.world_id, turn)
 
             if produced:
-                digest_text = " | ".join(f"{t.speaker_name}: {t.text[:90]}" for t in produced)
-                safe_summary = inspect_for_memory_poisoning(f"Chatted with neighbor: {digest_text}")
                 async with self._lock:
                     if self._world_epoch != epoch:
                         return []
                     cur_day, cur_min = self.day, self.game_minute
+                    v1_cur = self.villagers.get(v1_id)
+                    zone_name = ZONE_BY_ID[v1_cur.current_zone].name if v1_cur else "Willowbrook"
+                digest_text = format_conversation_memory(
+                    zone_name=zone_name,
+                    turns=[(t.speaker_name, t.text) for t in produced],
+                    max_len=440,
+                )
+                safe_summary = inspect_for_memory_poisoning(digest_text)
                 for participant_id in (v1_id, v2_id):
                     await self._repo_call(
                         self.repo.append_memory,

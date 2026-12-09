@@ -123,13 +123,11 @@ def _place_building(
             elif is_edge:
                 buildings[y][x] = TILE_WALL
                 walkable[y][x] = False
-                if y <= by + 1:
+                if y == by:
                     roofs[y][x] = roof_tile
             else:
                 ground[y][x] = TILE_FLOOR
                 walkable[y][x] = True
-                if y == by + 1:
-                    roofs[y][x] = roof_tile
 
 
 @lru_cache(maxsize=1)

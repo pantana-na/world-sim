@@ -1,18 +1,15 @@
 import Phaser from 'phaser';
 import type { VillageMapPayload, VillagerState, WorldSnapshot } from '../types/world';
 import { ensureVillagerTexture, generateProceduralTileTextures } from './proceduralAssets';
-
-const TILE_SIZE = 32;
-
-const ACTIVITY_EMOJI: Record<string, string> = {
-  SLEEPING: '💤',
-  WALKING: '👣',
-  WORKING: '⚒️',
-  EATING: '🍲',
-  SOCIALIZING: '💬',
-  REFLECTING: '📖',
-  IDLE: '🌿',
-};
+import {
+  computeBubbleLayout,
+  computeFitCameraZoom,
+  getActivityIcon,
+  TILE_SIZE,
+  truncateBubbleText,
+  WORLD_HEIGHT,
+  WORLD_WIDTH,
+} from './sceneLayout';
 
 interface VillagerVisual {
   container: Phaser.GameObjects.Container;
@@ -22,6 +19,9 @@ interface VillagerVisual {
   nameTag: Phaser.GameObjects.Text;
   bubbleBg: Phaser.GameObjects.Rectangle;
   bubbleText: Phaser.GameObjects.Text;
+  bubbleW: number;
+  bubbleH: number;
+  hasBubble: boolean;
   targetX: number;
   targetY: number;
 }
@@ -48,6 +48,7 @@ export class VillageScene extends Phaser.Scene {
     this.selectedId = id;
     for (const [vid, vis] of this.visuals.entries()) {
       vis.ring.setVisible(vid === id);
+      vis.bubbleBg.setStrokeStyle(vid === id ? 2 : 1, vid === id ? 0x38bdf8 : 0x64748b);
     }
   }
 
@@ -56,6 +57,14 @@ export class VillageScene extends Phaser.Scene {
     if (this.isReady && !this.mapRendered) {
       this.renderMapLayers(map);
     }
+  }
+
+  public resetCameraView(): void {
+    if (!this.isReady) return;
+    const cam = this.cameras.main;
+    const zoom = computeFitCameraZoom(this.scale.width, this.scale.height, WORLD_WIDTH, WORLD_HEIGHT);
+    cam.setZoom(zoom);
+    cam.centerOn(WORLD_WIDTH / 2, WORLD_HEIGHT / 2);
   }
 
   public applySnapshot(snapshot: WorldSnapshot): void {
@@ -73,13 +82,17 @@ export class VillageScene extends Phaser.Scene {
     generateProceduralTileTextures(this);
     this.isReady = true;
 
-    const worldW = 32 * TILE_SIZE;
-    const worldH = 24 * TILE_SIZE;
-    this.cameras.main.setBounds(0, 0, worldW, worldH);
-    this.cameras.main.centerOn(worldW / 2, worldH / 2);
+    this.cameras.main.setBounds(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
+    this.resetCameraView();
+
+    this.scale.on('resize', (gameSize: Phaser.Structs.Size) => {
+      const zoom = computeFitCameraZoom(gameSize.width, gameSize.height, WORLD_WIDTH, WORLD_HEIGHT);
+      this.cameras.main.setZoom(zoom);
+      this.cameras.main.centerOn(WORLD_WIDTH / 2, WORLD_HEIGHT / 2);
+    });
 
     this.ambientOverlay = this.add
-      .rectangle(worldW / 2, worldH / 2, worldW, worldH, 0x0f172a, 0)
+      .rectangle(WORLD_WIDTH / 2, WORLD_HEIGHT / 2, WORLD_WIDTH, WORLD_HEIGHT, 0x0f172a, 0)
       .setDepth(180);
 
     this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
@@ -90,7 +103,7 @@ export class VillageScene extends Phaser.Scene {
     });
     this.input.on('wheel', (_p: unknown, _objs: unknown, _dx: number, dy: number) => {
       const cam = this.cameras.main;
-      const nextZoom = Phaser.Math.Clamp(cam.zoom - dy * 0.001, 0.75, 1.8);
+      const nextZoom = Phaser.Math.Clamp(cam.zoom - dy * 0.001, 0.55, 2.0);
       cam.setZoom(nextZoom);
     });
 
@@ -126,14 +139,15 @@ export class VillageScene extends Phaser.Scene {
 
     for (const z of map.zones) {
       const cx = (z.bounds.x + z.bounds.width / 2) * TILE_SIZE;
-      const cy = z.bounds.y * TILE_SIZE + 8;
+      // Anchor zone sign cleanly above the building/zone roofline so it never collides with north doors
+      const cy = Math.max(12, z.bounds.y * TILE_SIZE - 10);
       this.add
         .text(cx, cy, z.name, {
           fontFamily: 'JetBrains Mono, monospace',
           fontSize: '10px',
           color: '#f8fafc',
-          backgroundColor: 'rgba(15, 23, 42, 0.78)',
-          padding: { x: 4, y: 2 },
+          backgroundColor: 'rgba(15, 23, 42, 0.86)',
+          padding: { x: 5, y: 2 },
         })
         .setOrigin(0.5, 0.5)
         .setDepth(150);
@@ -153,10 +167,23 @@ export class VillageScene extends Phaser.Scene {
     }
   }
 
+  private positionBubble(vis: VillagerVisual): void {
+    if (!vis.hasBubble) return;
+    const layout = computeBubbleLayout(
+      vis.container.x,
+      vis.container.y,
+      vis.bubbleW,
+      vis.bubbleH,
+      WORLD_WIDTH,
+      WORLD_HEIGHT,
+    );
+    vis.bubbleContainer.setPosition(layout.x, layout.y);
+  }
+
   private upsertVillager(v: VillagerState): void {
     const px = v.position.x * TILE_SIZE + TILE_SIZE / 2;
     const py = v.position.y * TILE_SIZE + TILE_SIZE / 2;
-    const emoji = ACTIVITY_EMOJI[v.activity] ?? '🌿';
+    const emoji = getActivityIcon(v.activity, v.role);
     let vis = this.visuals.get(v.id);
 
     if (!vis) {
@@ -168,36 +195,38 @@ export class VillageScene extends Phaser.Scene {
       sprite.on('pointerdown', () => this.onSelectVillager(v.id));
 
       const nameTag = this.add
-        .text(0, 20, `${emoji} ${v.name}`, {
+        .text(0, 21, `${emoji} ${v.name}`, {
           fontFamily: 'JetBrains Mono, monospace',
           fontSize: '10px',
-          color: '#ffffff',
-          backgroundColor: 'rgba(2, 6, 23, 0.82)',
-          padding: { x: 4, y: 1 },
+          color: '#f8fafc',
+          backgroundColor: 'rgba(15, 23, 42, 0.90)',
+          padding: { x: 5, y: 2 },
         })
         .setOrigin(0.5, 0.5);
 
       const container = this.add.container(px, py, [ring, sprite, nameTag]);
       container.setDepth(50 + v.position.y);
 
-      // Render speech bubbles on dedicated overlay container above roofs (120) and nameplates (150)
+      // Speech bubbles use clamped world coordinates on dedicated overlay layer above roofs & signs
       const bubbleBg = this.add
-        .rectangle(0, -30, 168, 28, 0x0f172a, 0.94)
-        .setStrokeStyle(1, 0x38bdf8)
+        .rectangle(0, 0, 168, 28, 0x0f172a, 0.95)
+        .setStrokeStyle(v.id === this.selectedId ? 2 : 1, v.id === this.selectedId ? 0x38bdf8 : 0x64748b)
+        .setInteractive({ useHandCursor: true })
         .setVisible(false);
+      bubbleBg.on('pointerdown', () => this.onSelectVillager(v.id));
 
       const bubbleText = this.add
-        .text(0, -30, '', {
+        .text(0, 0, '', {
           fontFamily: 'Inter, system-ui, sans-serif',
           fontSize: '10px',
           color: '#f8fafc',
-          wordWrap: { width: 158 },
+          wordWrap: { width: 162 },
           align: 'center',
         })
         .setOrigin(0.5, 0.5)
         .setVisible(false);
 
-      const bubbleContainer = this.add.container(px, py, [bubbleBg, bubbleText]);
+      const bubbleContainer = this.add.container(px, py - 36, [bubbleBg, bubbleText]);
       bubbleContainer.setDepth(220 + v.position.y);
 
       vis = {
@@ -208,6 +237,9 @@ export class VillageScene extends Phaser.Scene {
         nameTag,
         bubbleBg,
         bubbleText,
+        bubbleW: 168,
+        bubbleH: 28,
+        hasBubble: false,
         targetX: px,
         targetY: py,
       };
@@ -220,13 +252,17 @@ export class VillageScene extends Phaser.Scene {
     vis.ring.setVisible(v.id === this.selectedId);
 
     if (v.speechBubble) {
-      const snippet = v.speechBubble.length > 72 ? `${v.speechBubble.slice(0, 69)}...` : v.speechBubble;
+      const snippet = truncateBubbleText(v.speechBubble, 76);
       vis.bubbleText.setText(snippet).setVisible(true);
-      // Use unzoomed local text width/height (never camera-zoomed getBounds())
-      const w = Math.min(185, Math.max(84, vis.bubbleText.width + 14));
-      const h = Math.max(24, vis.bubbleText.height + 10);
+      const w = Math.min(188, Math.max(88, Math.ceil(vis.bubbleText.width) + 16));
+      const h = Math.max(24, Math.ceil(vis.bubbleText.height) + 12);
+      vis.bubbleW = w;
+      vis.bubbleH = h;
+      vis.hasBubble = true;
       vis.bubbleBg.setSize(w, h).setVisible(true);
+      this.positionBubble(vis);
     } else {
+      vis.hasBubble = false;
       vis.bubbleBg.setVisible(false);
       vis.bubbleText.setVisible(false);
     }
@@ -240,11 +276,10 @@ export class VillageScene extends Phaser.Scene {
       if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
         vis.container.x += dx * lerp;
         vis.container.y += dy * lerp;
-        vis.bubbleContainer.x = vis.container.x;
-        vis.bubbleContainer.y = vis.container.y;
         const tileY = Math.round(vis.container.y / TILE_SIZE);
         vis.container.setDepth(50 + tileY);
         vis.bubbleContainer.setDepth(220 + tileY);
+        this.positionBubble(vis);
       }
     }
   }

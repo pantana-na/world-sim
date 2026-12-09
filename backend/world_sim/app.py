@@ -283,12 +283,19 @@ def create_app(
                     content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
                 )
             except CognitiveDegradedError:
+                await ws_hub.broadcast_json(
+                    {
+                        "type": "world_tick",
+                        "snapshot": sim.get_snapshot().model_dump(mode="json", by_alias=True),
+                    }
+                )
                 return JSONResponse(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     content={
                         "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
                         "as_of_timestamp": datetime.now(tz=UTC).isoformat(),
-                        "detail": "Cognitive engine temporarily unavailable; villager daily routines remain active.",
+                        "detail": sim.cognitive.last_error
+                        or "Cognitive engine temporarily unavailable; villager daily routines remain active.",
                     },
                 )
 

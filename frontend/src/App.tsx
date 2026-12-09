@@ -1,10 +1,12 @@
-import React, { useEffect, useReducer, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import Phaser from 'phaser';
 import { VillageScene } from './game/VillageScene';
 import {
   formatGameClock,
+  getLatestRelevantTurnId,
   initialWorldUiState,
   MAX_CHAT_LENGTH,
+  resolvePauseToggleSpeed,
   validateChatDraft,
   worldReducer,
 } from './state/worldReducer';
@@ -26,35 +28,52 @@ async function safeJson(res: Response): Promise<Record<string, unknown>> {
 export function App() {
   const [state, dispatch] = useReducer(worldReducer, initialWorldUiState);
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
-  const [chatDraft, setChatDraft] = useState('');
+  const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
   const [chatSending, setChatSending] = useState(false);
-  const [chatFeedback, setChatFeedback] = useState<string | null>(null);
+  const [chatFeedbackById, setChatFeedbackById] = useState<Record<string, string | null>>({});
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<VillageScene | null>(null);
+  const lastNonZeroSpeedRef = useRef<1 | 2 | 4>(1);
+
+  const currentSpeed = state.snapshot?.speed ?? 1;
+  useEffect(() => {
+    if (currentSpeed === 1 || currentSpeed === 2 || currentSpeed === 4) {
+      lastNonZeroSpeedRef.current = currentSpeed;
+    }
+  }, [currentSpeed]);
 
   useEffect(() => {
-    if (!canvasHostRef.current) return;
+    const host = canvasHostRef.current;
+    if (!host) return;
     const scene = new VillageScene();
     scene.bindCallbacks((vid) => dispatch({ type: 'SELECT_VILLAGER', villagerId: vid }));
     sceneRef.current = scene;
 
     const game = new Phaser.Game({
       type: Phaser.AUTO,
-      parent: canvasHostRef.current,
-      width: 1024,
-      height: 768,
+      parent: host,
+      width: Math.max(320, host.clientWidth || 1024),
+      height: Math.max(240, host.clientHeight || 768),
       backgroundColor: '#020617',
       pixelArt: true,
       scale: {
-        mode: Phaser.Scale.FIT,
+        mode: Phaser.Scale.RESIZE,
         autoCenter: Phaser.Scale.CENTER_BOTH,
       },
       scene: [scene],
     });
 
+    const observer = new ResizeObserver(() => {
+      if (host.clientWidth > 0 && host.clientHeight > 0) {
+        game.scale.resize(host.clientWidth, host.clientHeight);
+      }
+    });
+    observer.observe(host);
+
     return () => {
+      observer.disconnect();
       game.destroy(true);
       sceneRef.current = null;
     };
@@ -92,45 +111,52 @@ export function App() {
         }
       } catch (err) {
         if (!closed) {
-          dispatch({ type: 'ERROR', message: `Failed to load Willowbrook: ${String(err)}` });
+          dispatch({ type: 'ERROR', message: `Failed to initialize Willowbrook: ${String(err)}` });
         }
       }
     }
 
     function connectWs(): void {
       if (closed) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${window.location.host}/ws/world`);
+      const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+      ws = new WebSocket(`${proto}://${window.location.host}/ws/world`);
+
       ws.onopen = () => {
         retryAttempt = 0;
       };
+
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === 'world_snapshot' && msg.snapshot) {
             dispatch({ type: 'SNAPSHOT_RECEIVED', snapshot: msg.snapshot });
-          } else if (msg.snapshot) {
+          } else if (msg.type === 'world_tick' && msg.snapshot) {
             dispatch({ type: 'TICK_RECEIVED', snapshot: msg.snapshot });
-          }
-          if (msg.type === 'dialogue_turn' && Array.isArray(msg.turns)) {
-            dispatch({ type: 'DIALOGUE_APPENDED', turns: msg.turns });
+          } else if (msg.type === 'dialogue_turn') {
+            if (Array.isArray(msg.turns)) {
+              dispatch({ type: 'DIALOGUE_APPENDED', turns: msg.turns });
+            }
+            if (msg.snapshot) {
+              dispatch({ type: 'TICK_RECEIVED', snapshot: msg.snapshot });
+            }
           }
         } catch {
-          // Ignore malformed non-JSON frames
+          // Ignore malformed keepalive frames safely
         }
       };
+
       ws.onclose = (ev) => {
         if (closed) return;
         if (ev.code === 1008) {
           dispatch({
             type: 'AUTH_ERROR',
-            message: 'WebSocket authentication rejected (1008) — please refresh your IAP session.',
+            message: 'WebSocket session unauthorized — please sign in via Google IAP and reload.',
           });
           return;
         }
         dispatch({ type: 'CONNECTION_LOST' });
-        const delayMs = Math.min(15_000, 1_000 * 2 ** Math.min(retryAttempt, 4)) + Math.floor(Math.random() * 400);
         retryAttempt += 1;
+        const delayMs = Math.min(15000, 1000 * 2 ** Math.min(retryAttempt, 4));
         retryTimer = window.setTimeout(connectWs, delayMs);
       };
     }
@@ -141,38 +167,79 @@ export function App() {
     return () => {
       closed = true;
       if (retryTimer !== null) window.clearTimeout(retryTimer);
-      ws?.close();
+      if (ws) ws.close();
     };
   }, []);
 
   useEffect(() => {
-    if (state.map && sceneRef.current) sceneRef.current.setMap(state.map);
+    if (state.map && sceneRef.current) {
+      sceneRef.current.setMap(state.map);
+    }
   }, [state.map]);
 
   useEffect(() => {
-    if (state.snapshot && sceneRef.current) sceneRef.current.applySnapshot(state.snapshot);
+    if (state.snapshot && sceneRef.current) {
+      sceneRef.current.applySnapshot(state.snapshot);
+    }
   }, [state.snapshot]);
 
   useEffect(() => {
-    sceneRef.current?.setSelectedVillager(state.selectedVillagerId);
+    if (sceneRef.current) {
+      sceneRef.current.setSelectedVillager(state.selectedVillagerId);
+    }
   }, [state.selectedVillagerId]);
 
+  const latestRelevantTurnId = useMemo(
+    () => getLatestRelevantTurnId(state.transcript, state.selectedVillagerId),
+    [state.transcript, state.selectedVillagerId],
+  );
+
+  // Scoped memory fetch: triggers only on villager switch, reset, or when the selected villager actually speaks/listens
   useEffect(() => {
-    if (!state.selectedVillagerId) return;
-    let active = true;
-    fetch(`/api/v1/villagers/${state.selectedVillagerId}/memories?limit=8`)
-      .then((r) => (r.ok ? r.json() : { memories: [] }))
+    const vid = state.selectedVillagerId;
+    if (!vid) return;
+    const controller = new AbortController();
+    fetch(`/api/v1/villagers/${vid}/memories?limit=8`, { signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (active && Array.isArray(data.memories)) setMemories(data.memories);
+        if (!controller.signal.aborted && data && Array.isArray(data.memories)) {
+          setMemories(data.memories);
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        // Ignore aborted fetches cleanly
+      });
     return () => {
-      active = false;
+      controller.abort();
     };
-  }, [state.selectedVillagerId, state.transcript.length, state.resetGeneration]);
+  }, [state.selectedVillagerId, latestRelevantTurnId, state.resetGeneration]);
 
   const selectedVillager =
     state.snapshot?.villagers.find((v) => v.id === state.selectedVillagerId) ?? null;
+
+  const zoneNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const z of state.map?.zones ?? []) {
+      map.set(z.id, z.name);
+    }
+    return map;
+  }, [state.map]);
+
+  const villagerNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const v of state.snapshot?.villagers ?? []) {
+      map.set(v.id, v.name);
+    }
+    map.set('player', 'You');
+    return map;
+  }, [state.snapshot]);
+
+  const activeDraft = selectedVillager ? (chatDrafts[selectedVillager.id] ?? '') : '';
+  const activeFeedback = selectedVillager ? (chatFeedbackById[selectedVillager.id] ?? null) : null;
+
+  function setVillagerFeedback(villagerId: string, msg: string | null): void {
+    setChatFeedbackById((prev) => ({ ...prev, [villagerId]: msg }));
+  }
 
   async function setSpeed(speed: 0 | 1 | 2 | 4): Promise<void> {
     try {
@@ -184,12 +251,22 @@ export function App() {
         },
         body: JSON.stringify({ speed }),
       });
-      if (!res.ok) {
+      if (res.ok) {
+        const snap = (await res.json()) as WorldSnapshot;
+        dispatch({ type: 'TICK_RECEIVED', snapshot: snap });
+      } else {
         const errBody = await safeJson(res);
-        setChatFeedback(String(errBody.detail ?? `Speed change failed (HTTP ${res.status})`));
+        if (selectedVillager) {
+          setVillagerFeedback(
+            selectedVillager.id,
+            String(errBody.detail ?? `Speed change failed (HTTP ${res.status})`),
+          );
+        }
       }
     } catch (err) {
-      setChatFeedback(`Network error changing speed: ${String(err)}`);
+      if (selectedVillager) {
+        setVillagerFeedback(selectedVillager.id, `Network error changing speed: ${String(err)}`);
+      }
     }
   }
 
@@ -208,29 +285,38 @@ export function App() {
         const snap = (await res.json()) as WorldSnapshot;
         dispatch({ type: 'SNAPSHOT_RECEIVED', snapshot: snap });
         setMemories([]);
-        setChatFeedback(null);
+        setChatDrafts({});
+        setChatFeedbackById({});
       } else {
         const errBody = await safeJson(res);
-        setChatFeedback(String(errBody.detail ?? `Reset failed (HTTP ${res.status})`));
+        if (selectedVillager) {
+          setVillagerFeedback(
+            selectedVillager.id,
+            String(errBody.detail ?? `Reset failed (HTTP ${res.status})`),
+          );
+        }
       }
     } catch (err) {
-      setChatFeedback(`Network error resetting world: ${String(err)}`);
+      if (selectedVillager) {
+        setVillagerFeedback(selectedVillager.id, `Network error resetting world: ${String(err)}`);
+      }
     }
   }
 
   async function sendChat(e: React.FormEvent): Promise<void> {
     e.preventDefault();
     if (!selectedVillager || chatSending) return;
-    const validation = validateChatDraft(chatDraft);
+    const vid = selectedVillager.id;
+    const validation = validateChatDraft(activeDraft);
     if (!validation.valid) {
-      setChatFeedback(validation.error);
+      setVillagerFeedback(vid, validation.error);
       return;
     }
 
     setChatSending(true);
-    setChatFeedback(null);
+    setVillagerFeedback(vid, null);
     try {
-      const res = await fetch(`/api/v1/villagers/${selectedVillager.id}/chat`, {
+      const res = await fetch(`/api/v1/villagers/${vid}/chat`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -240,7 +326,7 @@ export function App() {
       });
       const body = await safeJson(res);
       if (res.ok && body.turn && body.reply) {
-        setChatDraft('');
+        setChatDrafts((prev) => ({ ...prev, [vid]: '' }));
         dispatch({
           type: 'DIALOGUE_APPENDED',
           turns: [body.turn as never, body.reply as never],
@@ -248,20 +334,40 @@ export function App() {
       } else if (res.status === 401) {
         dispatch({ type: 'AUTH_ERROR', message: 'Session expired — please refresh your IAP sign-in.' });
       } else if (res.status === 403) {
-        setChatFeedback(`Blocked by SAIF Model Armor: ${String(body.detail ?? 'Policy violation')}`);
+        setVillagerFeedback(vid, `Blocked by SAIF Model Armor: ${String(body.detail ?? 'Policy violation')}`);
       } else if (res.status === 429) {
-        setChatFeedback('Rate limit reached (max 10 messages/min). Please wait a moment.');
+        setVillagerFeedback(vid, 'Rate limit reached (max 10 messages/min). Please wait a moment.');
       } else if (res.status === 503) {
-        setChatFeedback('AI cognition temporarily degraded — villager daily routines remain active.');
+        setVillagerFeedback(
+          vid,
+          String(body.detail ?? 'AI cognition temporarily degraded — villager daily routines remain active.'),
+        );
       } else {
-        setChatFeedback(String(body.detail ?? `Error HTTP ${res.status}`));
+        setVillagerFeedback(vid, String(body.detail ?? `Error HTTP ${res.status}`));
       }
     } catch (err) {
-      setChatFeedback(`Network error: ${String(err)}`);
+      setVillagerFeedback(vid, `Network error: ${String(err)}`);
     } finally {
       setChatSending(false);
     }
   }
+
+  const isPaused = currentSpeed === 0;
+  const cognitiveStatus = state.snapshot?.cognitiveStatus ?? 'ONLINE';
+  const currentMinute = state.snapshot?.gameMinute ?? 360;
+  const recentConversations = useMemo(
+    () => [...state.transcript.slice(-25)].reverse(),
+    [state.transcript],
+  );
+
+  const connectionLabel =
+    state.connectionStatus === 'AuthError'
+      ? 'Auth Required'
+      : state.connectionStatus === 'Reconnecting'
+        ? 'Reconnecting'
+        : state.connectionStatus === 'Live'
+          ? 'Live'
+          : state.connectionStatus;
 
   return (
     <div className="app-shell">
@@ -273,16 +379,25 @@ export function App() {
         </div>
 
         <div className="clock-controls">
-          <span className="clock-pill">
-            Day {state.snapshot?.day ?? 1} • {formatGameClock(state.snapshot?.gameMinute ?? 360)}
+          <span className={isPaused ? 'clock-pill paused' : 'clock-pill'}>
+            Day {state.snapshot?.day ?? 1} • {formatGameClock(currentMinute)}
+            {isPaused && <span className="paused-tag">Paused</span>}
           </span>
-          {([0, 1, 2, 4] as const).map((spd) => (
+          <button
+            className={isPaused ? 'btn active' : 'btn'}
+            aria-pressed={isPaused}
+            onClick={() => void setSpeed(resolvePauseToggleSpeed(currentSpeed, lastNonZeroSpeedRef.current))}
+          >
+            {isPaused ? 'Resume' : 'Pause'}
+          </button>
+          {([1, 2, 4] as const).map((spd) => (
             <button
               key={spd}
-              className={state.snapshot?.speed === spd ? 'btn active' : 'btn'}
+              className={currentSpeed === spd ? 'btn active' : 'btn'}
+              aria-pressed={currentSpeed === spd}
               onClick={() => void setSpeed(spd)}
             >
-              {spd === 0 ? 'Pause' : `${spd}×`}
+              {spd}×
             </button>
           ))}
           <button className="btn danger" onClick={() => setConfirmResetOpen(true)}>
@@ -290,22 +405,46 @@ export function App() {
           </button>
         </div>
 
-        <div className={`status-pill ${state.phase.toLowerCase()}`}>
-          AI: {state.snapshot?.cognitiveStatus ?? state.phase}
+        <div className="status-group">
+          <span className={`status-pill conn-${state.connectionStatus.toLowerCase()}`}>
+            WS: {connectionLabel}
+          </span>
+          <span className={`status-pill ai-${cognitiveStatus.toLowerCase()}`}>
+            AI: {cognitiveStatus}
+          </span>
         </div>
       </header>
 
-      {(state.phase === 'Degraded' || state.phase === 'AuthError' || state.errorBanner) && (
+      {(state.phase === 'Degraded' ||
+        state.connectionStatus === 'AuthError' ||
+        state.connectionStatus === 'Error' ||
+        state.errorBanner) && (
         <div className="degraded-banner" role="alert">
-          {state.errorBanner ??
-            'AI Cognition Temporarily Degraded (WAF-03) — Villagers continue their deterministic daily routines.'}
+          <span>
+            {state.errorBanner ??
+              'AI Cognition Temporarily Degraded (WAF-03) — Villagers continue their deterministic daily routines.'}
+          </span>
+          {state.connectionStatus === 'AuthError' && (
+            <button className="btn" onClick={() => window.location.reload()}>
+              Reload Session
+            </button>
+          )}
         </div>
       )}
 
       <main className="layout">
         <section className="canvas-panel">
           <div ref={canvasHostRef} className="phaser-host" />
-          <div className="map-hint">Click any villager to inspect &amp; chat • Drag to pan • Scroll to zoom</div>
+          <div className="map-hint">
+            <span>Click any villager to inspect &amp; chat • Drag to pan • Scroll to zoom</span>
+            <button
+              type="button"
+              className="btn-link"
+              onClick={() => sceneRef.current?.resetCameraView()}
+            >
+              Reset View
+            </button>
+          </div>
         </section>
 
         <aside className="sidebar">
@@ -315,6 +454,7 @@ export function App() {
                 key={v.id}
                 className={v.id === state.selectedVillagerId ? 'chip selected' : 'chip'}
                 style={{ borderColor: v.accentColor }}
+                aria-pressed={v.id === state.selectedVillagerId}
                 onClick={() => dispatch({ type: 'SELECT_VILLAGER', villagerId: v.id })}
               >
                 {v.name}
@@ -331,24 +471,57 @@ export function App() {
                 <span className="mood">{selectedVillager.mood}</span>
               </div>
               <p className="activity-line">
-                <strong>Now:</strong> {selectedVillager.activityLabel} ({selectedVillager.currentZone})
+                <strong>Now:</strong> {selectedVillager.activityLabel} (
+                {zoneNameById.get(selectedVillager.currentZone) ?? selectedVillager.currentZone})
               </p>
               <p className="bio">{selectedVillager.personality}</p>
 
               <form className="chat-form" onSubmit={(e) => void sendChat(e)}>
                 <input
+                  id="villager-chat-input"
+                  name="villagerChat"
                   type="text"
-                  value={chatDraft}
+                  aria-label={`Talk to ${selectedVillager.name}`}
+                  value={activeDraft}
                   maxLength={MAX_CHAT_LENGTH}
                   placeholder={`Talk to ${selectedVillager.name}...`}
-                  onChange={(e) => setChatDraft(e.target.value)}
+                  onChange={(e) =>
+                    setChatDrafts((prev) => ({ ...prev, [selectedVillager.id]: e.target.value }))
+                  }
                   disabled={chatSending}
                 />
                 <button className="btn primary" type="submit" disabled={chatSending}>
                   {chatSending ? '...' : 'Say'}
                 </button>
               </form>
-              {chatFeedback && <p className="chat-feedback">{chatFeedback}</p>}
+              {activeFeedback && (
+                <p className="chat-feedback" role="status">
+                  {activeFeedback}
+                </p>
+              )}
+
+              {selectedVillager.schedule.length > 0 && (
+                <div className="schedule-strip">
+                  <h3>Daily Schedule</h3>
+                  <ul>
+                    {selectedVillager.schedule.map((block) => {
+                      const isActive =
+                        currentMinute >= block.startMinute && currentMinute < block.endMinute;
+                      return (
+                        <li
+                          key={`${block.startMinute}-${block.endMinute}`}
+                          className={isActive ? 'sched-item active' : 'sched-item'}
+                        >
+                          <span className="mem-meta">
+                            {formatGameClock(block.startMinute)}–{formatGameClock(block.endMinute)}
+                          </span>{' '}
+                          <span>{zoneNameById.get(block.zoneId) ?? block.zoneId}</span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
 
               <div className="memories">
                 <h3>Recent Memories</h3>
@@ -368,20 +541,25 @@ export function App() {
           )}
 
           <section className="transcript-card">
-            <h3>Village Conversations</h3>
+            <h3>Village Conversations (Newest First)</h3>
             <div className="transcript-list">
-              {state.transcript.length === 0 ? (
+              {recentConversations.length === 0 ? (
                 <p className="muted">
                   Conversations appear here as villagers meet or when you talk to them.
                 </p>
               ) : (
-                state.transcript.slice(-25).map((t) => (
-                  <div key={t.turnId} className={t.speakerId === 'player' ? 'turn player' : 'turn'}>
-                    <span className="speaker">{t.speakerName}</span>
-                    <span className="time">{formatGameClock(t.gameMinute)}</span>
-                    <p>{t.text}</p>
-                  </div>
-                ))
+                recentConversations.map((t) => {
+                  const listenerLabel = villagerNameById.get(t.listenerId) ?? t.listenerId;
+                  return (
+                    <div key={t.turnId} className={t.speakerId === 'player' ? 'turn player' : 'turn'}>
+                      <span className="speaker">
+                        {t.speakerName} <span className="arrow">→</span> {listenerLabel}
+                      </span>
+                      <span className="time">{formatGameClock(t.gameMinute)}</span>
+                      <p>{t.text}</p>
+                    </div>
+                  );
+                })
               )}
             </div>
           </section>
@@ -390,8 +568,13 @@ export function App() {
 
       {confirmResetOpen && (
         <div className="modal-backdrop">
-          <div className="modal">
-            <h3>Reset Willowbrook to Day 1 (06:00)?</h3>
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reset-modal-title"
+          >
+            <h3 id="reset-modal-title">Reset Willowbrook to Day 1 (06:00)?</h3>
             <p>This clears all villager memories and conversation history.</p>
             <div className="modal-actions">
               <button className="btn" onClick={() => setConfirmResetOpen(false)}>

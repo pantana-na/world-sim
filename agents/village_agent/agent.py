@@ -563,7 +563,11 @@ class VillageCognitiveClient:
         )
         raw_memories = [{"summary": m.summary, "importance": m.importance} for m in memories[:8]]
         safe_memories = after_tool_callback(raw_memories)
+        safe_core = after_tool_callback(
+            [{"summary": cm, "importance": 9} for cm in villager.core_memories[:6]]
+        )
 
+        core_lines = "\n".join(f"- {m['summary']}" for m in safe_core) or "- None yet."
         mem_lines = "\n".join(f"- {m['summary']}" for m in safe_memories) or "- No recent special memories."
         remaining_sched = "\n".join(
             f"- {b.start_minute // 60:02d}:{b.start_minute % 60:02d}-{b.end_minute // 60:02d}:{b.end_minute % 60:02d} "
@@ -589,6 +593,7 @@ class VillageCognitiveClient:
             f"| Activity: {ctx['activity_label']} | Mood: {ctx['mood']}\n"
             f"Nearby villagers: {', '.join(nearby_names) or 'none'}\n"
             f"Remaining schedule today:\n{remaining_sched or '- Free time'}\n"
+            f"Long-term core memories:\n{core_lines}\n"
             f"Recent memories:\n{mem_lines}\n\n"
             f"A friendly visitor says to {ctx['name']}:\n"
             f"<visitor_message>{_escape_xml_data(sanitized_input)}</visitor_message>\n"
@@ -676,6 +681,10 @@ class VillageCognitiveClient:
         safe_memories = after_tool_callback(
             [{"summary": m.summary, "importance": m.importance} for m in memories[:8]]
         )
+        safe_core = after_tool_callback(
+            [{"summary": cm, "importance": 9} for cm in villager.core_memories[:6]]
+        )
+        core_lines = "\n".join(f"- {m['summary']}" for m in safe_core) or "- None yet."
         mem_lines = "\n".join(f"- (importance {m['importance']}) {m['summary']}" for m in safe_memories)
         base_lines = "\n".join(
             f"- {b.start_minute}-{b.end_minute} ({b.zone_id.value}, {b.activity.value}): {b.description}"
@@ -696,6 +705,7 @@ class VillageCognitiveClient:
         user_prompt = (
             f"Home zone: {villager.home_zone.value} | Work zone: {villager.work_zone.value}\n"
             f"Baseline routine:\n{base_lines}\n"
+            f"Long-term core memories:\n{core_lines}\n"
             f"Key memories from recent days:\n{mem_lines or '- Quiet day in Willowbrook.'}\n\n"
             "Return valid JSON only."
         )

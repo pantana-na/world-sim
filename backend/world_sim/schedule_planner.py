@@ -3,10 +3,32 @@
 from __future__ import annotations
 
 from world_sim.models import ActivityType, MemoryEntry, ScheduleBlock, ScheduleMutation, ZoneId
+from world_sim.text_utils import truncate_at_word_boundary
 
 MIN_MUTATION_DURATION_MIN = 15
 MAX_MUTATION_DURATION_MIN = 240
 MINUTES_PER_DAY = 1440
+MAX_CORE_MEMORIES = 10
+
+
+def consolidate_core_memories(
+    existing: list[str],
+    new_reflection: str,
+    max_items: int = MAX_CORE_MEMORIES,
+) -> list[str]:
+    """Append a bounded, deduplicated long-term reflection into `core_memories`."""
+    cleaned = truncate_at_word_boundary(new_reflection, 220)
+    if not cleaned or max_items <= 0:
+        return list(existing[: max(0, max_items)])
+    seen = {cleaned.lower()}
+    merged = [cleaned]
+    for item in existing:
+        norm = truncate_at_word_boundary(item, 220)
+        key = norm.lower()
+        if norm and key not in seen:
+            seen.add(key)
+            merged.append(norm)
+    return merged[:max_items]
 
 
 def select_weighted_memories(

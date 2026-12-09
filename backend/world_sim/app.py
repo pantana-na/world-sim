@@ -140,6 +140,7 @@ def create_app(
                 tick_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await tick_task
+            await sim.flush_on_shutdown()
 
     app = FastAPI(
         title="World-Sim: 2D AI Village Life Simulation",
@@ -213,7 +214,7 @@ def create_app(
     ) -> dict[str, Any]:
         if villager_id not in sim.villagers:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Villager not found")
-        memories = await asyncio.to_thread(sim.repo.list_memories, sim.world_id, villager_id, limit)
+        memories = await sim.list_memories_cached(villager_id, limit=limit)
         return {
             "villagerId": villager_id,
             "memories": [m.model_dump(mode="json", by_alias=True) for m in memories],

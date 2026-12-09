@@ -552,6 +552,19 @@ export function App() {
                 </div>
               )}
 
+              {selectedVillager.coreMemories && selectedVillager.coreMemories.length > 0 && (
+                <div className="memories">
+                  <h3>Long-Term Core Memories</h3>
+                  <ul>
+                    {selectedVillager.coreMemories.map((cm, idx) => (
+                      <li key={`core-${idx}`}>
+                        <span className="mem-meta">★</span> {cm}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               <div className="memories">
                 <h3>Recent Memories</h3>
                 {memories.length === 0 ? (

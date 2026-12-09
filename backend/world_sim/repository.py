@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
@@ -13,6 +14,8 @@ from world_sim.models import DialogueTurn, MemoryEntry, WorldSnapshot
 logger = logging.getLogger("world_sim.repository")
 FIRESTORE_TIMEOUT_SEC = 5.0
 FIRESTORE_BATCH_LIMIT = 400
+RETENTION_DAYS = 90
+MAX_MEMORIES_PER_VILLAGER = 200
 
 
 class WorldRepository(Protocol):
@@ -29,8 +32,13 @@ class WorldRepository(Protocol):
 class SqliteWorldRepository:
     """Thread-safe local SQLite repository for zero-cloud local development and unit/PBT testing."""
 
-    def __init__(self, db_path: str | Path = ":memory:") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = ":memory:",
+        max_memories_per_villager: int = MAX_MEMORIES_PER_VILLAGER,
+    ) -> None:
         self._db_path = str(db_path)
+        self._max_memories_per_villager = max(1, max_memories_per_villager)
         self._lock = threading.RLock()
         if self._db_path != ":memory:":
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -127,6 +135,25 @@ class SqliteWorldRepository:
                 """,
                 (world_id, memory.villager_id, memory.memory_id, memory.importance, payload),
             )
+            self._conn.execute(
+                """
+                DELETE FROM villager_memories
+                WHERE world_id = ? AND villager_id = ?
+                  AND id NOT IN (
+                      SELECT id FROM villager_memories
+                      WHERE world_id = ? AND villager_id = ?
+                      ORDER BY id DESC
+                      LIMIT ?
+                  )
+                """,
+                (
+                    world_id,
+                    memory.villager_id,
+                    world_id,
+                    memory.villager_id,
+                    self._max_memories_per_villager,
+                ),
+            )
 
     def list_memories(self, world_id: str, villager_id: str, limit: int = 10) -> list[MemoryEntry]:
         safe_limit = max(1, min(limit, 50))
@@ -161,12 +188,24 @@ class SqliteWorldRepository:
 class FirestoreWorldRepository:
     """Google Cloud Firestore (Native) repository using single-field indexed subcollections."""
 
-    def __init__(self, project_id: str, database: str = "(default)") -> None:
+    def __init__(
+        self,
+        project_id: str,
+        database: str = "(default)",
+        retention_days: int = RETENTION_DAYS,
+        max_memories_per_villager: int = MAX_MEMORIES_PER_VILLAGER,
+    ) -> None:
         from google.cloud import firestore  # Lazy import so local dev works without GCP SDK
 
         self._project_id = project_id
         self._database = database
+        self._retention_days = max(1, retention_days)
+        self._max_memories_per_villager = max(1, max_memories_per_villager)
+        self._write_counts: dict[tuple[str, str], int] = {}
         self._client = firestore.Client(project=project_id, database=database)
+
+    def _compute_expire_at(self) -> datetime:
+        return datetime.now(tz=UTC) + timedelta(days=self._retention_days)
 
     def _world_doc(self, world_id: str):
         return self._client.collection("worlds").document(world_id)
@@ -192,8 +231,10 @@ class FirestoreWorldRepository:
         )
 
     def append_dialogue(self, world_id: str, turn: DialogueTurn) -> None:
+        doc_payload = turn.model_dump(mode="json", by_alias=True)
+        doc_payload["expireAt"] = self._compute_expire_at()
         self._world_doc(world_id).collection("dialogue").document(turn.turn_id).set(
-            turn.model_dump(mode="json", by_alias=True),
+            doc_payload,
             timeout=FIRESTORE_TIMEOUT_SEC,
         )
 
@@ -211,11 +252,36 @@ class FirestoreWorldRepository:
         turns.reverse()
         return turns
 
+    def prune_villager_memories(self, world_id: str, villager_id: str) -> int:
+        """Delete oldest raw memory documents beyond `max_memories_per_villager` via WriteBatch."""
+        from google.cloud import firestore
+
+        col = self._villager_memories_col(world_id, villager_id)
+        query = (
+            col.order_by("createdAt", direction=firestore.Query.DESCENDING)
+            .offset(self._max_memories_per_villager)
+            .select([])
+        )
+        excess_refs = [snap.reference for snap in query.stream(timeout=FIRESTORE_TIMEOUT_SEC)]
+        if excess_refs:
+            self._delete_refs_batched(excess_refs)
+        return len(excess_refs)
+
     def append_memory(self, world_id: str, memory: MemoryEntry) -> None:
+        doc_payload = memory.model_dump(mode="json", by_alias=True)
+        doc_payload["expireAt"] = self._compute_expire_at()
         self._villager_memories_col(world_id, memory.villager_id).document(memory.memory_id).set(
-            memory.model_dump(mode="json", by_alias=True),
+            doc_payload,
             timeout=FIRESTORE_TIMEOUT_SEC,
         )
+        key = (world_id, memory.villager_id)
+        self._write_counts[key] = self._write_counts.get(key, 0) + 1
+        prune_every = max(1, min(10, self._max_memories_per_villager))
+        if self._write_counts[key] % prune_every == 0:
+            try:
+                self.prune_villager_memories(world_id, memory.villager_id)
+            except Exception:
+                logger.warning("Periodic Firestore memory prune failed for %s; continuing safely", memory.villager_id)
 
     def list_memories(self, world_id: str, villager_id: str, limit: int = 10) -> list[MemoryEntry]:
         from google.cloud import firestore

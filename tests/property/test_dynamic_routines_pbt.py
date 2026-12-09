@@ -18,7 +18,9 @@ from world_sim.models import (
 )
 from world_sim.roster import create_initial_villagers
 from world_sim.schedule_planner import (
+    MAX_CORE_MEMORIES,
     apply_same_day_schedule_mutation,
+    consolidate_core_memories,
     normalize_daily_schedule,
     select_weighted_memories,
 )
@@ -159,3 +161,21 @@ def test_pbt_select_weighted_memories_dedupes_and_respects_limit(
     out = select_weighted_memories(mems, current_day=5, current_minute=720, limit=limit)
     assert len(out) <= limit
     assert len({m.memory_id for m in out}) == len(out)
+
+
+@settings(max_examples=40)
+@given(
+    reflections=st.lists(st.text(min_size=0, max_size=260), min_size=1, max_size=20),
+    cap=st.integers(min_value=1, max_value=MAX_CORE_MEMORIES),
+)
+def test_pbt_consolidate_core_memories_bounded_and_deduplicated(
+    reflections: list[str],
+    cap: int,
+) -> None:
+    core: list[str] = []
+    for ref in reflections:
+        core = consolidate_core_memories(core, ref, max_items=cap)
+        assert len(core) <= cap
+        assert len({c.lower() for c in core}) == len(core)
+        assert all(len(c) <= 220 for c in core)
+

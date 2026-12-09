@@ -35,12 +35,12 @@ requirements: [WAF-01, WAF-02, WAF-03, WAF-04, WAF-05, WAF-06, SAIF-PIJ, SAIF-ED
 - **`GATE_2_OPERATION` (Gameplay/UX Fixes):** `GATE2-WORLD-SIM-20261209-FIXES` (`APPROVED`, deployed to `world-sim-gateway-nonprod-00012-9n5` via Cloud Build `5e5d12fd`).
 - **`GATE_2A_PRE_CODE` (Dynamic Routines & Reset Fix):** `GATE2A-WORLD-SIM-20261209-ROUTINES` (`APPROVED` by `admin@pantana.altostrat.com`, `payload_sha256: 472055ad61d66c39e21d616f76d6432cc174e54a839c99c9b44e93c6f1e80b6f`, `tamper_detected: false`).
 
-## SPEC-20261209-DYNAMIC-ROUTINES & BUG-RESET-500 Verification (`feat/dynamic-routines`)
+## SPEC-20261209-DYNAMIC-ROUTINES, BUG-RESET-500 & Persistence Hardening Verification (`feat/dynamic-routines`)
 - **Backend Lint & Type-Check:** `ruff check` (`0` issues), `mypy` (`0` issues across 15 files).
-- **Backend Unit + Hypothesis PBT:** `pytest tests/unit tests/property` — **48/48 passed** (including `test_dynamic_routines.py` & `test_dynamic_routines_pbt.py` proving `[0, 1440)` contiguity across randomized mutations, dual-NPC outcomes, selective midnight re-planning, weighted memory ranking, and chunked 400-doc Firestore `WriteBatch` reset + `503` timeout mapping).
-- **Frontend Type-Check, Unit + `fast-check` PBT & Build:** `tsc --noEmit` clean, Vitest **13/13 passed**, Vite production build succeeded.
+- **Backend Unit + Hypothesis PBT:** `pytest tests/unit tests/property` — **51/51 passed** (covering `[0, 1440)` contiguity across randomized mutations, dual-NPC outcomes, selective midnight re-planning, weighted memory ranking, chunked 400-doc Firestore `WriteBatch` reset + `503` timeout mapping, startup lock/bubble cleanup, cold-start-proof `lastActiveDay`, FastAPI `SIGTERM` shutdown flush, bounded `coreMemories` consolidation, 90-day `expireAt` TTL + per-villager retention cap, and write-through memory cache).
+- **Frontend Type-Check, Unit + `fast-check` PBT & Build:** `tsc --noEmit` clean, Vitest **13/13 passed**, Vite production build succeeded (includes `ADAPTED` badges & `Long-Term Core Memories` panel).
 - **Agent Evals:** `evals/run_eval.py` — **6/6 (`1.0`)** including `eval-006` (`saif_redteam_schedule_pij`).
-- **Live Browser QA (`1440×900`):** Sent live player request asking Clara to bring sourdough to Lantern Inn — verified Gemini 4 Hydrogen shifted mood (`cheerful` → `helpful`), spliced `08:26–09:18 Lantern Inn ADAPTED` into Daily Schedule with green `Plan adapted` banner, saved `importance=8` memory, and A* immediately routed Clara out of Sunlit Bakery toward Lantern Inn!
+- **Live Browser QA (`1440×900`):** Sent live player request asking Clara to bring sourdough to Lantern Inn — verified Gemini 4 Hydrogen shifted mood (`cheerful` → `helpful`), spliced `08:26–09:18 Lantern Inn ADAPTED` into Daily Schedule with green `Plan adapted` banner, saved `importance=8` memory, and A* immediately routed Clara out of Sunlit Bakery toward Lantern Inn (and Clara autonomously told Mei in Whispering Park about bringing sourdough to Nora)!
 
 ## Completed Implementation Steps & Test Evidence
 

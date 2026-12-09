@@ -388,3 +388,151 @@ def test_firestore_clear_world_uses_chunked_write_batches_and_reset_timeout_retu
     resp = client.post("/api/v1/world/reset", json={"confirm": True})
     assert resp.status_code == 503
     assert resp.json()["status"] == "UPSTREAM_UNAVAILABLE_DEGRADED"
+
+
+async def test_startup_cleanup_last_active_day_core_memories_and_sigterm_flush(monkeypatch) -> None:
+    """Hardening items 1–4: startup cleanup, cold-start lastActiveDay, coreMemories & SIGTERM flush."""
+    monkeypatch.delenv("REQUIRE_LIVE_MODEL_ARMOR", raising=False)
+    monkeypatch.delenv("ENV", raising=False)
+
+    repo = SqliteWorldRepository(":memory:", max_memories_per_villager=5)
+    sim1 = VillageSimulation(repository=repo)
+    clara = sim1.villagers["clara-baker"]
+    # Simulate an interrupted Cloud Run revision mid-conversation
+    clara.active_conversation_id = "conv-stale-99"
+    clara.speech_bubble = "Interrupted mid-sentence!"
+    clara.activity = ActivityType.SOCIALIZING
+    clara.last_active_day = 1
+    sim1.day = 1
+    sim1.game_minute = 420
+    repo.save_snapshot(sim1.get_snapshot())
+
+    # Item 1 & 2: Cold-start reload clears stale locks/bubbles and hydrates active day from lastActiveDay
+    def plan_gen(_cfg: ModelRuntimeConfig, sys_prompt: str, _usr: str) -> str:
+        return json.dumps(
+            {
+                "reflection": "Clara cherished bringing warm sourdough to Nora at Lantern Inn.",
+                "blocks": [
+                    {
+                        "startMinute": 540,
+                        "endMinute": 660,
+                        "zoneId": "inn",
+                        "activity": "SOCIALIZING",
+                        "description": "Morning coffee with Nora",
+                        "reason": "Yesterday's friendship",
+                    }
+                ],
+            }
+        )
+
+    cog = VillageCognitiveClient(
+        config=ModelRuntimeConfig("gemini-4-hydrogen", "global", "LOW", "test-proj", max_retries=0),
+        generate_fn=plan_gen,
+    )
+    sim2 = VillageSimulation(repository=repo, cognitive_client=cog)
+    clara2 = sim2.villagers["clara-baker"]
+    assert clara2.active_conversation_id is None
+    assert clara2.speech_bubble is None
+    assert clara2.activity != ActivityType.SOCIALIZING  # Restored cleanly to schedule block
+
+    # Item 2 & 4: Midnight rollover after cold start STILL re-plans Clara and populates coreMemories
+    replanned = await sim2.run_next_day_replanning(new_day=2)
+    assert replanned == ["clara-baker"]
+    assert len(clara2.core_memories) == 1
+    assert "sourdough" in clara2.core_memories[0]
+
+    # Item 3: Graceful SIGTERM flush persists latest snapshot cleanly via FastAPI lifespan finally
+    sim2.day = 2
+    sim2.game_minute = 515
+    clara2.speech_bubble = "Transient bubble cleared on shutdown"
+    app = create_app(simulation=sim2, enable_background_loop=False)
+    with TestClient(app):
+        pass
+    persisted = repo.load_snapshot(sim2.world_id)
+    assert persisted is not None
+    assert persisted.day == 2
+    assert persisted.game_minute == 515
+    reloaded_clara = next(v for v in persisted.villagers if v.id == "clara-baker")
+    assert reloaded_clara.speech_bubble is None
+    assert len(reloaded_clara.core_memories) == 1
+
+
+async def test_ttl_retention_cap_and_write_through_memory_cache() -> None:
+    """Hardening items 5–6: SQLite/Firestore memory cap, 90-day expireAt TTL, and write-through cache."""
+    # Item 5a: SQLite per-villager retention cap
+    repo = SqliteWorldRepository(":memory:", max_memories_per_villager=4)
+    sim = VillageSimulation(repository=repo)
+    for i in range(7):
+        await sim.append_memory_cached(
+            MemoryEntry(
+                memoryId=f"mem-{i}",
+                villagerId="clara-baker",
+                summary=f"Memory event #{i}",
+                importance=5,
+                gameDay=1,
+                gameMinute=400 + i,
+            )
+        )
+    stored = repo.list_memories(sim.world_id, "clara-baker", limit=20)
+    assert len(stored) == 4
+    assert [m.memory_id for m in stored] == ["mem-6", "mem-5", "mem-4", "mem-3"]
+
+    # Item 6: Write-through cache serves warm reads without hitting repository again, and clears on reset
+    repo_reads = 0
+    orig_list = repo.list_memories
+
+    def counting_list(*args, **kwargs):
+        nonlocal repo_reads
+        repo_reads += 1
+        return orig_list(*args, **kwargs)
+
+    repo.list_memories = counting_list  # type: ignore[method-assign]
+    first = await sim.list_memories_cached("clara-baker", limit=4)
+    second = await sim.list_memories_cached("clara-baker", limit=4)
+    assert len(first) == 4 and len(second) == 4
+    assert repo_reads == 1  # Cache hit on second call!
+
+    await sim.append_memory_cached(
+        MemoryEntry(
+            memoryId="mem-7",
+            villagerId="clara-baker",
+            summary="Fresh write-through memory",
+            importance=7,
+            gameDay=1,
+            gameMinute=500,
+        )
+    )
+    third = await sim.list_memories_cached("clara-baker", limit=1)
+    assert third[0].memory_id == "mem-7"
+    assert repo_reads == 1  # Still served from warm write-through cache!
+
+    await sim.reset_world_async()
+    after_reset = await sim.list_memories_cached("clara-baker", limit=4)
+    assert after_reset == []
+    assert repo_reads == 2  # Cache cleared cleanly on reset
+
+    # Item 5b: Firestore append_dialogue & append_memory stamp 90-day expireAt TTL
+    saved_docs: list[dict] = []
+
+    class _CaptureDoc:
+        def set(self, payload: dict, timeout: float = 5.0) -> None:
+            saved_docs.append(payload)
+
+    class _CaptureCol:
+        def document(self, _doc_id: str) -> _CaptureDoc:
+            return _CaptureDoc()
+
+    fs_repo = object.__new__(FirestoreWorldRepository)
+    fs_repo._retention_days = 90
+    fs_repo._max_memories_per_villager = 200
+    fs_repo._write_counts = {}
+    fs_repo._world_doc = lambda _wid: SimpleNamespace(collection=lambda _c: _CaptureCol())  # type: ignore[method-assign]
+    fs_repo._villager_memories_col = lambda _wid, _vid: _CaptureCol()  # type: ignore[method-assign]
+
+    fs_repo.append_memory(
+        "willowbrook-v1",
+        MemoryEntry(memoryId="m-ttl", villagerId="clara-baker", summary="TTL test"),
+    )
+    assert len(saved_docs) == 1
+    assert "expireAt" in saved_docs[0]
+

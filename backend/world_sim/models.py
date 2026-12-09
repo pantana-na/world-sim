@@ -140,6 +140,8 @@ class VillagerState(BaseModel):
     speech_bubble: str | None = Field(alias="speechBubble", default=None, max_length=240)
     schedule: list[ScheduleBlock] = Field(default_factory=list)
     last_conversation_minute: int = Field(alias="lastConversationMinute", default=-1000)
+    last_active_day: int = Field(alias="lastActiveDay", default=0, ge=0)
+    core_memories: list[str] = Field(alias="coreMemories", default_factory=list, max_length=12)
 
     model_config = ConfigDict(populate_by_name=True)
 

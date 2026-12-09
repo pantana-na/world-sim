@@ -52,6 +52,8 @@ export interface VillagerState {
   speechBubble: string | null;
   schedule: ScheduleBlock[];
   lastConversationMinute: number;
+  lastActiveDay?: number;
+  coreMemories?: string[];
 }
 
 export interface DialogueTurn {

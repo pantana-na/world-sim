@@ -186,5 +186,5 @@ def test_offline_safety_eval_harness_passes_dataset(monkeypatch) -> None:
     monkeypatch.delenv("ENV", raising=False)
     dataset = Path(__file__).resolve().parents[2] / "evals" / "datasets" / "village_eval.jsonl"
     result = run_offline_safety_eval(dataset)
-    assert result["total"] == 5
-    assert result["passed"] == 5
+    assert result["total"] == 6
+    assert result["passed"] == 6

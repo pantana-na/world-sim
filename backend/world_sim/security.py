@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import threading
 import time
@@ -12,10 +13,56 @@ from dataclasses import dataclass
 from typing import Any
 
 from fastapi import HTTPException, Request, status
+from google.auth import transport as google_transport
+
+logger = logging.getLogger("world_sim.security")
 
 IAP_CERTS_JWK_URL = "https://www.gstatic.com/iap/verify/public_key-jwk"
 IAP_EXPECTED_ISSUER = "https://cloud.google.com/iap"
+IAP_JWK_CACHE_TTL_SEC = 3600.0
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+
+
+class _CachedJwkTransport(google_transport.Request):
+    """Thread-safe TTL cache wrapping google.auth.transport.requests.Request for IAP JWK fetches."""
+
+    def __init__(self, ttl_sec: float = IAP_JWK_CACHE_TTL_SEC) -> None:
+        self._ttl_sec = ttl_sec
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[float, Any]] = {}
+        self._inner: Any = None
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+    def __call__(
+        self,
+        url: str,
+        method: str = "GET",
+        body: Any = None,
+        headers: Any = None,
+        timeout: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        now = time.monotonic()
+        if method.upper() == "GET":
+            with self._lock:
+                entry = self._cache.get(url)
+                if entry is not None and (now - entry[0]) < self._ttl_sec:
+                    return entry[1]
+        if self._inner is None:
+            from google.auth.transport import requests as google_requests
+
+            self._inner = google_requests.Request()
+        resp = self._inner(url, method=method, body=body, headers=headers, timeout=timeout, **kwargs)
+        if method.upper() == "GET" and getattr(resp, "status", None) == 200:
+            with self._lock:
+                self._cache[url] = (now, resp)
+        return resp
+
+
+_IAP_JWK_TRANSPORT = _CachedJwkTransport()
 
 
 def is_local_dev_allowed(client_host: str | None = None) -> bool:
@@ -29,9 +76,8 @@ def is_local_dev_allowed(client_host: str | None = None) -> bool:
     return True
 
 
-def verify_iap_jwt(token: str, audience: str) -> str:
+def verify_iap_jwt(token: str, audience: str, transport: Any | None = None) -> str:
     """Cryptographically verify Google IAP ES256 JWT (`x-goog-iap-jwt-assertion`) including `iss` & `aud`."""
-    from google.auth.transport import requests as google_requests
     from google.oauth2 import id_token
 
     if not audience or not audience.strip():
@@ -39,7 +85,7 @@ def verify_iap_jwt(token: str, audience: str) -> str:
 
     claims = id_token.verify_token(
         token,
-        google_requests.Request(),
+        transport or _IAP_JWK_TRANSPORT,
         audience=audience,
         certs_url=IAP_CERTS_JWK_URL,
     )
@@ -59,13 +105,21 @@ def authenticate_headers(headers: Mapping[str, str], client_host: str | None = N
 
     if iap_jwt:
         if not audience:
+            logger.error("IAP_AUDIENCE environment variable is not configured on server")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="IAP_AUDIENCE not configured on server",
             )
         try:
             return verify_iap_jwt(iap_jwt, audience)
+        except ImportError as exc:
+            logger.error("IAP JWT verification dependency error (%s): %s", type(exc).__name__, exc)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Server IAP verification dependency misconfigured",
+            ) from exc
         except Exception as exc:
+            logger.warning("IAP JWT verification failed (%s)", type(exc).__name__)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or expired IAP assertion",

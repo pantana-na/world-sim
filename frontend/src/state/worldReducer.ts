@@ -12,7 +12,10 @@ export type ConnectionPhase =
   | 'AuthError'
   | 'Error';
 
+export type ConnectionStatus = 'Connecting' | 'Live' | 'Reconnecting' | 'AuthError' | 'Error';
+
 export interface WorldUiState {
+  connectionStatus: ConnectionStatus;
   phase: ConnectionPhase;
   map: VillageMapPayload | null;
   snapshot: WorldSnapshot | null;
@@ -33,6 +36,7 @@ export type WorldAction =
   | { type: 'ERROR'; message: string };
 
 export const initialWorldUiState: WorldUiState = {
+  connectionStatus: 'Connecting',
   phase: 'Connecting',
   map: null,
   snapshot: null,
@@ -68,6 +72,27 @@ function mergeTranscript(existing: DialogueTurn[], incoming: DialogueTurn[]): Di
   return merged.slice(-MAX_TRANSCRIPT_ENTRIES);
 }
 
+export function getLatestRelevantTurnId(
+  transcript: DialogueTurn[],
+  villagerId: string | null,
+): string | null {
+  if (!villagerId) return null;
+  for (let i = transcript.length - 1; i >= 0; i -= 1) {
+    const t = transcript[i];
+    if (t.speakerId === villagerId || t.listenerId === villagerId) {
+      return t.turnId;
+    }
+  }
+  return null;
+}
+
+export function resolvePauseToggleSpeed(
+  currentSpeed: 0 | 1 | 2 | 4,
+  lastNonZeroSpeed: 1 | 2 | 4,
+): 0 | 1 | 2 | 4 {
+  return currentSpeed === 0 ? lastNonZeroSpeed : 0;
+}
+
 export function validateChatDraft(draft: string): { valid: boolean; cleaned: string; error: string | null } {
   const cleaned = draft.trim();
   if (!cleaned) {
@@ -95,6 +120,11 @@ function applySnapshotState(
   incoming: WorldSnapshot,
   replaceTranscript: boolean,
 ): WorldUiState {
+  // Sticky AuthError on incremental ticks; only an authoritative full snapshot recovers auth state
+  if (!replaceTranscript && state.phase === 'AuthError') {
+    return state;
+  }
+
   const cleanVillagers = dedupeVillagers(incoming.villagers);
   const cleanSnapshot: WorldSnapshot = {
     ...incoming,
@@ -111,8 +141,15 @@ function applySnapshotState(
       ? state.selectedVillagerId
       : (cleanVillagers[0]?.id ?? null);
 
+  const errorBanner =
+    cleanSnapshot.cognitiveStatus === 'DEGRADED'
+      ? (cleanSnapshot.cognitiveStatusDetail ??
+        'AI Cognition Temporarily Degraded (WAF-03) — Villagers continue their deterministic daily routines.')
+      : null;
+
   return {
     ...state,
+    connectionStatus: 'Live',
     phase,
     snapshot: cleanSnapshot,
     selectedVillagerId,
@@ -120,7 +157,7 @@ function applySnapshotState(
       ? mergeTranscript([], cleanSnapshot.recentDialogue)
       : mergeTranscript(state.transcript, cleanSnapshot.recentDialogue),
     resetGeneration: replaceTranscript ? state.resetGeneration + 1 : state.resetGeneration,
-    errorBanner: null,
+    errorBanner,
   };
 }
 
@@ -134,7 +171,7 @@ export function worldReducer(state: WorldUiState, action: WorldAction): WorldUiS
       return applySnapshotState(state, action.snapshot, true);
 
     case 'TICK_RECEIVED':
-      // Incremental tick update: preserves accumulated transcript entries
+      // Incremental tick update: preserves accumulated transcript entries & sticky AuthError
       return applySnapshotState(state, action.snapshot, false);
 
     case 'DIALOGUE_APPENDED':
@@ -147,13 +184,25 @@ export function worldReducer(state: WorldUiState, action: WorldAction): WorldUiS
       return { ...state, selectedVillagerId: action.villagerId };
 
     case 'CONNECTION_LOST':
-      return state.phase === 'AuthError' ? state : { ...state, phase: 'Reconnecting' };
+      return state.phase === 'AuthError'
+        ? state
+        : { ...state, connectionStatus: 'Reconnecting', phase: 'Reconnecting' };
 
     case 'AUTH_ERROR':
-      return { ...state, phase: 'AuthError', errorBanner: action.message };
+      return {
+        ...state,
+        connectionStatus: 'AuthError',
+        phase: 'AuthError',
+        errorBanner: action.message,
+      };
 
     case 'ERROR':
-      return { ...state, phase: 'Error', errorBanner: action.message };
+      return {
+        ...state,
+        connectionStatus: 'Error',
+        phase: 'Error',
+        errorBanner: action.message,
+      };
 
     default:
       return state;

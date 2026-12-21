@@ -53,6 +53,8 @@ export interface WeatherState {
   description: string;
   changedAtMinute: number;
   nextChangeMinute: number;
+  frontName?: string | null;
+  frontDaysRemaining?: number;
 }
 
 export interface RelationshipEdge {
@@ -254,6 +256,8 @@ export interface VillagerState {
   needs?: VillagerNeeds;
   gold?: number;
   reputation?: number;
+  craftXp?: number;
+  craftMasteryTier?: 'APPRENTICE' | 'JOURNEYMAN' | 'MASTER' | 'GRANDMASTER';
   inventory?: Record<string, number>;
   knownGossip?: string[];
   beliefs?: VillagerBelief[];
@@ -299,6 +303,15 @@ export interface CooperativeProject {
   rewardBuff: string;
 }
 
+export interface AlliancePact {
+  allianceId: string;
+  name: string;
+  memberIds: string[];
+  formedDay: number;
+  sharedCause: string;
+  discountPct: number;
+}
+
 export interface WorldSnapshot {
   worldId: string;
   day: number;
@@ -319,6 +332,7 @@ export interface WorldSnapshot {
   market?: MarketState;
   conflicts?: VillageConflict[];
   projects?: CooperativeProject[];
+  alliances?: AlliancePact[];
 }
 
 export interface ZoneMetadata {

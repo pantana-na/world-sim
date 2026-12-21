@@ -609,6 +609,12 @@ def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
         n.energy = clamp_need(n.energy - max(1, step // 4))
         n.hunger = clamp_need(n.hunger - (step // 4))
 
+    # v2.10 BUG-V29-03: Immediate physiological mood sync prevents hungry-yet-positive lag between 8m & 60m ticks!
+    if n.hunger <= 20 and villager.mood.lower() not in {
+        "hungry", "exhausted", "angry", "frustrated", "bitter", "stressed", "defiant", "guarded", "tense",
+    }:
+        villager.mood = "hungry"
+
 
 def maybe_apply_need_detour(
     villager: VillagerState,
@@ -620,12 +626,11 @@ def maybe_apply_need_detour(
     if villager.activity == ActivityType.SLEEPING or cur_min >= 1380:
         return False, None
     current_block = active_schedule_block(villager, cur_min)
-    if current_block.is_adapted:
-        return False, None
 
     now_total = cur_min if total_minute is None else total_minute
+    # v2.10 BUG-V29-03: Emergency hunger (<= 22) overrides even adapted Festival/Socializing blocks so villagers never starve!
     if (
-        villager.needs.hunger <= 20
+        villager.needs.hunger <= 22
         and current_block.activity != ActivityType.EATING
         and (now_total - villager.last_hunger_detour_minute) >= HUNGER_DETOUR_COOLDOWN_MINS
     ):
@@ -646,6 +651,9 @@ def maybe_apply_need_detour(
             villager.path = []
             villager.last_hunger_detour_minute = now_total
             return True, mutation.reason
+
+    if current_block.is_adapted:
+        return False, None
 
     if villager.needs.energy <= 15:
         mutation = ScheduleMutation(
@@ -668,28 +676,48 @@ def maybe_apply_need_detour(
 
 
 def compute_weather_transition(day: int, game_minute: int) -> WeatherState:
-    """Deterministic balanced weather cycle (~60% sunny/breezy, ~40% fog/rain/storm across days)."""
-    cycle: tuple[WeatherType, ...] = (
-        WeatherType.SUNNY,
-        WeatherType.BREEZY,
-        WeatherType.SUNNY,
-        WeatherType.RAIN,
-        WeatherType.SUNNY,
-        WeatherType.BREEZY,
-        WeatherType.FOG,
-        WeatherType.SUNNY,
-        WeatherType.THUNDERSTORM,
-        WeatherType.BREEZY,
-    )
-    slot = ((day - 1) * 3 + (game_minute // 360)) % len(cycle)
-    condition = cycle[slot]
-    temp, desc = WEATHER_DESCRIPTIONS[condition]
+    """Deterministic balanced weather with v2.10 multi-day regional weather fronts (~60% pleasant days)."""
+    day_mod = ((day - 1) % 10) + 1
+    quarter = game_minute // 360
+    front_name: str | None = None
+    front_days_remaining = 0
+
+    if day_mod in (2, 3):
+        front_name = "Golden Harvest Sunburst"
+        front_days_remaining = 4 - day_mod
+        condition = WeatherType.SUNNY if quarter in (1, 2) else WeatherType.BREEZY
+    elif day_mod in (5, 6):
+        front_name = "Silver Creek Mist"
+        front_days_remaining = 7 - day_mod
+        condition = WeatherType.FOG if quarter in (0, 1) else WeatherType.BREEZY
+    elif day_mod in (8, 9):
+        front_name = "Autumn Gale Front"
+        front_days_remaining = 10 - day_mod
+        condition = WeatherType.THUNDERSTORM if (day_mod == 9 and quarter == 2) else WeatherType.RAIN
+    else:
+        cycle: tuple[WeatherType, ...] = (
+            WeatherType.SUNNY,
+            WeatherType.BREEZY,
+            WeatherType.SUNNY,
+            WeatherType.BREEZY,
+            WeatherType.SUNNY,
+            WeatherType.RAIN,
+            WeatherType.BREEZY,
+            WeatherType.SUNNY,
+        )
+        slot = ((day - 1) * 3 + quarter) % len(cycle)
+        condition = cycle[slot]
+
+    temp, base_desc = WEATHER_DESCRIPTIONS[condition]
+    desc = f"[{front_name}] {base_desc}" if front_name else base_desc
     return WeatherState(
         condition=condition,
         temperatureC=temp,
-        description=desc,
+        description=desc[:160],
         changedAtMinute=game_minute,
-        nextChangeMinute=min(1440, ((game_minute // 360) + 1) * 360),
+        nextChangeMinute=min(1440, (quarter + 1) * 360),
+        frontName=front_name,
+        frontDaysRemaining=front_days_remaining,
     )
 
 

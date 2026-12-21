@@ -43,20 +43,20 @@ def test_cooperative_project_api_conservation_and_completion_festival(monkeypatc
     assert "Rowan" in body1["project"]["contributors"]
     assert sim.player_avatar.gold + sum(v.gold for v in sim.villagers.values()) == total_gold_before
 
-    # 2. Villagers organically contribute materials to finish the remaining 4 points -> Dedication Festival!
+    # 2. Villagers organically contribute materials across paced 180m windows to finish the build -> Dedication Festival!
     sim.villagers["darius-carpenter"].inventory["oak_planks"] = 8
     sim.villagers["darius-carpenter"].emotion_valence = 30
     sim.villagers["bram-blacksmith"].inventory["iron_hinges"] = 8
     sim.villagers["bram-blacksmith"].emotion_valence = 30
-    for _ in range(3):
+    for step_idx in range(6):
         maybe_villager_contribute_to_project(
             projects=sim.projects,
             villagers=sim.villagers,
             relationships=sim.relationships,
             active_events=sim.active_events,
             bulletin_board=sim.bulletin_board,
-            day=3,
-            game_minute=700,
+            day=3 + (step_idx // 3),
+            game_minute=540 + (step_idx % 3) * 200,
         )
     bridge = next(p for p in sim.projects if p.project_id == "proj-creek-bridge")
     assert bridge.status == "COMPLETED"

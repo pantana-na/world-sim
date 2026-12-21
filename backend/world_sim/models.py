@@ -293,6 +293,8 @@ class WorldContextBrief(BaseModel):
     active_consequences: list[str] = Field(alias="activeConsequences", default_factory=list)
     reputation_summary: str | None = Field(alias="reputationSummary", default=None)
     active_projects: list[str] = Field(alias="activeProjects", default_factory=list)
+    alliance_summary: str | None = Field(alias="allianceSummary", default=None)
+    craft_mastery_summary: str | None = Field(alias="craftMasterySummary", default=None)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -361,13 +363,15 @@ class VillagerNeeds(BaseModel):
 
 
 class WeatherState(BaseModel):
-    """Current Willowbrook weather state driving visuals and indoor-shelter rerouting."""
+    """Current Willowbrook weather state driving visuals, multi-day weather fronts, and indoor-shelter rerouting."""
 
     condition: WeatherType = WeatherType.SUNNY
     temperature_c: int = Field(alias="temperatureC", default=22, ge=-5, le=45)
     description: str = Field(default="Warm sunshine drifts across Willowbrook.", max_length=160)
     changed_at_minute: int = Field(alias="changedAtMinute", default=360, ge=0, le=1439)
     next_change_minute: int = Field(alias="nextChangeMinute", default=720, ge=0, le=1440)
+    front_name: str | None = Field(alias="frontName", default=None, max_length=64)
+    front_days_remaining: int = Field(alias="frontDaysRemaining", default=0, ge=0, le=3)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -532,6 +536,10 @@ class VillagerState(BaseModel):
     needs: VillagerNeeds = Field(default_factory=VillagerNeeds)
     gold: int = Field(default=80, ge=0)
     reputation: int = Field(default=65, ge=0, le=100)
+    craft_xp: int = Field(alias="craftXp", default=0, ge=0)
+    craft_mastery_tier: Literal["APPRENTICE", "JOURNEYMAN", "MASTER", "GRANDMASTER"] = Field(
+        alias="craftMasteryTier", default="APPRENTICE"
+    )
     inventory: dict[str, int] = Field(default_factory=dict)
     known_gossip: list[str] = Field(alias="knownGossip", default_factory=list, max_length=8)
     beliefs: list[VillagerBelief] = Field(default_factory=list, max_length=12)
@@ -581,14 +589,28 @@ class CooperativeProject(BaseModel):
     project_id: str = Field(alias="projectId", min_length=1, max_length=64)
     title: str = Field(min_length=1, max_length=100)
     description: str = Field(min_length=1, max_length=240)
-    target_points: int = Field(alias="targetPoints", ge=1, default=8)
+    target_points: int = Field(alias="targetPoints", ge=1, default=14)
     progress_points: int = Field(alias="progressPoints", ge=0, default=0)
     required_items: list[str] = Field(alias="requiredItems", default_factory=list)
     lead_builder_id: str = Field(alias="leadBuilderId", min_length=1, max_length=64)
     contributors: list[str] = Field(default_factory=list)
     status: Literal["ACTIVE", "COMPLETED"] = "ACTIVE"
     completed_day: int | None = Field(alias="completedDay", default=None)
-    reward_buff: str = Field(alias="rewardBuff", default="+10 village civic pride & trade harmony")
+    reward_buff: str = Field(alias="rewardBuff", default="+4 village civic pride & trade harmony")
+    last_npc_contrib_minute: int = Field(alias="lastNpcContribMinute", default=-1000)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class AlliancePact(BaseModel):
+    """v2.10 Village Coalition / Alliance formed by close friends sharing civic causes or guild builds."""
+
+    alliance_id: str = Field(alias="allianceId", min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=80)
+    member_ids: list[str] = Field(alias="memberIds", default_factory=list)
+    formed_day: int = Field(alias="formedDay", ge=1, default=1)
+    shared_cause: str = Field(alias="sharedCause", min_length=1, max_length=140)
+    discount_pct: int = Field(alias="discountPct", default=10, ge=0, le=25)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -623,6 +645,7 @@ class WorldSnapshot(BaseModel):
     market: MarketState = Field(default_factory=MarketState)
     conflicts: list[VillageConflict] = Field(default_factory=list)
     projects: list[CooperativeProject] = Field(default_factory=list)
+    alliances: list[AlliancePact] = Field(default_factory=list)
     day_weather_counts: dict[str, int] = Field(alias="dayWeatherCounts", default_factory=dict)
 
     model_config = ConfigDict(populate_by_name=True)

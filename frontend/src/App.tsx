@@ -882,7 +882,9 @@ export function App() {
           <h1>Willowbrook</h1>
           {weather && (
             <span className="weather-pill" title={weather.description}>
-              {WEATHER_ICON[weather.condition]} {weather.condition.toLowerCase()} • {weather.temperatureC}°C
+              {WEATHER_ICON[weather.condition]}{' '}
+              {weather.frontName ? `${weather.frontName} • ` : ''}
+              {weather.condition.toLowerCase()} • {weather.temperatureC}°C
             </span>
           )}
           <span className="gold-pill" title="Your village coin wallet">
@@ -1540,6 +1542,14 @@ export function App() {
                       <span className="gold-pill-sm" title="Village Reputation (0–100)">
                         ⭐ {selectedVillager.reputation ?? 50}
                       </span>
+                      {selectedVillager.craftMasteryTier && (
+                        <span
+                          className="gold-pill-sm"
+                          title={`Craft Mastery XP: ${selectedVillager.craftXp ?? 0}`}
+                        >
+                          🔨 {selectedVillager.craftMasteryTier}
+                        </span>
+                      )}
                       <span className="mood">{selectedVillager.mood}</span>
                       <button
                         type="button"
@@ -1981,6 +1991,25 @@ export function App() {
 
               {villageSubTab === 'conflicts' && (
                 <>
+                  {(state.snapshot?.alliances?.length ?? 0) > 0 && (
+                    <>
+                      <h3>🤝 Active Village Coalitions</h3>
+                      <div className="stack-list">
+                        {state.snapshot!.alliances!.map((al) => (
+                          <div key={al.allianceId} className="turn">
+                            <div className="row-between">
+                              <strong>{al.name}</strong>
+                              <span className="belief-tag verified">-{al.discountPct}% Ally Trade</span>
+                            </div>
+                            <span className="muted">
+                              Members: {al.memberIds.map((m) => villagerNameById.get(m) ?? m).join(', ')} •{' '}
+                              {al.sharedCause}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
                   <h3>Active &amp; Emergent Village Disputes</h3>
                   <div className="stack-list">
                     {conflicts.map((c) => (

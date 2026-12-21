@@ -16,7 +16,9 @@ from world_sim.living_world import (
 )
 from world_sim.models import (
     ActivityType,
+    AlliancePact,
     BulletinPost,
+    CooperativeProject,
     MarketState,
     RelationshipEdge,
     ScheduleMutation,
@@ -581,16 +583,16 @@ def compute_holistic_emotion(
     target = max(-90, min(90, target))
     # Mean-reverting smooth blend + instantaneous event impulse (eliminates -100 runaway!)
     blended = int(round(villager.emotion_valence * 0.55 + target * 0.45)) + int(recent_event_valence)
-    if n.hunger <= 18:
+    if n.hunger <= 20:
         blended = min(blended, -15)
     elif near_hostile and worst_conflict and worst_conflict.tension >= OPEN_CONFLICT_TENSION_THRESHOLD:
         blended = min(blended, -35)
     valence = max(-100, min(100, blended))
 
     # Map valence + dominant driver into grounded, balanced emotional spectrum
-    if n.hunger <= 18:
+    if n.hunger <= 20:
         mood = "hungry"
-    elif n.energy <= 18 and villager.activity != ActivityType.SLEEPING:
+    elif n.energy <= 20 and villager.activity != ActivityType.SLEEPING:
         mood = "exhausted"
     elif near_hostile or (worst_conflict and worst_conflict.tension >= OPEN_CONFLICT_TENSION_THRESHOLD and valence <= -25):
         mood = "angry" if valence <= -45 else "defiant"
@@ -610,7 +612,7 @@ def compute_holistic_emotion(
         mood = "thoughtful"
 
     # Respect an LLM mood hint ONLY when physiologically stable & aligned with holistic valence
-    if llm_mood_hint and n.hunger > 18 and n.energy > 18:
+    if llm_mood_hint and n.hunger > 20 and n.energy > 20:
         clean_hint = llm_mood_hint.strip().lower()[:32]
         hint_is_negative = clean_hint in NEGATIVE_MOODS or clean_hint in {"annoyed", "skeptical", "concerned", "wary", "tired"}
         if (valence <= -8 and hint_is_negative) or (valence >= 8 and not hint_is_negative):
@@ -973,6 +975,7 @@ def execute_conflict_lobbying_or_town_vote(
     active_events: list[WorldEvent],
     day: int,
     game_minute: int,
+    alliances: list[AlliancePact] | None = None,
 ) -> dict[str, Any]:
     """Execute realistic political lobbying (`side_a`/`side_b`) or a Democratic Town Meeting Vote (`compromise`)."""
     from world_sim.market_and_conflicts import apply_conflict_tension_delta
@@ -1090,10 +1093,26 @@ def execute_conflict_lobbying_or_town_vote(
             else:
                 choice, reason = "side_b", f"defending {conflict.side_b_label}"
         else:
-            # Neutral villager votes based on affinity spread + wallet pressure + mediator trust!
+            # Neutral villager votes based on coalition alliance, affinity spread, wallet pressure & mediator trust!
+            ally_choice: str | None = None
+            ally_reason: str | None = None
+            for pact in alliances or []:
+                if vid in pact.member_ids:
+                    a_allies = [m for m in pact.member_ids if m != vid and m in conflict.side_a_ids]
+                    b_allies = [m for m in pact.member_ids if m != vid and m in conflict.side_b_ids]
+                    if a_allies and not b_allies:
+                        ally_choice = "side_a"
+                        ally_reason = f"standing with {pact.name} coalition allies"
+                        break
+                    if b_allies and not a_allies:
+                        ally_choice = "side_b"
+                        ally_reason = f"standing with {pact.name} coalition allies"
+                        break
             avg_a = sum(_affinity_between(relationships, vid, x) for x in conflict.side_a_ids) / max(1, len(conflict.side_a_ids))
             avg_b = sum(_affinity_between(relationships, vid, x) for x in conflict.side_b_ids) / max(1, len(conflict.side_b_ids))
-            if avg_a - avg_b >= 15 and conflict.tension >= 60:
+            if ally_choice and ally_reason:
+                choice, reason = ally_choice, ally_reason
+            elif avg_a - avg_b >= 15 and conflict.tension >= 60:
                 choice, reason = "side_a", f"aligned with friends on {conflict.side_a_label}"
             elif avg_b - avg_a >= 15 and conflict.tension >= 60:
                 choice, reason = "side_b", f"aligned with friends on {conflict.side_b_label}"
@@ -1242,3 +1261,120 @@ def execute_conflict_lobbying_or_town_vote(
         "policyEffect": conflict.policy_effect,
         "councilEventId": council_evt.event_id,
     }
+
+
+# =============================================================================
+# 6. v2.10 Reputation Equilibrium & Formal Village Coalitions / Alliances
+# =============================================================================
+
+def apply_daily_reputation_equilibrium(
+    villagers: dict[str, VillagerState],
+    relationships: list[RelationshipEdge],
+) -> None:
+    """v2.10 BUG-V29-02: Prevent reputation ceiling saturation via gentle daily mean-reversion & embargo drag."""
+    hostile_counts: dict[str, int] = {vid: 0 for vid in villagers}
+    for edge in relationships:
+        if edge.affinity <= HOSTILE_AFFINITY_THRESHOLD:
+            if edge.source_id in hostile_counts:
+                hostile_counts[edge.source_id] += 1
+            if edge.target_id in hostile_counts:
+                hostile_counts[edge.target_id] += 1
+    for vid, v in villagers.items():
+        if v.reputation > 75:
+            v.reputation = max(65, v.reputation - 2)
+        if hostile_counts.get(vid, 0) >= 1:
+            v.reputation = max(20, v.reputation - min(6, hostile_counts[vid] * 3))
+
+
+_COALITION_NAMES: tuple[str, ...] = (
+    "Willowbrook Artisan Guild Pact",
+    "Lantern & Hearth Compact",
+    "Creekside Mutual Aid Circle",
+)
+
+
+def maybe_form_village_alliances(
+    *,
+    villagers: dict[str, VillagerState],
+    relationships: list[RelationshipEdge],
+    conflicts: list[VillageConflict],
+    projects: list[CooperativeProject],
+    alliances: list[AlliancePact],
+    bulletin_board: list[BulletinPost],
+    day: int,
+    game_minute: int,
+) -> AlliancePact | None:
+    """v2.10 FEAT-V210-1: Form bounded (<= 3) village coalitions among Close Friends sharing civic causes."""
+    if len(alliances) >= 3:
+        return None
+    already_allied = {mid for pact in alliances for mid in pact.member_ids}
+
+    # Look for pairs of warm friends (affinity >= 58, trust >= 58) sharing a conflict side or completed project
+    candidates: list[tuple[int, str, str, str]] = []
+    for edge in relationships:
+        a, b = edge.source_id, edge.target_id
+        if a not in villagers or b not in villagers or a in already_allied or b in already_allied:
+            continue
+        if edge.affinity < 58 or edge.trust < 58:
+            continue
+        cause: str | None = None
+        for c in conflicts:
+            if c.status in ("ACTIVE", "ESCALATING") and (
+                (a in c.side_a_ids and b in c.side_a_ids) or (a in c.side_b_ids and b in c.side_b_ids)
+            ):
+                cause = f"United stance on {c.title}"
+                break
+        if cause is None:
+            for p in projects:
+                if villagers[a].name in p.contributors and villagers[b].name in p.contributors:
+                    cause = f"Co-builders of {p.title}"
+                    break
+        if cause is None and edge.affinity >= 68:
+            cause = "Mutual craft solidarity & fair trade across Willowbrook"
+        if cause is not None:
+            candidates.append((edge.affinity + edge.trust, a, b, cause))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: -x[0])
+    _, a, b, cause = candidates[0]
+    members = [a, b]
+    # Optionally invite a 3rd mutual friend (affinity >= 50 with both)
+    for vid in villagers:
+        if vid in members or vid in already_allied:
+            continue
+        if _affinity_between(relationships, vid, a) >= 50 and _affinity_between(relationships, vid, b) >= 50:
+            members.append(vid)
+            break
+
+    pact_name = _COALITION_NAMES[len(alliances) % len(_COALITION_NAMES)]
+    pact = AlliancePact(
+        allianceId=_uid(f"ally-d{day}"),
+        name=pact_name,
+        memberIds=members,
+        formedDay=day,
+        sharedCause=cause[:140],
+        discountPct=10,
+    )
+    alliances.append(pact)
+    member_names = ", ".join(villagers[m].name for m in members)
+    bulletin_board.append(
+        BulletinPost(
+            postId=f"post-ally-{pact.alliance_id[-6:]}-d{day}",
+            author="Willowbrook Civic Council",
+            title=f"🤝 Coalition Formed: {pact.name}",
+            body=f"{member_names} formed {pact.name} ({pact.shared_cause}) — sharing -10% ally trade terms and coordinated council votes.",
+            zoneId=ZoneId.TOWN_SQUARE,
+            day=day,
+            gameMinute=game_minute,
+            readBy=[],
+        )
+    )
+    if len(bulletin_board) > 14:
+        del bulletin_board[:-14]
+    return pact
+
+
+def are_coalition_allies(alliances: list[AlliancePact], a: str, b: str) -> bool:
+    """Return True if `a` and `b` belong to the same active AlliancePact."""
+    return any(a in p.member_ids and b in p.member_ids for p in alliances)

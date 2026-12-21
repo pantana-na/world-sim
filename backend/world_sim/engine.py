@@ -18,12 +18,14 @@ from agents.village_agent.guardrails import (
 )
 from world_sim.civic_dynamics import (
     align_relationships_with_conflicts,
+    apply_daily_reputation_equilibrium,
     apply_llm_generated_scenario,
     compute_emotion_objective_behavior_detour,
     compute_holistic_emotion,
     evaluate_trade_relationship_policy,
     execute_conflict_lobbying_or_town_vote,
     generate_dynamic_scenario_fallback,
+    maybe_form_village_alliances,
     sync_conflict_crisis_and_consequences,
 )
 from world_sim.living_world import (
@@ -72,6 +74,7 @@ from world_sim.market_and_conflicts import (
     maybe_npc_market_trade,
     maybe_post_villager_town_notice,
     maybe_spawn_emergent_world_conflict,
+    maybe_spawn_followup_guild_project,
     maybe_spawn_reconciliation_quest_and_thaw,
     maybe_villager_contribute_to_project,
     recompute_market_prices,
@@ -88,6 +91,7 @@ from world_sim.models import (
     AgentFeedbackRequest,
     AgentHistoryPayload,
     AgentObservation,
+    AlliancePact,
     BeliefUpdate,
     BulletinPost,
     ChronicleEdition,
@@ -198,6 +202,7 @@ class VillageSimulation:
             self.projects: list[CooperativeProject] = (
                 list(loaded.projects) if loaded.projects else create_initial_projects()
             )
+            self.alliances: list[AlliancePact] = list(loaded.alliances) if loaded.alliances else []
             for k, v_cnt in (loaded.day_weather_counts or {}).items():
                 try:
                     self._day_weather_counts[WeatherType(k)] = int(v_cnt)
@@ -236,6 +241,7 @@ class VillageSimulation:
             self.market = create_initial_market(self.villagers)
             self.conflicts = create_initial_conflicts()
             self.projects = create_initial_projects()
+            self.alliances = []
             align_relationships_with_conflicts(self.relationships, self.conflicts)
             self.repo.save_snapshot(self.get_snapshot())
         try:
@@ -354,6 +360,17 @@ class VillageSimulation:
             f"{p.title} ({p.progress_points}/{p.target_points} pts, {p.status})"
             for p in self.projects
         ]
+        my_pacts = [p for p in self.alliances if villager.id in p.member_ids]
+        alliance_summary = None
+        if my_pacts:
+            pact = my_pacts[0]
+            allies_str = ", ".join(
+                self.villagers[m].name for m in pact.member_ids if m != villager.id and m in self.villagers
+            )
+            alliance_summary = f"{pact.name} with {allies_str} ({pact.shared_cause}; -10% ally craft trade)"
+        craft_mastery_summary = (
+            f"{villager.craft_mastery_tier.title()} Artisan (XP {villager.craft_xp})"
+        )
         return WorldContextBrief(
             weatherCondition=self.weather.condition.value,
             weatherDescription=self.weather.description,
@@ -375,6 +392,8 @@ class VillageSimulation:
             activeConsequences=consequences[:4],
             reputationSummary="; ".join(rep_parts),
             activeProjects=project_lines,
+            allianceSummary=alliance_summary,
+            craftMasterySummary=craft_mastery_summary,
         )
 
     def _apply_conflict_updates_locked(
@@ -525,6 +544,7 @@ class VillageSimulation:
             market=self.market.model_copy(deep=True),
             conflicts=list(self.conflicts),
             projects=list(self.projects),
+            alliances=list(self.alliances),
             dayWeatherCounts={k.value: v for k, v in self._day_weather_counts.items()},
         )
 
@@ -739,6 +759,7 @@ class VillageSimulation:
                     self.conflicts = fallback_conflicts
                 self._last_reset_conflict_titles = {c.title for c in self.conflicts}
                 self.projects = create_initial_projects()
+                self.alliances = []
                 align_relationships_with_conflicts(self.relationships, self.conflicts)
                 sync_conflict_crisis_and_consequences(
                     conflicts=self.conflicts,
@@ -823,6 +844,7 @@ class VillageSimulation:
             prune_stale_beliefs(v, self.day, max_age_days=3)
             evaluate_villager_wants(v, self.conflicts, self.day)
         self.conflicts = archive_stale_emergent_conflicts(self.conflicts, self.day)
+        apply_daily_reputation_equilibrium(self.villagers, self.relationships)
         decay_market_demand(self.market)
         festival = create_scheduled_festival_event(self.day)
         if festival is not None:
@@ -1072,6 +1094,22 @@ class VillageSimulation:
                     villagers=self.villagers,
                     relationships=self.relationships,
                     active_events=self.active_events,
+                    bulletin_board=self.bulletin_board,
+                    day=self.day,
+                    game_minute=self.game_minute,
+                )
+                maybe_spawn_followup_guild_project(
+                    projects=self.projects,
+                    bulletin_board=self.bulletin_board,
+                    day=self.day,
+                    game_minute=self.game_minute,
+                )
+                maybe_form_village_alliances(
+                    villagers=self.villagers,
+                    relationships=self.relationships,
+                    conflicts=self.conflicts,
+                    projects=self.projects,
+                    alliances=self.alliances,
                     bulletin_board=self.bulletin_board,
                     day=self.day,
                     game_minute=self.game_minute,
@@ -1452,6 +1490,7 @@ class VillageSimulation:
                             relationships=self.relationships,
                             day=cur_day,
                             game_minute=cur_min,
+                            alliances=self.alliances,
                         )
                         if trade_msg is not None:
                             trade_note = trade_msg
@@ -2361,6 +2400,7 @@ class VillageSimulation:
                 active_events=self.active_events,
                 day=self.day,
                 game_minute=self.game_minute,
+                alliances=self.alliances,
             )
             if result.get("flipFlopPenaltyApplied"):
                 self.player_avatar.reputation = max(0, self.player_avatar.reputation - 10)

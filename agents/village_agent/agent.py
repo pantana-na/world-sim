@@ -282,8 +282,12 @@ def _format_world_context_block(world_context: WorldContextBrief | None) -> str:
         lines.append("Active Boycotts / Crisis / Council Consequences: " + "; ".join(world_context.active_consequences[:4]))
     if world_context.reputation_summary:
         lines.append(f"Civic Credibility & Reputation: {world_context.reputation_summary}")
+    if world_context.craft_mastery_summary:
+        lines.append(f"Craft Mastery Standing: {world_context.craft_mastery_summary}")
+    if world_context.alliance_summary:
+        lines.append(f"Active Village Coalition / Alliance: {world_context.alliance_summary}")
     if world_context.active_projects:
-        lines.append("Cooperative Village Guild Projects: " + "; ".join(world_context.active_projects[:2]))
+        lines.append("Cooperative Village Guild Projects: " + "; ".join(world_context.active_projects[:3]))
     if world_context.needs_summary:
         lines.append(f"Current Needs: {world_context.needs_summary}")
     if world_context.inventory_summary:

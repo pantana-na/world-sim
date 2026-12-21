@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from world_sim.living_world import (
     ITEM_BY_ID,
@@ -14,6 +15,7 @@ from world_sim.living_world import (
     friendly_entity_name,
 )
 from world_sim.models import (
+    AlliancePact,
     BulletinPost,
     ConflictProposal,
     CooperativeProject,
@@ -33,6 +35,22 @@ from world_sim.models import (
     WorldEvent,
     ZoneId,
 )
+
+
+def award_craft_xp(villager: VillagerState, delta_xp: int = 1) -> str:
+    """v2.10 FEAT-V210-3: Advance artisan craft XP and Mastery Tier (APPRENTICE -> GRANDMASTER)."""
+    if delta_xp > 0:
+        villager.craft_xp = max(0, villager.craft_xp + delta_xp)
+    xp = villager.craft_xp
+    if xp >= 18:
+        villager.craft_mastery_tier = "GRANDMASTER"
+    elif xp >= 10:
+        villager.craft_mastery_tier = "MASTER"
+    elif xp >= 4:
+        villager.craft_mastery_tier = "JOURNEYMAN"
+    else:
+        villager.craft_mastery_tier = "APPRENTICE"
+    return villager.craft_mastery_tier
 
 BASE_ITEM_PRICES: dict[str, int] = {
     "wild_berries": 8,
@@ -518,6 +536,7 @@ def maybe_npc_market_trade(
     relationships: list[RelationshipEdge],
     day: int,
     game_minute: int,
+    alliances: list[AlliancePact] | None = None,
 ) -> tuple[str | None, bool]:
     """Attempt a real money-based NPC-to-NPC purchase; returns (narrative_note, had_price_friction).
 
@@ -571,6 +590,17 @@ def maybe_npc_market_trade(
             if not allowed:
                 return policy_reason or f"{seller.name} boycotted {buyer.name}.", True
 
+            # v2.10: Coalition allies get -10% solidarity discount; Master/Grandmaster artisans earn +1g/+2g premium!
+            is_coalition_ally = any(
+                buyer.id in p.member_ids and seller.id in p.member_ids for p in (alliances or [])
+            )
+            if is_coalition_ally:
+                unit_price = max(2, int(round(unit_price * 0.90)))
+            elif seller.craft_mastery_tier == "GRANDMASTER":
+                unit_price = min(unit_price + 2, int(round(base_price * 2.5)))
+            elif seller.craft_mastery_tier == "MASTER":
+                unit_price = min(unit_price + 1, int(round(base_price * 2.5)))
+
             # Cash-reserve discipline: protect 35g floor on discretionary goods unless hungry & buying food
             is_urgent_food = item_id in FOOD_ITEM_IDS and buyer.needs.hunger <= 45
             if buyer.gold < unit_price:
@@ -609,11 +639,13 @@ def maybe_npc_market_trade(
                 day=day,
                 game_minute=game_minute,
                 kind="NPC_TRADE",
+                unit_price_override=unit_price,
                 note=f"{buyer.name} bought {spec.name} from {seller.name}",
                 enforce_buyer_stock_cap=True,
             )
             buyer.gold = new_b_gold
             seller.gold = new_s_gold
+            award_craft_xp(seller, 1)
 
             # Competing berry demand escalates berry supply conflict slightly when Clara or Nora buys out scarce berries
             if item_id == "wild_berries" and seller.inventory.get("wild_berries", 0) <= 2:
@@ -1455,6 +1487,7 @@ def run_eatery_wholesale_orders(
                 buyer.inventory[sig] -= 1
             buyer.reputation = clamp_need(buyer.reputation + 1)
             sup.reputation = clamp_need(sup.reputation + 1)
+            award_craft_xp(sup, 1)
             orders_placed += 1
             notes.append(f"{buyer.name} ordered {spec.name} from {sup.name} ({unit_price}g).")
     return notes
@@ -1668,7 +1701,7 @@ def maybe_award_seasonal_craft_champion(
 
 
 def create_initial_projects() -> list[CooperativeProject]:
-    """Seed 2 cooperative village landmark builds pooling craft goods & artisan wages."""
+    """Seed v2.10 paced multi-day cooperative village landmark builds (targetPoints=14..16)."""
     return [
         CooperativeProject(
             projectId="proj-creek-bridge",
@@ -1677,13 +1710,13 @@ def create_initial_projects() -> list[CooperativeProject]:
                 "Pool Seasoned Oak Planks, Forged Iron Hinges, or construction wages with Darius & Bram "
                 "to rebuild the scenic Willow Creek footbridge."
             ),
-            targetPoints=8,
+            targetPoints=14,
             progressPoints=0,
             requiredItems=["oak_planks", "iron_hinges"],
             leadBuilderId="darius-carpenter",
             contributors=[],
             status="ACTIVE",
-            rewardBuff="Village Dedication Festival, +8 reputation & +10 grudge thaw",
+            rewardBuff="Village Dedication Festival, +4 reputation & +10 grudge thaw",
         ),
         CooperativeProject(
             projectId="proj-square-canopy",
@@ -1692,15 +1725,89 @@ def create_initial_projects() -> list[CooperativeProject]:
                 "Pool Glazed Clay Lanterns, Woven Linen Cloaks, or artisan wages with Priya & Elena "
                 "to string a weatherproof lantern canopy across Town Square."
             ),
-            targetPoints=8,
+            targetPoints=16,
             progressPoints=0,
             requiredItems=["glazed_lanterns", "linen_cloaks"],
             leadBuilderId="priya-potter",
             contributors=[],
             status="ACTIVE",
-            rewardBuff="Evening Square Festival, +8 reputation & +10 grudge thaw",
+            rewardBuff="Evening Square Festival, +4 reputation & +10 grudge thaw",
         ),
     ]
+
+
+_FOLLOWUP_GUILD_PROJECTS: tuple[dict[str, Any], ...] = (
+    {
+        "projectId": "proj-starlight-observatory",
+        "title": "Starlight Library Observatory Dome",
+        "description": (
+            "Pool Starlight Almanacs, Seasoned Oak Planks, or construction wages with Owen & Darius "
+            "to raise a timber-framed stargazing dome above Starlight Library."
+        ),
+        "targetPoints": 14,
+        "requiredItems": ["starlight_almanac", "oak_planks"],
+        "leadBuilderId": "owen-librarian",
+        "rewardBuff": "Celestial Festival, +4 reputation & +10 grudge thaw",
+    },
+    {
+        "projectId": "proj-harvest-granary",
+        "title": "Willowbrook Harvest Granary Annex",
+        "description": (
+            "Pool Wild Meadow Berries, Forged Iron Hinges, or wages with Tariq & Clara "
+            "to build a dry winter granary protecting village harvests from autumn gales."
+        ),
+        "targetPoints": 14,
+        "requiredItems": ["wild_berries", "iron_hinges"],
+        "leadBuilderId": "tariq-farmer",
+        "rewardBuff": "Harvest Dedication Feast, +4 reputation & +10 grudge thaw",
+    },
+)
+
+
+def maybe_spawn_followup_guild_project(
+    *,
+    projects: list[CooperativeProject],
+    bulletin_board: list[BulletinPost],
+    day: int,
+    game_minute: int,
+) -> CooperativeProject | None:
+    """v2.10 BUG-V29-01: Auto-spawn Stage 2/3 seasonal Guild Projects (cap 4) once active builds finish."""
+    if len(projects) >= 4 or any(p.status == "ACTIVE" for p in projects):
+        return None
+    existing_ids = {p.project_id for p in projects}
+    for spec in _FOLLOWUP_GUILD_PROJECTS:
+        pid = str(spec["projectId"])
+        if pid in existing_ids:
+            continue
+        created = CooperativeProject(
+            projectId=pid,
+            title=str(spec["title"]),
+            description=str(spec["description"]),
+            targetPoints=int(spec["targetPoints"]),
+            progressPoints=0,
+            requiredItems=list(spec["requiredItems"]),
+            leadBuilderId=str(spec["leadBuilderId"]),
+            contributors=[],
+            status="ACTIVE",
+            rewardBuff=str(spec.get("rewardBuff", "Dedication Festival, +4 reputation & +10 grudge thaw")),
+        )
+        projects.append(created)
+        bulletin_board.append(
+            BulletinPost(
+                postId=f"post-newproj-{pid[-6:]}-d{day}",
+                author="Willowbrook Guild Council",
+                title=f"🏗️ New Guild Project: {created.title}",
+                body=f"With earlier landmarks complete, the Guild proposes {created.title} ({created.target_points} pts). Contribute materials or 15g wages!",
+                zoneId=ZoneId.TOWN_SQUARE,
+                day=day,
+                gameMinute=game_minute,
+                readBy=[],
+            )
+        )
+        if len(bulletin_board) > 14:
+            del bulletin_board[:-14]
+        return created
+    return None
 
 
 def contribute_to_project(
@@ -1758,14 +1865,17 @@ def contribute_to_project(
     if cname not in project.contributors:
         project.contributors.append(cname)
     if contributor_id in villagers:
-        villagers[contributor_id].reputation = clamp_need(villagers[contributor_id].reputation + 4)
+        villagers[contributor_id].reputation = clamp_need(villagers[contributor_id].reputation + 3)
+        award_craft_xp(villagers[contributor_id], 2)
+    if project.lead_builder_id in villagers:
+        award_craft_xp(villagers[project.lead_builder_id], 1)
 
     just_completed = False
     if project.progress_points >= project.target_points:
         just_completed = True
         project.status = "COMPLETED"
         project.completed_day = day
-        # Dedication Festival + village-wide reputation, mood & grudge thaw!
+        # Dedication Festival + bounded village-wide reputation (+4), mood (+10) & grudge thaw!
         active_events.append(
             WorldEvent(
                 eventId=_new_id(f"evt-proj-d{day}"),
@@ -1795,9 +1905,9 @@ def contribute_to_project(
         if len(bulletin_board) > 14:
             del bulletin_board[:-14]
         for v in villagers.values():
-            v.reputation = clamp_need(v.reputation + 8)
-            v.emotion_valence = min(100, v.emotion_valence + 15)
-            if v.needs.hunger > 18 and v.needs.energy > 18:
+            v.reputation = clamp_need(v.reputation + 4)
+            v.emotion_valence = min(100, v.emotion_valence + 10)
+            if v.needs.hunger > 20 and v.needs.energy > 20:
                 v.mood = "proud"
         for edge in relationships:
             if edge.affinity < 0:
@@ -1818,6 +1928,9 @@ def contribute_to_project(
     }
 
 
+PROJECT_NPC_CONTRIB_COOLDOWN_MINS = 180
+
+
 def maybe_villager_contribute_to_project(
     *,
     projects: list[CooperativeProject],
@@ -1828,13 +1941,16 @@ def maybe_villager_contribute_to_project(
     day: int,
     game_minute: int,
 ) -> str | None:
-    """Allow hopeful villagers with surplus materials or cash (>= 125g) to organically build village landmarks."""
+    """Allow hopeful villagers with surplus materials or cash (>= 125g) to organically build village landmarks (paced 180m cooldown)."""
     if game_minute < 480 or game_minute > 1200:
         return None
     active = [p for p in projects if p.status == "ACTIVE"]
     if not active:
         return None
     proj = active[0]
+    now_total = (day - 1) * 1440 + game_minute
+    if (now_total - proj.last_npc_contrib_minute) < PROJECT_NPC_CONTRIB_COOLDOWN_MINS:
+        return None
     # Prefer material contribution first from a villager holding >= 4 of a required item
     for v in villagers.values():
         if v.emotion_valence < 0:
@@ -1855,6 +1971,7 @@ def maybe_villager_contribute_to_project(
                     item_id=req_item,
                 )
                 v.gold = new_g
+                proj.last_npc_contrib_minute = now_total
                 return str(info["summary"])
     # Otherwise, a flush villager (>= 125g, not the lead builder) funds 15g in construction wages!
     flush = sorted(
@@ -1877,5 +1994,6 @@ def maybe_villager_contribute_to_project(
             gold_amount=15,
         )
         donor.gold = new_g
+        proj.last_npc_contrib_minute = now_total
         return str(info["summary"])
     return None

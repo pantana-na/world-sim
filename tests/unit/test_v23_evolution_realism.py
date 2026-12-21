@@ -252,4 +252,4 @@ async def test_lock_safe_observation_and_history_async() -> None:
     hist = await engine.get_agent_history_async()
     assert obs.snapshot.day == 1
     assert hist.day == 1
-    assert len(obs.snapshot.villagers) == 6
+    assert len(obs.snapshot.villagers) == 10

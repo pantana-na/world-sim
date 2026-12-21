@@ -263,8 +263,8 @@ def test_realistic_lobbying_flip_flop_penalty_and_democratic_town_vote_resolutio
     bram_trust_after = sim._find_relationship_edge("player", "bram-blacksmith").trust  # type: ignore[union-attr]
     assert bram_trust_after < bram_trust_before
 
-    # Stack Side B majority (Mei, Tariq, Owen = 3 vs Bram = 1) -> Town Vote resolves with Side B winning!
-    forge.side_b_ids.append("owen-librarian")
+    # Stack Side B strict majority (6 of 10 villagers vs Bram = 1) -> Town Vote resolves with Side B winning!
+    forge.side_b_ids.extend(["owen-librarian", "elena-tailor", "mateo-fisher", "priya-potter"])
     forge.tension = 85
     vote_res = execute_conflict_lobbying_or_town_vote(
         conflict=forge,
@@ -278,7 +278,7 @@ def test_realistic_lobbying_flip_flop_penalty_and_democratic_town_vote_resolutio
     )
     assert vote_res["status"] == "RESOLVED"
     assert vote_res["winningSide"] == "side_b"
-    assert sum(vote_res["voteTallies"].values()) == 6
+    assert sum(vote_res["voteTallies"].values()) == 10
     assert forge.policy_effect is not None
     # Winners (Mei/Tariq) boosted + proud; Loser (Bram) frustrated/bitter!
     assert sim.villagers["mei-herbalist"].emotion_valence > sim.villagers["bram-blacksmith"].emotion_valence

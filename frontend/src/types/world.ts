@@ -6,7 +6,11 @@ export type ZoneId =
   | 'farm'
   | 'inn'
   | 'town_square'
-  | 'park';
+  | 'park'
+  | 'mill'
+  | 'tailor'
+  | 'kiln'
+  | 'dock';
 
 export type ActivityType =
   | 'SLEEPING'

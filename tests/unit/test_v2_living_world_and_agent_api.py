@@ -28,7 +28,7 @@ def test_agent_observation_and_openapi_schema_expose_full_ui_api(monkeypatch: py
         assert obs["apiVersion"] == "2.0"
         assert "weather" in obs["snapshot"]
         assert "playerAvatar" in obs["snapshot"]
-        assert len(obs["itemCatalog"]) == 6
+        assert len(obs["itemCatalog"]) == 10
         action_names = {a["action"] for a in obs["affordances"]}
         for expected in ("observe", "stream", "move", "chat", "gift", "ring_bell", "post_bulletin", "inject_event", "set_weather", "submit_feedback", "unified_act"):
             assert expected in action_names

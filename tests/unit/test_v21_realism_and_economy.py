@@ -357,7 +357,7 @@ def test_agent_ergonomics_distances_history_scheduled_event_rbac_and_sandbox(
     with TestClient(app) as client:
         # 1. villagerDistances & sleepingVillagerIds in observation
         obs = client.get("/api/v1/agent/observation").json()
-        assert len(obs["villagerDistances"]) == 6
+        assert len(obs["villagerDistances"]) == 10
         px = obs["snapshot"]["playerAvatar"]["position"]["x"]
         py = obs["snapshot"]["playerAvatar"]["position"]["y"]
         for v in obs["snapshot"]["villagers"]:

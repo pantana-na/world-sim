@@ -78,13 +78,45 @@ ITEM_CATALOG: tuple[VillageItemSpec, ...] = (
         icon="🍲",
         description="Spiced evening stew simmered by Nora at Lantern Inn.",
         producerZone=ZoneId.INN,
-        preferredBy=["bram-blacksmith", "tariq-farmer", "clara-baker"],
+        preferredBy=["bram-blacksmith", "tariq-farmer", "clara-baker", "darius-carpenter", "mateo-fisher"],
+    ),
+    VillageItemSpec(
+        itemId="oak_planks",
+        name="Seasoned Oak Planks",
+        icon="🪵",
+        description="Planed timber boards milled by Darius at Timber Mill.",
+        producerZone=ZoneId.MILL,
+        preferredBy=["bram-blacksmith", "tariq-farmer", "mateo-fisher", "priya-potter"],
+    ),
+    VillageItemSpec(
+        itemId="linen_cloaks",
+        name="Woven Linen Cloak",
+        icon="🧣",
+        description="Botanical-dyed cloak woven by Elena at Loom House.",
+        producerZone=ZoneId.TAILOR,
+        preferredBy=["clara-baker", "mei-herbalist", "owen-librarian", "nora-innkeeper"],
+    ),
+    VillageItemSpec(
+        itemId="river_trout",
+        name="Smoked River Trout",
+        icon="🐟",
+        description="Alder-smoked Willow Creek trout caught by Mateo at Willow Creek Dock.",
+        producerZone=ZoneId.DOCK,
+        preferredBy=["nora-innkeeper", "darius-carpenter", "elena-tailor", "clara-baker"],
+    ),
+    VillageItemSpec(
+        itemId="glazed_lanterns",
+        name="Glazed Clay Lantern",
+        icon="🏮",
+        description="Hand-thrown ceramic lantern fired by Priya at Clay Kiln.",
+        producerZone=ZoneId.KILN,
+        preferredBy=["nora-innkeeper", "elena-tailor", "owen-librarian", "mei-herbalist"],
     ),
 )
 
 ITEM_BY_ID: dict[str, VillageItemSpec] = {item.item_id: item for item in ITEM_CATALOG}
 
-OUTDOOR_ZONES: frozenset[ZoneId] = frozenset({ZoneId.PARK, ZoneId.TOWN_SQUARE, ZoneId.FARM})
+OUTDOOR_ZONES: frozenset[ZoneId] = frozenset({ZoneId.PARK, ZoneId.TOWN_SQUARE, ZoneId.FARM, ZoneId.DOCK})
 SLEEP_HUNGER_FLOOR = 45
 HUNGER_DETOUR_COOLDOWN_MINS = 180
 MAX_VILLAGER_ITEM_STOCK = 8
@@ -96,6 +128,10 @@ VILLAGER_SIGNATURE_ITEM: dict[str, str] = {
     "owen-librarian": "starlight_almanac",
     "tariq-farmer": "wild_berries",
     "nora-innkeeper": "hearth_stew",
+    "darius-carpenter": "oak_planks",
+    "elena-tailor": "linen_cloaks",
+    "mateo-fisher": "river_trout",
+    "priya-potter": "glazed_lanterns",
 }
 
 DEFAULT_VILLAGER_NAMES: dict[str, str] = {
@@ -105,6 +141,10 @@ DEFAULT_VILLAGER_NAMES: dict[str, str] = {
     "owen-librarian": "Owen",
     "tariq-farmer": "Tariq",
     "nora-innkeeper": "Nora",
+    "darius-carpenter": "Darius",
+    "elena-tailor": "Elena",
+    "mateo-fisher": "Mateo",
+    "priya-potter": "Priya",
 }
 
 _TOPIC_STOPWORDS: frozenset[str] = frozenset(
@@ -205,7 +245,9 @@ def pick_freshness_hook(
     return hooks[turn_seed % len(hooks)]
 
 
-_ENTITY_NAMES_LOWER: frozenset[str] = frozenset({"clara", "bram", "mei", "owen", "tariq", "nora"})
+_ENTITY_NAMES_LOWER: frozenset[str] = frozenset(
+    {"clara", "bram", "mei", "owen", "tariq", "nora", "darius", "elena", "mateo", "priya"}
+)
 _BELIEF_TOKEN_RE = re.compile(r"[a-z]{4,}")
 _BELIEF_NOISE_WORDS: frozenset[str] = frozenset(
     {"this", "that", "with", "from", "have", "been", "were", "about", "they", "their", "just", "only", "down", "still", "very", "now"}
@@ -368,6 +410,10 @@ def seed_villager_inventories(villagers: dict[str, VillagerState]) -> None:
         "owen-librarian": {"starlight_almanac": 3},
         "tariq-farmer": {"wild_berries": 4},
         "nora-innkeeper": {"hearth_stew": 4},
+        "darius-carpenter": {"oak_planks": 4},
+        "elena-tailor": {"linen_cloaks": 3},
+        "mateo-fisher": {"river_trout": 4},
+        "priya-potter": {"glazed_lanterns": 3},
     }
     for vid, items in starter.items():
         if vid in villagers and not villagers[vid].inventory:
@@ -382,6 +428,11 @@ def create_initial_relationships() -> list[RelationshipEdge]:
         ("mei-herbalist", "owen-librarian", 52, 62, "Mei and Owen study botanical journals together."),
         ("mei-herbalist", "tariq-farmer", 45, 58, "Mei trades herbal remedies for Tariq's seedlings."),
         ("bram-blacksmith", "nora-innkeeper", 42, 55, "Nora saves Bram a warm bowl of stew after forging."),
+        ("darius-carpenter", "mateo-fisher", 50, 62, "Darius repairs Mateo's pier pilings in exchange for smoked trout."),
+        ("elena-tailor", "mei-herbalist", 54, 65, "Elena and Mei trade botanical dye herbs every week."),
+        ("priya-potter", "owen-librarian", 48, 60, "Priya sketches folklore lantern motifs at Starlight Library."),
+        ("priya-potter", "nora-innkeeper", 46, 58, "Priya crafts warm glazed lanterns for Lantern Inn's porch."),
+        ("darius-carpenter", "bram-blacksmith", 44, 56, "Darius and Bram pair seasoned oak with forged iron hardware."),
         ("player", "clara-baker", 25, 40, None),
         ("player", "nora-innkeeper", 25, 40, None),
     ]
@@ -629,7 +680,7 @@ def apply_weather_shelter(villager: VillagerState, weather: WeatherState, cur_mi
     if weather.condition not in (WeatherType.RAIN, WeatherType.THUNDERSTORM):
         return False
     block = active_schedule_block(villager, cur_min)
-    if block.activity == ActivityType.SLEEPING or block.zone_id not in OUTDOOR_ZONES:
+    if block.activity in (ActivityType.SLEEPING, ActivityType.EATING) or block.zone_id not in OUTDOOR_ZONES:
         return False
     if cur_min >= 1410 or (block.end_minute - cur_min) < 15:
         return False

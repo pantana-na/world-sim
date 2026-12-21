@@ -8,8 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-MAP_WIDTH = 32
-MAP_HEIGHT = 24
+MAP_WIDTH = 40
+MAP_HEIGHT = 30
 MAX_PLAYER_MESSAGE_LEN = 400
 MAX_DIALOGUE_TURNS = 6
 
@@ -23,6 +23,10 @@ class ZoneId(StrEnum):
     INN = "inn"
     TOWN_SQUARE = "town_square"
     PARK = "park"
+    MILL = "mill"
+    TAILOR = "tailor"
+    KILN = "kiln"
+    DOCK = "dock"
 
 
 class ActivityType(StrEnum):

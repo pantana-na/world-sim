@@ -17,6 +17,7 @@ from agents.village_agent.guardrails import (
     inspect_for_memory_poisoning,
 )
 from world_sim.civic_dynamics import (
+    align_relationships_with_conflicts,
     apply_llm_generated_scenario,
     compute_emotion_objective_behavior_detour,
     compute_holistic_emotion,
@@ -120,7 +121,7 @@ from world_sim.village_map import TILE_DOOR, ZONE_BY_ID, astar_path, build_villa
 logger = logging.getLogger("world_sim.engine")
 
 NPC_CONVERSATION_COOLDOWN_MINS = 120
-MAX_CONCURRENT_CONVERSATIONS = 2
+MAX_CONCURRENT_CONVERSATIONS = 3
 NPC_CONVERSATION_TURNS = 2
 MAX_CACHED_DIALOGUE = 40
 MAX_CACHED_MEMORIES_PER_VILLAGER = 40
@@ -223,6 +224,7 @@ class VillageSimulation:
             self.recent_feedback = []
             self.market = create_initial_market(self.villagers)
             self.conflicts = create_initial_conflicts()
+            align_relationships_with_conflicts(self.relationships, self.conflicts)
             self.repo.save_snapshot(self.get_snapshot())
         try:
             persisted_fb = self.repo.list_feedback(self.world_id, limit=50)
@@ -296,7 +298,9 @@ class VillageSimulation:
             f"[{w.tier} | {w.status} {w.satisfaction}%] {w.title}"
             for w in villager.wants[:4]
         ]
-        conflict_lines = summarize_conflicts_for_villager(villager.id, self.conflicts, villager_names)
+        conflict_lines = summarize_conflicts_for_villager(
+            villager.id, self.conflicts, villager_names, current_day=self.day
+        )
         recent_own_lines = [
             t.text for t in self._recent_dialogue if t.speaker_id == villager.id
         ][-8:]
@@ -690,6 +694,7 @@ class VillageSimulation:
                     )
                     self.conflicts = fallback_conflicts
                 self._last_reset_conflict_titles = {c.title for c in self.conflicts}
+                align_relationships_with_conflicts(self.relationships, self.conflicts)
                 sync_conflict_crisis_and_consequences(
                     conflicts=self.conflicts,
                     relationships=self.relationships,
@@ -899,6 +904,7 @@ class VillageSimulation:
                         conflicts=self.conflicts,
                         relationships=self.relationships,
                         nearby_villager_ids=same_zone_ids,
+                        weather_condition=self.weather.condition.value,
                     )
                 if civic_due:
                     if villager.activity in (ActivityType.WORKING, ActivityType.REFLECTING):

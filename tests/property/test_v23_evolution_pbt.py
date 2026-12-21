@@ -25,7 +25,7 @@ from world_sim.roster import create_initial_villagers
 
 @settings(max_examples=40, deadline=None)
 @given(
-    golds=st.lists(st.integers(min_value=0, max_value=240), min_size=6, max_size=6),
+    golds=st.lists(st.integers(min_value=0, max_value=240), min_size=10, max_size=10),
     days=st.lists(st.integers(min_value=1, max_value=10), min_size=3, max_size=8),
 )
 def test_pbt_v23_npc_trade_coin_conservation_and_stock_bounds(golds: list[int], days: list[int]) -> None:

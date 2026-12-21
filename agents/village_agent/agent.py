@@ -916,8 +916,8 @@ class VillageCognitiveClient:
             f"Intent: {CanonicalIntent.PLAN_DAILY_ROUTINE.value}\n"
             "Generate a fresh, deeply replayable Willowbrook scenario for a brand-new simulation run! "
             "Invent 3 DISTINCT MAJOR civic/economic/social village conflicts (none repeating the avoided titles) "
-            "and 1 fresh primary CORE objective + 2 CORE interests for each of the 6 villagers. "
-            "Every conflict must pit real opposing villager IDs (1-2 on sideAIds vs 1-2 on sideBIds, disjoint) "
+            "and 1 fresh primary CORE objective + 2 CORE interests for each of the 10 villagers. "
+            "Every conflict must pit real opposing villager IDs (2-3 on sideAIds vs 2-3 on sideBIds, disjoint) "
             "with grounded trade/zoning/pricing/rumor stakes. "
             "Return ONLY a JSON object with keys: "
             '{"conflicts": [{"title": "...", "description": "<1-2 sentences>", '
@@ -926,7 +926,7 @@ class VillageCognitiveClient:
             '"villagerGoals": {"<villager_id>": {"coreInterests": ["...", "..."], '
             '"coreGoalTitle": "...", "coreGoalCategory": "WEALTH|CRAFT|SOCIAL|PEACE|SUPPLY", '
             '"targetGold": <120..180 or null>, "targetItemId": "<itemId or null>"}}}. '
-            "Valid itemIds: wild_berries, rosemary_sourdough, chamomile_tea, hearth_stew, starlight_almanac, iron_hinges."
+            "Valid itemIds: wild_berries, rosemary_sourdough, river_trout, chamomile_tea, hearth_stew, oak_planks, starlight_almanac, glazed_lanterns, linen_cloaks, iron_hinges."
         )
         user_prompt = (
             f"Willowbrook Roster:\n{roster_lines}\n"

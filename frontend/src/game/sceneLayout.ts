@@ -1,6 +1,6 @@
 export const TILE_SIZE = 32;
-export const WORLD_WIDTH = 32 * TILE_SIZE;
-export const WORLD_HEIGHT = 24 * TILE_SIZE;
+export const WORLD_WIDTH = 40 * TILE_SIZE;
+export const WORLD_HEIGHT = 30 * TILE_SIZE;
 
 const ROLE_WORK_ICONS: Record<string, string> = {
   baker: '🥖',
@@ -9,6 +9,10 @@ const ROLE_WORK_ICONS: Record<string, string> = {
   librarian: '📚',
   farmer: '🌾',
   innkeeper: '🍲',
+  carpenter: '🪚',
+  tailor: '🧵',
+  fisher: '🎣',
+  potter: '🏺',
 };
 
 const ACTIVITY_ICONS: Record<string, string> = {

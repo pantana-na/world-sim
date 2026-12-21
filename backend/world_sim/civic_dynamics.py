@@ -76,34 +76,34 @@ _DYNAMIC_SCENARIO_ARCS: tuple[dict[str, Any], ...] = (
                 "category": "PRICING",
                 "sideALabel": "Fund Bridge via Stall Tolls",
                 "sideBLabel": "Keep Square Toll-Free",
-                "sideAIds": ["clara-baker", "bram-blacksmith"],
-                "sideBIds": ["tariq-farmer", "nora-innkeeper"],
+                "sideAIds": ["clara-baker", "bram-blacksmith", "darius-carpenter"],
+                "sideBIds": ["tariq-farmer", "nora-innkeeper", "mateo-fisher"],
                 "tension": 46,
             },
             {
                 "title": "Whispering Park Timber & Charcoal Quota",
                 "description": (
-                    "Bram wants deadfall charcoal harvesting near the park edge for his forge, "
-                    "clashing with Mei and Owen over protecting ancient willow groves and drying herbs."
+                    "Bram and Darius want managed timber & charcoal harvesting near the park edge, "
+                    "clashing with Mei, Owen, and Elena over protecting ancient willow groves and dye flora."
                 ),
                 "category": "ZONING",
-                "sideALabel": "Permit Managed Charcoal Cuts",
+                "sideALabel": "Permit Managed Timber Cuts",
                 "sideBLabel": "Full Grove Sanctuary",
-                "sideAIds": ["bram-blacksmith"],
-                "sideBIds": ["mei-herbalist", "owen-librarian"],
+                "sideAIds": ["bram-blacksmith", "darius-carpenter"],
+                "sideBIds": ["mei-herbalist", "owen-librarian", "elena-tailor"],
                 "tension": 52,
             },
             {
-                "title": "Evening Bread & Stew Supper Rivalry",
+                "title": "Evening Bread, Lanterns & Supper Rivalry",
                 "description": (
-                    "Nora objects to Sunlit Bakery selling warm savory loaves after dusk, claiming Clara is "
-                    "siphoning Lantern Inn dinner regulars."
+                    "Clara and Priya want bustling lantern-lit dusk bakery stalls in Town Square, "
+                    "while Nora and Mateo argue late square food stalls undercut Lantern Inn's trout & stew supper trade."
                 ),
                 "category": "RESOURCE",
-                "sideALabel": "Open Dusk Bakery Hours",
+                "sideALabel": "Open Dusk Lantern Stalls",
                 "sideBLabel": "Protect Inn Supper Trade",
-                "sideAIds": ["clara-baker"],
-                "sideBIds": ["nora-innkeeper"],
+                "sideAIds": ["clara-baker", "priya-potter"],
+                "sideBIds": ["nora-innkeeper", "mateo-fisher"],
                 "tension": 44,
             },
         ],
@@ -114,14 +114,22 @@ _DYNAMIC_SCENARIO_ARCS: tuple[dict[str, Any], ...] = (
             "owen-librarian": ["Preserve quiet sanctuary heritage and verify village records", "Publish a new illustrated Willowbrook Almanac edition"],
             "tariq-farmer": ["Keep Town Square toll-free so harvest profits stay with growers", "Upgrade farm fences with sturdy ironwork at honest prices"],
             "nora-innkeeper": ["Protect Lantern Inn's evening hearth stew trade", "Keep Town Square free of merchant tolls that squeeze small kitchens"],
+            "darius-carpenter": ["Win the Willow Creek bridge rebuild contract via stall tolls", "Secure steady oak timber from managed park thinning"],
+            "elena-tailor": ["Protect Whispering Park's botanical dye plants from logging", "Showcase woven linen cloaks at lively village fairs"],
+            "mateo-fisher": ["Keep Town Square toll-free for dockside smoked trout sales", "Partner with Lantern Inn on evening river-trout suppers"],
+            "priya-potter": ["Light up dusk Town Square stalls with glazed clay lanterns", "Grow Clay Kiln earnings for a double-chamber glaze kiln"],
         },
         "coreWants": {
             "clara-baker": ("Save 140g to fund a brick dusk-oven", "WEALTH", 140, None),
             "bram-blacksmith": ("Save 160g for high-efficiency forge bellows", "WEALTH", 160, None),
-            "mei-herbalist": ("Keep Whispering Park sanctuary free of charcoal cuts", "PEACE", None, None),
+            "mei-herbalist": ("Keep Whispering Park sanctuary free of timber cuts", "PEACE", None, None),
             "owen-librarian": ("Save 130g to print the illustrated Willowbrook Almanac", "WEALTH", 130, None),
             "tariq-farmer": ("Save 135g from toll-free berry harvests", "WEALTH", 135, None),
             "nora-innkeeper": ("Save 150g through bustling Lantern Inn supper nights", "WEALTH", 150, None),
+            "darius-carpenter": ("Save 155g to expand Timber Mill planing benches", "WEALTH", 155, None),
+            "elena-tailor": ("Save 140g for fine botanical-dye looms", "WEALTH", 140, None),
+            "mateo-fisher": ("Save 135g to build a cedar river skiff", "WEALTH", 135, None),
+            "priya-potter": ("Save 145g for a double-chamber glaze kiln", "WEALTH", 145, None),
         },
     },
     {
@@ -136,35 +144,35 @@ _DYNAMIC_SCENARIO_ARCS: tuple[dict[str, Any], ...] = (
                 "category": "PRICING",
                 "sideALabel": "Enforce Craft Price Floors",
                 "sideBLabel": "Free Market Bargaining",
-                "sideAIds": ["bram-blacksmith", "mei-herbalist"],
-                "sideBIds": ["tariq-farmer", "clara-baker"],
+                "sideAIds": ["bram-blacksmith", "mei-herbalist", "elena-tailor"],
+                "sideBIds": ["tariq-farmer", "clara-baker", "mateo-fisher"],
                 "tension": 50,
             },
             {
                 "title": "Lantern Inn Midnight Curfew vs. Quiet Study Hours",
                 "description": (
-                    "Owen demands a strict 21:00 acoustic curfew around the square and library, "
-                    "while Nora and Bram defend late-night hearth fellowship after long shifts."
+                    "Owen and Elena demand a strict 21:00 acoustic curfew around the square and library, "
+                    "while Nora, Bram, and Priya defend late-night hearth fellowship and lantern gatherings."
                 ),
                 "category": "ZONING",
                 "sideALabel": "21:00 Quiet Curfew",
                 "sideBLabel": "Late Hearth Hospitality",
-                "sideAIds": ["owen-librarian"],
-                "sideBIds": ["nora-innkeeper", "bram-blacksmith"],
+                "sideAIds": ["owen-librarian", "elena-tailor"],
+                "sideBIds": ["nora-innkeeper", "bram-blacksmith", "priya-potter"],
                 "tension": 48,
             },
             {
-                "title": "Starlight Almanac Weather & Harvest Forecast Dispute",
+                "title": "Willow Creek Runoff & Mill Sawdust Dispute",
                 "description": (
-                    "Tariq blames Owen's almanac weather charts for a misjudged early harvest, "
-                    "splitting neighbors over trusting archival lore versus hands-on farm intuition."
+                    "Mateo and Tariq accuse Darius's Timber Mill and Priya's Clay Kiln of muddying Willow Creek, "
+                    "while Darius insists strict river filters would stall village construction."
                 ),
-                "category": "RUMOR",
-                "sideALabel": "Trust Archival Lore",
-                "sideBLabel": "Trust Field Experience",
-                "sideAIds": ["owen-librarian", "mei-herbalist"],
-                "sideBIds": ["tariq-farmer"],
-                "tension": 45,
+                "category": "RESOURCE",
+                "sideALabel": "Strict Creek Protections",
+                "sideBLabel": "Unrestricted Mill & Kiln",
+                "sideAIds": ["mateo-fisher", "tariq-farmer"],
+                "sideBIds": ["darius-carpenter", "priya-potter"],
+                "tension": 47,
             },
         ],
         "coreInterests": {
@@ -174,6 +182,10 @@ _DYNAMIC_SCENARIO_ARCS: tuple[dict[str, Any], ...] = (
             "owen-librarian": ["Enforce 21:00 quiet study hours near Starlight Library", "Defend the accuracy and reputation of Starlight Almanacs"],
             "tariq-farmer": ["Resist rigid guild price floors that slow farm sales", "Earn fair recognition for practical farming wisdom"],
             "nora-innkeeper": ["Keep Lantern Inn open late for weary artisans", "Stock steady pantry supplies of berries and bread"],
+            "darius-carpenter": ["Keep Timber Mill running without costly creek filter mandates", "Supply oak beams for village guild repairs"],
+            "elena-tailor": ["Back the Artisan Guild Charter to protect fine woven cloaks", "Preserve quiet 21:00 evening hours near Loom House"],
+            "mateo-fisher": ["Protect Willow Creek waters from mill sawdust and kiln runoff", "Sell freshly smoked river trout without guild price floors"],
+            "priya-potter": ["Keep Clay Kiln firing freely without runoff restrictions", "Celebrate late-night lantern hospitality at Lantern Inn"],
         },
         "coreWants": {
             "clara-baker": ("Save 135g to expand Sunlit Bakery display stalls", "WEALTH", 135, None),
@@ -182,6 +194,10 @@ _DYNAMIC_SCENARIO_ARCS: tuple[dict[str, Any], ...] = (
             "owen-librarian": ("Preserve 21:00 quiet heritage & library reputation", "PEACE", None, None),
             "tariq-farmer": ("Save 130g for new berry trellises & irrigation", "WEALTH", 130, None),
             "nora-innkeeper": ("Save 145g to refurbish Lantern Inn's evening hearth", "WEALTH", 145, None),
+            "darius-carpenter": ("Save 150g for hardwood joinery saws at Timber Mill", "WEALTH", 150, None),
+            "elena-tailor": ("Save 140g for Guild-certified woven linen bolts", "WEALTH", 140, None),
+            "mateo-fisher": ("Keep Willow Creek clear and thriving for river trout", "PEACE", None, None),
+            "priya-potter": ("Save 145g for cobalt-glazed evening festival lanterns", "WEALTH", 145, None),
         },
     },
     {
@@ -190,40 +206,40 @@ _DYNAMIC_SCENARIO_ARCS: tuple[dict[str, Any], ...] = (
             {
                 "title": "Winter Pantry Stockpile & Berry Rationing",
                 "description": (
-                    "Nora and Owen urge setting aside communal winter reserves of berries and bread, "
-                    "while Clara and Tariq want unrestricted seasonal sales to maximize coin earnings."
+                    "Nora, Owen, and Elena urge setting aside communal winter reserves of berries, bread, and smoked trout, "
+                    "while Clara, Tariq, and Mateo want unrestricted seasonal sales to maximize coin earnings."
                 ),
                 "category": "RESOURCE",
                 "sideALabel": "Communal Reserve Quota",
                 "sideBLabel": "Unrestricted Seasonal Sales",
-                "sideAIds": ["nora-innkeeper", "owen-librarian"],
-                "sideBIds": ["clara-baker", "tariq-farmer"],
+                "sideAIds": ["nora-innkeeper", "owen-librarian", "elena-tailor"],
+                "sideBIds": ["clara-baker", "tariq-farmer", "mateo-fisher"],
                 "tension": 49,
             },
             {
-                "title": "Apothecary Tea Blends vs. Inn Spiced Brews",
+                "title": "Apothecary Tea & Lantern Craft Licensing",
                 "description": (
-                    "Mei accuses Lantern Inn of copying her calming chamomile blends with cheaper herbs, "
-                    "while Nora insists hearth hospitality belongs to everyone."
+                    "Mei and Priya accuse Lantern Inn and Loom House of imitating their herbal teas and lantern glazes, "
+                    "while Nora and Elena insist village hospitality and festival craft belong to everyone."
                 ),
                 "category": "PRICING",
-                "sideALabel": "Exclusive Herbal Craft",
-                "sideBLabel": "Open Inn Recipes",
-                "sideAIds": ["mei-herbalist"],
-                "sideBIds": ["nora-innkeeper"],
+                "sideALabel": "Exclusive Guild Licensing",
+                "sideBLabel": "Open Village Recipes",
+                "sideAIds": ["mei-herbalist", "priya-potter"],
+                "sideBIds": ["nora-innkeeper", "elena-tailor"],
                 "tension": 47,
             },
             {
-                "title": "Town Square Forge Carts & Cobblestone Wear",
+                "title": "Town Square Forge & Timber Carts Cobblestone Wear",
                 "description": (
-                    "Owen and Clara complain Bram's heavy iron carts are cracking Town Square cobblestones "
-                    "right outside the bakery and library steps."
+                    "Owen, Clara, and Mateo complain Bram's iron wagons and Darius's timber carts are cracking Town Square "
+                    "cobblestones right outside the bakery and library steps."
                 ),
                 "category": "ZONING",
-                "sideALabel": "Reroute Heavy Forge Carts",
+                "sideALabel": "Reroute Heavy Supply Carts",
                 "sideBLabel": "Direct Square Delivery Access",
-                "sideAIds": ["owen-librarian", "clara-baker"],
-                "sideBIds": ["bram-blacksmith"],
+                "sideAIds": ["owen-librarian", "clara-baker", "mateo-fisher"],
+                "sideBIds": ["bram-blacksmith", "darius-carpenter"],
                 "tension": 46,
             },
         ],
@@ -234,6 +250,10 @@ _DYNAMIC_SCENARIO_ARCS: tuple[dict[str, Any], ...] = (
             "owen-librarian": ["Build a sensible communal winter food reserve", "Protect historic square flagstones near the library"],
             "tariq-farmer": ["Sell fresh berry harvests freely at peak market demand", "Upgrade farm gates without paying inflated forge rates"],
             "nora-innkeeper": ["Guarantee winter pantry security for Lantern Inn", "Serve comforting teas and stews freely to every guest"],
+            "darius-carpenter": ["Keep direct timber wagon routes across Town Square", "Stock seasoned oak planks ahead of winter roof repairs"],
+            "elena-tailor": ["Ensure winter stockpile reserves include warm linen cloaks", "Keep village craft recipes open for festival collaboration"],
+            "mateo-fisher": ["Sell smoked river trout freely during autumn peak demand", "Protect Town Square cobbles from heavy timber and iron carts"],
+            "priya-potter": ["Certify authentic Clay Kiln glaze work through licensing", "Grow ceramic lantern sales for winter evenings"],
         },
         "coreWants": {
             "clara-baker": ("Save 140g during unrestricted seasonal sales", "WEALTH", 140, None),
@@ -242,6 +262,10 @@ _DYNAMIC_SCENARIO_ARCS: tuple[dict[str, Any], ...] = (
             "owen-librarian": ("Preserve square heritage and winter village security", "PEACE", None, None),
             "tariq-farmer": ("Save 135g from peak-season berry harvests", "WEALTH", 135, None),
             "nora-innkeeper": ("Keep Lantern Inn stocked with hearty winter provisions", "SUPPLY", None, "wild_berries"),
+            "darius-carpenter": ("Save 155g for winter Timber Mill roofing orders", "WEALTH", 155, None),
+            "elena-tailor": ("Save 140g weaving winter cloaks for the reserve", "WEALTH", 140, None),
+            "mateo-fisher": ("Save 135g from brisk autumn smoked trout trade", "WEALTH", 135, None),
+            "priya-potter": ("Save 145g to license signature Clay Kiln lanterns", "WEALTH", 145, None),
         },
     },
 )
@@ -296,6 +320,10 @@ def generate_dynamic_scenario_fallback(
             "owen-librarian": ("Keep Starlight Library shelves stocked with Almanacs", "starlight_almanac"),
             "tariq-farmer": ("Acquire sturdy Forged Iron Hinges for farm gates", "iron_hinges"),
             "nora-innkeeper": ("Keep Inn pantry stocked with Wild Meadow Berries", "wild_berries"),
+            "darius-carpenter": ("Keep Timber Mill stocked with Seasoned Oak Planks", "oak_planks"),
+            "elena-tailor": ("Keep Loom House stocked with Woven Linen Cloaks", "linen_cloaks"),
+            "mateo-fisher": ("Keep Willow Creek Dock stocked with Smoked River Trout", "river_trout"),
+            "priya-potter": ("Keep Clay Kiln stocked with Glazed Clay Lanterns", "glazed_lanterns"),
         }.get(vid)
         new_wants: list[VillagerWant] = []
         if wdef:
@@ -412,8 +440,50 @@ def apply_llm_generated_scenario(
     return parsed_conflicts
 
 
+def align_relationships_with_conflicts(
+    relationships: list[RelationshipEdge],
+    conflicts: list[VillageConflict],
+) -> None:
+    """v2.5: Ensure starting/reset affinities align with MAJOR conflicts (opponents cool, allies warm)."""
+    opposing_pairs: set[tuple[str, str]] = set()
+    allied_pairs: set[tuple[str, str]] = set()
+    for c in conflicts:
+        if c.status in ("RESOLVED", "COMPROMISED"):
+            continue
+        for a in c.side_a_ids:
+            for b in c.side_b_ids:
+                if a != b:
+                    opposing_pairs.add(canonical_pair(a, b))
+        for side in (c.side_a_ids, c.side_b_ids):
+            for i, a in enumerate(side):
+                for b in side[i + 1 :]:
+                    if a != b:
+                        allied_pairs.add(canonical_pair(a, b))
+
+    # Opposing pairs take precedence over incidental allies: never start opposing faction members as Friends!
+    for a, b in opposing_pairs:
+        edge = _find_edge(relationships, a, b)
+        if edge is not None:
+            if edge.affinity > 18:
+                adjust_relationship(
+                    relationships, a, b, delta_affinity=12 - edge.affinity, delta_trust=28 - edge.trust
+                )
+        else:
+            adjust_relationship(
+                relationships, a, b, delta_affinity=-3, delta_trust=-2, gossip="Standing on opposite sides of a village dispute"
+            )
+    for a, b in allied_pairs - opposing_pairs:
+        edge = _find_edge(relationships, a, b)
+        if edge is None:
+            adjust_relationship(
+                relationships, a, b, delta_affinity=33, delta_trust=25, gossip="Shared civic interests in Willowbrook"
+            )
+        elif edge.affinity < 45:
+            adjust_relationship(relationships, a, b, delta_affinity=48 - edge.affinity, delta_trust=10)
+
+
 # =============================================================================
-# 2. Holistic Emotion State Engine (No Always-Happy Villagers!)
+# 2. Balanced Holistic Emotion Equilibrium Engine (v2.5 Mean-Reverting Calibration)
 # =============================================================================
 
 def compute_holistic_emotion(
@@ -424,40 +494,49 @@ def compute_holistic_emotion(
     nearby_villager_ids: list[str] | None = None,
     recent_event_valence: int = 0,
     llm_mood_hint: str | None = None,
+    weather_condition: str | None = None,
 ) -> tuple[str, int, list[str]]:
-    """Derive villager mood, valence (-100..+100), and drivers from needs, objectives, conflicts & memory momentum."""
+    """Derive balanced mood, valence (-100..+100), and drivers via mean-reverting equilibrium (no -100 spiral!)."""
     drivers: list[str] = []
-    # Gentle decay of prior emotional momentum (preserves lingering anger/hurt/pride across ticks!)
-    score = int(round(villager.emotion_valence * 0.65)) + int(recent_event_valence)
+    target = 10  # Neutral-warm village baseline
 
-    # 1. Physiological needs
+    # 1. Physiological needs (balanced positive & negative!)
     n = villager.needs
     if n.hunger <= 20:
-        score -= 28
+        target -= 32
         drivers.append(f"Hungry ({n.hunger}/100)")
-    elif n.hunger >= 75:
-        score += 6
+    elif n.hunger >= 65:
+        target += 14
     if n.energy <= 20:
-        score -= 24
+        target -= 26
         drivers.append(f"Exhausted ({n.energy}/100)")
-    elif n.energy >= 80:
-        score += 5
+    elif n.energy >= 65:
+        target += 14
     if n.social <= 25:
-        score -= 16
+        target -= 16
         drivers.append("Feeling isolated")
+    elif n.social >= 65:
+        target += 12
+    if n.inspiration >= 65:
+        target += 10
+
+    if weather_condition in ("SUNNY", "BREEZY"):
+        target += 8
+    elif weather_condition == "THUNDERSTORM":
+        target -= 6
 
     # 2. Objective progress & frustration
     frustrated_wants = [w for w in villager.wants if w.status == "FRUSTRATED"]
     if frustrated_wants:
-        score -= 16 * min(2, len(frustrated_wants))
+        target -= 16 * min(2, len(frustrated_wants))
         drivers.append(f"Frustrated: {frustrated_wants[0].title[:38]}")
     elif villager.wants:
         avg_sat = sum(w.satisfaction for w in villager.wants) / len(villager.wants)
-        if avg_sat >= 80:
-            score += 18
+        if avg_sat >= 62:
+            target += 18
             drivers.append("Objectives thriving")
 
-    # 3. Conflict pressure & OPEN_CONFLICT crises
+    # 3. Conflict pressure & OPEN_CONFLICT crises (bounded target — never compounds every hour!)
     worst_conflict: VillageConflict | None = None
     for c in conflicts:
         if c.status not in ("ACTIVE", "ESCALATING"):
@@ -467,15 +546,15 @@ def compute_holistic_emotion(
                 worst_conflict = c
     if worst_conflict is not None:
         if worst_conflict.tension >= OPEN_CONFLICT_TENSION_THRESHOLD:
-            score -= 30
+            target -= 34
             drivers.append(f"OPEN CONFLICT: {worst_conflict.title[:30]}")
         elif worst_conflict.tension >= 75:
-            score -= 18
+            target -= 20
             drivers.append(f"Escalating feud: {worst_conflict.title[:30]}")
         elif worst_conflict.tension >= 55:
-            score -= 8
+            target -= 8
 
-    # 4. Nearby Rival / Hostile or Close Friend presence
+    # 4. Nearby Rival / Hostile or Friend / Close Friend presence
     nearby = nearby_villager_ids or []
     near_hostile = False
     near_rival = False
@@ -486,36 +565,46 @@ def compute_holistic_emotion(
         aff = _affinity_between(relationships, villager.id, other_id)
         if aff <= HOSTILE_AFFINITY_THRESHOLD:
             near_hostile = True
-            score -= 25
+            target -= 26
             drivers.append(f"Hostile enemy nearby ({friendly_entity_name(other_id)})")
         elif aff <= RIVAL_AFFINITY_THRESHOLD:
             near_rival = True
-            score -= 14
+            target -= 14
             drivers.append(f"Rival nearby ({friendly_entity_name(other_id)})")
         elif aff >= CLOSE_FRIEND_DISCOUNT_THRESHOLD:
             near_close_friend = True
-            score += 10
+            target += 16
+            drivers.append(f"With close friend {friendly_entity_name(other_id)}")
+        elif aff >= 35:
+            target += 8
 
-    valence = max(-100, min(100, score))
+    target = max(-90, min(90, target))
+    # Mean-reverting smooth blend + instantaneous event impulse (eliminates -100 runaway!)
+    blended = int(round(villager.emotion_valence * 0.55 + target * 0.45)) + int(recent_event_valence)
+    if n.hunger <= 18:
+        blended = min(blended, -15)
+    elif near_hostile and worst_conflict and worst_conflict.tension >= OPEN_CONFLICT_TENSION_THRESHOLD:
+        blended = min(blended, -35)
+    valence = max(-100, min(100, blended))
 
-    # Map valence + dominant driver into grounded, non-monotonous emotional state
+    # Map valence + dominant driver into grounded, balanced emotional spectrum
     if n.hunger <= 18:
         mood = "hungry"
     elif n.energy <= 18 and villager.activity != ActivityType.SLEEPING:
         mood = "exhausted"
-    elif near_hostile or (worst_conflict and worst_conflict.tension >= OPEN_CONFLICT_TENSION_THRESHOLD and valence <= -30):
-        mood = "angry" if valence <= -50 else "defiant"
+    elif near_hostile or (worst_conflict and worst_conflict.tension >= OPEN_CONFLICT_TENSION_THRESHOLD and valence <= -25):
+        mood = "angry" if valence <= -45 else "defiant"
     elif valence <= -45:
         mood = "bitter"
-    elif valence <= -25:
+    elif valence <= -22:
         mood = "frustrated" if (frustrated_wants or worst_conflict) else "stressed"
-    elif valence <= -10:
+    elif valence <= -8:
         mood = "guarded" if (near_rival or worst_conflict) else "tense"
-    elif valence >= 55:
+    elif valence >= 50:
         mood = "proud" if any("thriving" in d or "won" in d.lower() for d in drivers) else "delighted"
-    elif valence >= 30:
+    elif valence >= 26:
         mood = "warm" if near_close_friend else "hopeful"
-    elif valence >= 10:
+    elif valence >= 8:
         mood = "content"
     else:
         mood = "thoughtful"
@@ -524,7 +613,7 @@ def compute_holistic_emotion(
     if llm_mood_hint and n.hunger > 18 and n.energy > 18:
         clean_hint = llm_mood_hint.strip().lower()[:32]
         hint_is_negative = clean_hint in NEGATIVE_MOODS or clean_hint in {"annoyed", "skeptical", "concerned", "wary", "tired"}
-        if (valence <= -10 and hint_is_negative) or (valence >= 10 and not hint_is_negative):
+        if (valence <= -8 and hint_is_negative) or (valence >= 8 and not hint_is_negative):
             mood = clean_hint
 
     villager.emotion_valence = valence
@@ -766,6 +855,24 @@ def sync_conflict_crisis_and_consequences(
             conseqs.append("🚨 OPEN CONFLICT: Faction-wide trade embargo active between Side A and Side B")
             conseqs.append("📈 +25% Crisis Supply Shock on disputed village goods")
             market_mods.append(f"🚨 Crisis Shock (+25%): {c.title[:40]}")
+            # v2.5: Opposing sides in OPEN_CONFLICT fracture immediately out of Friend/Acquaintance (<= -2)!
+            for a in c.side_a_ids:
+                for b in c.side_b_ids:
+                    if a == b:
+                        continue
+                    edge = _find_edge(relationships, a, b)
+                    if edge is None or edge.affinity > -2:
+                        cur_a = edge.affinity if edge else 15
+                        adjust_relationship(
+                            relationships,
+                            a,
+                            b,
+                            delta_affinity=(-2 - cur_a),
+                            delta_trust=-8,
+                            gossip=f"Fractured bond during OPEN CONFLICT: {c.title[:60]}",
+                        )
+                    elif edge.affinity > -45:
+                        adjust_relationship(relationships, a, b, delta_affinity=-4, delta_trust=-2)
             # Auto-spawn Public Showdown event once upon crossing into OPEN_CONFLICT!
             showdown_id = f"evt-crisis-{c.conflict_id}-d{day}"
             if not was_open and not any(e.event_id == showdown_id for e in active_events):
@@ -787,7 +894,22 @@ def sync_conflict_crisis_and_consequences(
                 active_events.append(evt)
                 spawned_events.append(evt)
         elif c.crisis_level == "ESCALATING":
-            conseqs.append("⚠️ Escalating tensions: opposing-faction chats erode affinity & trust")
+            conseqs.append("⚠️ Escalating tensions: opposing-faction bonds erode below Friend")
+            # v2.5: Opposing pairs in ESCALATING conflicts cannot stay cozy Friends (>= 35)!
+            for a in c.side_a_ids:
+                for b in c.side_b_ids:
+                    if a == b:
+                        continue
+                    edge = _find_edge(relationships, a, b)
+                    if edge is not None and edge.affinity >= 30:
+                        adjust_relationship(
+                            relationships,
+                            a,
+                            b,
+                            delta_affinity=24 - edge.affinity,
+                            delta_trust=-4,
+                            gossip=f"Strained friendship over {c.title[:60]}",
+                        )
         if c.policy_effect and c.status in ("RESOLVED", "COMPROMISED"):
             conseqs.append(f"🏛️ Binding Policy: {c.policy_effect}")
             market_mods.append(f"🏛️ Policy: {c.policy_effect[:52]}")
@@ -802,7 +924,8 @@ def sync_conflict_crisis_and_consequences(
             t_name = friendly_entity_name(edge.target_id)
             market_mods.append(f"🚫 Hostile Embargo: {s_name} ↔ {t_name} ({edge.affinity})")
             if edge.source_id in villagers and edge.target_id != "player":
-                post_id = f"post-hostile-{edge.source_id[:6]}-{edge.target_id[:6]}-d{day}"
+                # v2.5: Cap to at most 1 warning bulletin per pair every 4 days (zero bulletin flood!)
+                post_id = f"post-hostile-{edge.source_id[:6]}-{edge.target_id[:6]}-w{day // 4}"
                 if not any(p.post_id == post_id for p in bulletin_board):
                     bulletin_board.append(
                         BulletinPost(
@@ -1034,7 +1157,7 @@ def execute_conflict_lobbying_or_town_vote(
     )
     active_events.append(council_evt)
 
-    # Update EVERY pair's relationships based on who voted with vs against whom!
+    # Update EVERY pair's relationships based on who voted with vs against whom + post-vote embargo cooling!
     vids = list(villagers.keys())
     for i, a in enumerate(vids):
         for b in vids[i + 1 :]:
@@ -1044,11 +1167,19 @@ def execute_conflict_lobbying_or_town_vote(
                     relationships, a, b, delta_affinity=6, delta_trust=5, gossip=f"Voted together on {conflict.title}"
                 )
             elif {va, vb} == {"side_a", "side_b"}:
-                adjust_relationship(
-                    relationships, a, b, delta_affinity=-10, delta_trust=-6, gossip=f"Clashed in Council vote on {conflict.title}"
-                )
+                if winner == "compromise":
+                    # Compromise vote thaws war-time hostility!
+                    adjust_relationship(
+                        relationships, a, b, delta_affinity=12, delta_trust=8, gossip=f"Reconciled via Council compromise on {conflict.title}"
+                    )
+                else:
+                    cur_aff = _affinity_between(relationships, a, b)
+                    # Cap deep runaway hostility (-45 floor after formal resolution) so resolved conflicts thaw gradually
+                    delta_a = 8 if cur_aff <= -55 else -8
+                    adjust_relationship(
+                        relationships, a, b, delta_affinity=delta_a, delta_trust=-4 if delta_a < 0 else 4, gossip=f"Council vote settled {conflict.title}"
+                    )
             else:
-                # One compromise vs one partisan -> mild cooling or warming depending on winner
                 delta = 4 if winner == "compromise" else -2
                 adjust_relationship(
                     relationships, a, b, delta_affinity=delta, delta_trust=2 if winner == "compromise" else -1
@@ -1090,6 +1221,9 @@ def execute_conflict_lobbying_or_town_vote(
             compute_holistic_emotion(
                 villager=v, conflicts=[conflict], relationships=relationships, recent_event_valence=-36, llm_mood_hint="bitter"
             )
+            if v.emotion_valence >= 0:
+                v.emotion_valence = -18
+                v.mood = "bitter"
 
     return {
         "conflict": conflict.model_dump(mode="json", by_alias=True),

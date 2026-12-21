@@ -33,9 +33,13 @@ from world_sim.models import (
 BASE_ITEM_PRICES: dict[str, int] = {
     "wild_berries": 8,
     "rosemary_sourdough": 10,
+    "river_trout": 11,
     "chamomile_tea": 12,
     "hearth_stew": 14,
+    "oak_planks": 16,
     "starlight_almanac": 18,
+    "glazed_lanterns": 18,
+    "linen_cloaks": 20,
     "iron_hinges": 22,
 }
 
@@ -46,6 +50,10 @@ STARTING_VILLAGER_GOLD: dict[str, int] = {
     "owen-librarian": 90,
     "tariq-farmer": 80,
     "nora-innkeeper": 105,
+    "darius-carpenter": 95,
+    "elena-tailor": 90,
+    "mateo-fisher": 85,
+    "priya-potter": 90,
 }
 
 CORE_INTERESTS_BY_VILLAGER: dict[str, list[str]] = {
@@ -72,6 +80,22 @@ CORE_INTERESTS_BY_VILLAGER: dict[str, list[str]] = {
     "nora-innkeeper": [
         "Keep Lantern Inn bustling with evening markets and hearty hearth stew",
         "Maintain steady pantry supplies of berries and bread at fair prices",
+    ],
+    "darius-carpenter": [
+        "Secure sustainable timber supply and fair contracts for bridge & stall carpentry",
+        "Expand Timber Mill output with sturdy iron fittings and river access",
+    ],
+    "elena-tailor": [
+        "Champion bustling Town Square artisan fairs for woven linen cloaks",
+        "Source vibrant botanical herbs and clay lanterns for Loom House displays",
+    ],
+    "mateo-fisher": [
+        "Keep Willow Creek clear of mill sawdust and kiln runoff to protect trout runs",
+        "Earn steady coin supplying fresh smoked river trout to village kitchens",
+    ],
+    "priya-potter": [
+        "Expand evening lantern festivals showcasing Clay Kiln stoneware",
+        "Keep river clay harvesting free of steep creekside fees",
     ],
 }
 
@@ -210,6 +234,93 @@ def seed_villager_economy_and_wants(villagers: dict[str, VillagerState], day: in
                 targetItemId="wild_berries",
                 priority=4,
                 satisfaction=55,
+                createdDay=day,
+            ),
+        ],
+        "darius-carpenter": [
+            VillagerWant(
+                wantId="want-core-darius-wealth",
+                tier="CORE",
+                title="Save 150g to expand Timber Mill planing benches",
+                category="WEALTH",
+                targetGold=150,
+                priority=4,
+                satisfaction=62,
+                createdDay=day,
+            ),
+            VillagerWant(
+                wantId="want-core-darius-supply",
+                tier="CORE",
+                title="Keep Seasoned Oak Planks stocked for village repairs",
+                category="CRAFT",
+                targetItemId="oak_planks",
+                priority=3,
+                satisfaction=68,
+                createdDay=day,
+            ),
+        ],
+        "elena-tailor": [
+            VillagerWant(
+                wantId="want-core-elena-wealth",
+                tier="CORE",
+                title="Save 140g for fine silk-linen loom upgrades",
+                category="WEALTH",
+                targetGold=140,
+                priority=4,
+                satisfaction=64,
+                createdDay=day,
+            ),
+            VillagerWant(
+                wantId="want-core-elena-supply",
+                tier="CORE",
+                title="Keep Loom House stocked with Woven Linen Cloaks",
+                category="CRAFT",
+                targetItemId="linen_cloaks",
+                priority=3,
+                satisfaction=65,
+                createdDay=day,
+            ),
+        ],
+        "mateo-fisher": [
+            VillagerWant(
+                wantId="want-core-mateo-wealth",
+                tier="CORE",
+                title="Save 135g to build a cedar river skiff",
+                category="WEALTH",
+                targetGold=135,
+                priority=4,
+                satisfaction=60,
+                createdDay=day,
+            ),
+            VillagerWant(
+                wantId="want-core-mateo-peace",
+                tier="CORE",
+                title="Keep Willow Creek waters clean and rich with trout",
+                category="PEACE",
+                priority=4,
+                satisfaction=62,
+                createdDay=day,
+            ),
+        ],
+        "priya-potter": [
+            VillagerWant(
+                wantId="want-core-priya-wealth",
+                tier="CORE",
+                title="Save 140g for a double-chamber glaze kiln",
+                category="WEALTH",
+                targetGold=140,
+                priority=4,
+                satisfaction=63,
+                createdDay=day,
+            ),
+            VillagerWant(
+                wantId="want-core-priya-supply",
+                tier="CORE",
+                title="Keep Clay Kiln stocked with Glazed Clay Lanterns",
+                category="CRAFT",
+                targetItemId="glazed_lanterns",
+                priority=3,
+                satisfaction=66,
                 createdDay=day,
             ),
         ],
@@ -391,7 +502,7 @@ def execute_coin_trade(
 
 MAX_SECONDARY_STOCK = 3
 DISCRETIONARY_CASH_RESERVE = 35
-FOOD_ITEM_IDS: frozenset[str] = frozenset({"hearth_stew", "rosemary_sourdough", "wild_berries"})
+FOOD_ITEM_IDS: frozenset[str] = frozenset({"hearth_stew", "rosemary_sourdough", "wild_berries", "river_trout"})
 
 
 def maybe_npc_market_trade(
@@ -593,12 +704,12 @@ def settle_villager_meal(
                 return f"{villager.name} paid {nora.name} {stew_price}g for a hot Lantern Hearth Stew."
 
     # Option 1: eat food already carried in own inventory
-    for food_id in ("hearth_stew", "rosemary_sourdough", "wild_berries"):
+    for food_id in ("hearth_stew", "river_trout", "rosemary_sourdough", "wild_berries"):
         if villager.inventory.get(food_id, 0) > 0:
             villager.inventory[food_id] -= 1
             if villager.inventory[food_id] <= 0:
                 del villager.inventory[food_id]
-            villager.needs.hunger = clamp_need(villager.needs.hunger + 42)
+            villager.needs.hunger = clamp_need(villager.needs.hunger + 44)
             return f"{villager.name} ate {ITEM_BY_ID[food_id].name} from stock."
 
     # Option 2: buy a fresh meal from Nora (Inn) or Clara (Bakery)
@@ -609,14 +720,16 @@ def settle_villager_meal(
     )
     host = villagers.get(host_id)
     if host is None or host.id == villager.id:
-        villager.needs.hunger = clamp_need(villager.needs.hunger + 35)
+        villager.needs.hunger = clamp_need(villager.needs.hunger + 38)
         return None
     if host.inventory.get(meal_id, 0) <= 0:
-        return None
+        villager.needs.hunger = clamp_need(villager.needs.hunger + 34)
+        return f"{villager.name} prepared a simple pantry meal at home."
     price_entry = market.prices.get(meal_id)
     meal_price = price_entry.current_price if price_entry else BASE_ITEM_PRICES.get(meal_id, 10)
     if villager.gold < meal_price:
-        return None
+        villager.needs.hunger = clamp_need(villager.needs.hunger + 34)
+        return f"{villager.name} cooked a simple home meal to save coins."
 
     new_b_gold, new_s_gold, _tx = execute_coin_trade(
         market=market,
@@ -920,10 +1033,22 @@ def summarize_conflicts_for_villager(
     villager_id: str,
     conflicts: list[VillageConflict],
     villager_names: dict[str, str],
+    current_day: int | None = None,
 ) -> list[str]:
     lines: list[str] = []
     for c in conflicts:
         if c.status == "RESOLVED":
+            # v2.5: Keep recently resolved votes (<= 2 days) with explicit YOU WON / YOU LOST tag!
+            if current_day is not None and c.resolved_day is not None and (current_day - c.resolved_day) <= 2:
+                my_side = "side_a" if villager_id in c.side_a_ids else ("side_b" if villager_id in c.side_b_ids else "neutral")
+                outcome_tag = (
+                    "YOU WON THE VOTE"
+                    if (c.winning_side and my_side == c.winning_side)
+                    else ("YOU LOST THE VOTE" if (c.winning_side in ("side_a", "side_b") and my_side in ("side_a", "side_b")) else "SETTLED")
+                )
+                lines.append(
+                    f"[{c.conflict_id} | RESOLVED: {outcome_tag}] {c.title} — Policy: {c.policy_effect or 'Adopted'}"
+                )
             continue
         if villager_id in c.side_a_ids:
             stance = f"YOUR SIDE ({c.side_a_label}) vs {', '.join(friendly_entity_name(x, villager_names) for x in c.side_b_ids)} ({c.side_b_label})"
@@ -936,7 +1061,7 @@ def summarize_conflicts_for_villager(
         lines.append(
             f"[{c.conflict_id} | {c.scope} | {crisis_tag} tension={c.tension}/100] {c.title} — {stance}{policy_tag}"
         )
-    return lines[:4]
+    return lines[:5]
 
 
 def apply_player_mediation(

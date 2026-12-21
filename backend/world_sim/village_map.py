@@ -1,4 +1,4 @@
-"""32x24 Tiled-compatible village map, 8 zones, and deterministic 4-neighbor A* pathfinder."""
+"""40x30 Tiled-compatible expanded village map, 12 zones/properties, and deterministic 4-neighbor A* pathfinder."""
 
 from __future__ import annotations
 
@@ -96,6 +96,42 @@ ZONES: tuple[ZoneMetadata, ...] = (
         focalPoint=TileCoord(x=26, y=19),
         color="#6366f1",
     ),
+    ZoneMetadata(
+        id=ZoneId.MILL,
+        name="Timber Mill",
+        description="Sawmill and carpentry workshop stacked with fragrant cedar beams and oak planks.",
+        bounds={"x": 33, "y": 2, "width": 6, "height": 5},
+        door=TileCoord(x=35, y=6),
+        focalPoint=TileCoord(x=35, y=4),
+        color="#d97706",
+    ),
+    ZoneMetadata(
+        id=ZoneId.TAILOR,
+        name="Loom House",
+        description="Bright weaver's cottage draped with dyed linen cloaks, spindles, and wool skeins.",
+        bounds={"x": 33, "y": 9, "width": 6, "height": 5},
+        door=TileCoord(x=33, y=11),
+        focalPoint=TileCoord(x=35, y=11),
+        color="#ec4899",
+    ),
+    ZoneMetadata(
+        id=ZoneId.KILN,
+        name="Clay Kiln",
+        description="Warm brick pottery studio glowing with glazed lanterns, stoneware, and river clay.",
+        bounds={"x": 33, "y": 17, "width": 6, "height": 5},
+        door=TileCoord(x=33, y=19),
+        focalPoint=TileCoord(x=35, y=19),
+        color="#f97316",
+    ),
+    ZoneMetadata(
+        id=ZoneId.DOCK,
+        name="Willow Creek Dock",
+        description="Sun-bleached riverside pier overlooking Willow Creek with nets, skiffs, and smoked trout.",
+        bounds={"x": 12, "y": 24, "width": 10, "height": 5},
+        door=TileCoord(x=16, y=24),
+        focalPoint=TileCoord(x=16, y=25),
+        color="#0ea5e9",
+    ),
 )
 
 ZONE_BY_ID: dict[ZoneId, ZoneMetadata] = {z.id: z for z in ZONES}
@@ -152,13 +188,26 @@ def build_village_map() -> VillageMapPayload:
             props[y][x] = TILE_TREE
             walkable[y][x] = False
 
-    # Main horizontal & vertical dirt/cobblestone avenues connecting all 8 zones
+    # Main horizontal & vertical dirt/cobblestone avenues connecting all 12 zones
     for x in range(2, MAP_WIDTH - 2):
-        for y in (7, 8, 15, 16):
+        for y in (7, 8, 15, 16, 22, 23):
             ground[y][x] = TILE_PATH
-    for y in range(2, MAP_HEIGHT - 2):
-        for x in (10, 11, 21, 22):
+    for y in range(2, 26):
+        for x in (10, 11, 21, 22, 31, 32):
             ground[y][x] = TILE_PATH
+
+    # Scenic Willow Creek along south district (y=27..28, non-walkable water) + wooden dock deck (12..21, 24..25)
+    for y in (27, 28):
+        for x in range(2, MAP_WIDTH - 2):
+            ground[y][x] = TILE_WATER
+            walkable[y][x] = False
+    for y in (24, 25):
+        for x in range(12, 22):
+            ground[y][x] = TILE_FLOOR
+            walkable[y][x] = True
+    # Creekside wildflowers along west & east riverbanks (y=25)
+    for fx in (4, 6, 8, 25, 28, 34, 36):
+        props[25][fx] = TILE_FLOWER
 
     # Town Square plaza (center 12..19, 9..14) with central decorative fountain (15..16, 11)
     for y in range(9, 15):
@@ -186,13 +235,16 @@ def build_village_map() -> VillageMapPayload:
         for x in range(12, 20):
             ground[y][x] = TILE_FARM_SOIL
 
-    # Place the 5 enclosed buildings (Bakery, Forge, Herbal Shop, Inn, Library)
+    # Place the 8 enclosed buildings (Bakery, Forge, Herbal Shop, Inn, Library, Mill, Tailor, Kiln)
     building_specs = [
         (ZoneId.BAKERY, TILE_ROOF_WARM),
         (ZoneId.FORGE, TILE_ROOF_WARM),
         (ZoneId.HERBAL_SHOP, TILE_ROOF_COOL),
         (ZoneId.INN, TILE_ROOF_WARM),
         (ZoneId.LIBRARY, TILE_ROOF_COOL),
+        (ZoneId.MILL, TILE_ROOF_WARM),
+        (ZoneId.TAILOR, TILE_ROOF_COOL),
+        (ZoneId.KILN, TILE_ROOF_WARM),
     ]
     for zone_id, roof_tile in building_specs:
         z = ZONE_BY_ID[zone_id]

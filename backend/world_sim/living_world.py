@@ -199,6 +199,15 @@ def pick_freshness_hook(
     return hooks[turn_seed % len(hooks)]
 
 
+def prune_stale_beliefs(villager: VillagerState, current_day: int, max_age_days: int = 3) -> int:
+    """Archive/prune beliefs older than `max_age_days` at midnight so villagers don't repeat stale rumors."""
+    before = len(villager.beliefs)
+    villager.beliefs = [
+        b for b in villager.beliefs if (current_day - b.day) <= max_age_days
+    ]
+    return before - len(villager.beliefs)
+
+
 def upsert_villager_belief(
     villager: VillagerState,
     *,
@@ -287,7 +296,7 @@ def clamp_need(value: int) -> int:
 
 
 def relationship_label(affinity: int) -> str:
-    if affinity <= -25:
+    if affinity <= -10:
         return "Rival"
     if affinity < 10:
         return "Stranger"
@@ -452,12 +461,12 @@ def create_initial_bulletin() -> list[BulletinPost]:
 
 
 def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
-    """Deterministically update villager needs based on activity while strictly clamping to [0, 100].
+    """Deterministically update villager needs with realistic v2.2 circadian physiology, clamped to [0, 100].
 
-    v2.1 P0 balance:
-    - SLEEPING floors hunger >= 45 so villagers never wake up starving at 06:00.
-    - EATING restores hunger rapidly (+12 per step) so a single meal refills to 80-100.
-    - Daytime energy drain is slowed so villagers stay energized into the evening.
+    - SLEEPING restores energy cleanly to 100 while flooring hunger >= 45 so nobody wakes starving.
+    - EATING restores hunger rapidly (+14/step) & gently recovers energy.
+    - WORKING drains energy & hunger naturally across an 18h day (~25-40 energy by bedtime) and drains social.
+    - SOCIALIZING restores social & inspiration; REFLECTING restores inspiration & calm energy.
     """
     if minutes_delta <= 0:
         return
@@ -468,21 +477,24 @@ def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
         if n.hunger > SLEEP_HUNGER_FLOOR:
             n.hunger = max(SLEEP_HUNGER_FLOOR, n.hunger - max(1, step // 4))
     elif villager.activity == ActivityType.EATING:
-        n.hunger = clamp_need(n.hunger + step * 12)
+        n.hunger = clamp_need(n.hunger + step * 14)
         n.energy = clamp_need(n.energy + step * 2)
     elif villager.activity == ActivityType.SOCIALIZING:
-        n.social = clamp_need(n.social + step * 3)
+        n.social = clamp_need(n.social + step * 4)
         n.inspiration = clamp_need(n.inspiration + max(1, step))
-        n.energy = clamp_need(n.energy - (step // 4))
+        n.energy = clamp_need(n.energy - max(1, step // 3))
+        n.hunger = clamp_need(n.hunger - (step // 4))
     elif villager.activity == ActivityType.REFLECTING:
         n.inspiration = clamp_need(n.inspiration + step * 3)
         n.energy = clamp_need(n.energy + max(1, step // 2))
+        n.hunger = clamp_need(n.hunger - (step // 4))
     elif villager.activity == ActivityType.WORKING:
-        n.energy = clamp_need(n.energy - max(1, step // 3))
+        n.energy = clamp_need(n.energy - max(1, (step + 1) // 2))
         n.hunger = clamp_need(n.hunger - max(1, step // 3))
-        n.social = clamp_need(n.social - (step // 4))
+        n.social = clamp_need(n.social - max(1, step // 3))
+        n.inspiration = clamp_need(n.inspiration - (step // 4))
     else:
-        n.energy = clamp_need(n.energy - (step // 4))
+        n.energy = clamp_need(n.energy - max(1, step // 4))
         n.hunger = clamp_need(n.hunger - (step // 4))
 
 
@@ -544,14 +556,18 @@ def maybe_apply_need_detour(
 
 
 def compute_weather_transition(day: int, game_minute: int) -> WeatherState:
-    """Deterministic cycling weather state across days and time-of-day windows."""
+    """Deterministic balanced weather cycle (~60% sunny/breezy, ~40% fog/rain/storm across days)."""
     cycle: tuple[WeatherType, ...] = (
         WeatherType.SUNNY,
         WeatherType.BREEZY,
+        WeatherType.SUNNY,
         WeatherType.RAIN,
         WeatherType.SUNNY,
+        WeatherType.BREEZY,
         WeatherType.FOG,
+        WeatherType.SUNNY,
         WeatherType.THUNDERSTORM,
+        WeatherType.BREEZY,
     )
     slot = ((day - 1) * 3 + (game_minute // 360)) % len(cycle)
     condition = cycle[slot]
@@ -635,11 +651,14 @@ def build_chronicle_edition(
     bulletin_board: list[BulletinPost],
     day_weather_counts: dict[WeatherType, int] | None = None,
     villager_names: dict[str, str] | None = None,
+    extra_highlights: list[str] | None = None,
 ) -> ChronicleEdition:
-    """Synthesize the deterministic morning edition of The Willowbrook Chronicle (v2.1 polished)."""
+    """Synthesize the deterministic morning edition of The Willowbrook Chronicle (v2.2 day-filtered)."""
+    # Only include events that actually occurred on `day` (never future scheduled events!)
+    day_events = [e for e in active_events if e.day == day]
     highlights: list[str] = []
-    if active_events:
-        top_evt = active_events[-1]
+    if day_events:
+        top_evt = day_events[-1]
         highlights.append(f"Village Event: {top_evt.title} at {ZONE_BY_ID[top_evt.zone_id].name}.")
     if recent_dialogue:
         sample = recent_dialogue[-1]
@@ -656,6 +675,9 @@ def build_chronicle_edition(
         highlights.append(
             f"Warmest Bond: {src_name} & {dst_name} ({top_rel.label}, affinity {top_rel.affinity})."
         )
+    for extra in (extra_highlights or [])[:2]:
+        if extra and extra not in highlights:
+            highlights.append(extra[:180])
     if not highlights:
         highlights.append("A peaceful day unfolded across Willowbrook's eight quarters.")
 
@@ -663,7 +685,7 @@ def build_chronicle_edition(
     dominant_condition = weather.condition
     if day_weather_counts:
         notable_priority = (WeatherType.THUNDERSTORM, WeatherType.RAIN, WeatherType.FOG)
-        notable = [w for w in notable_priority if day_weather_counts.get(w, 0) >= 2]
+        notable = [w for w in notable_priority if day_weather_counts.get(w, 0) >= 3]
         if notable:
             dominant_condition = notable[0]
         else:
@@ -671,9 +693,9 @@ def build_chronicle_edition(
     dominant_temp, _ = WEATHER_DESCRIPTIONS[dominant_condition]
 
     headline = (
-        f"Day {day} Edition: {active_events[-1].title} Lights Up Willowbrook"
-        if active_events
-        else f"Day {day} Edition: Fresh Bread, Quiet Paths & Village Chatter"
+        f"Day {day} Edition: {day_events[-1].title} Lights Up Willowbrook"
+        if day_events
+        else f"Day {day} Edition: Market Trade, Village Debates & Daily Life"
     )
     dialogue_count = len(recent_dialogue)
     notice_count = len(bulletin_board)
@@ -797,6 +819,27 @@ def build_agent_affordances(snapshot: WorldSnapshot, nearby_villager_ids: list[s
                 "title": "Add seasonal crops on Tariq's farm",
                 "description": "Allow farm tiles to visually cycle through planted, growing, and harvestable stages.",
             },
+        ),
+        AgentAffordance(
+            action="buy",
+            method="POST",
+            endpoint="/api/v1/world/market/buy",
+            description="Buy goods from a villager using gold coins at live market prices.",
+            examplePayload={"villagerId": first_villager, "itemId": available_item, "quantity": 1},
+        ),
+        AgentAffordance(
+            action="sell",
+            method="POST",
+            endpoint="/api/v1/world/market/sell",
+            description="Sell goods from your inventory to a villager for gold coins.",
+            examplePayload={"villagerId": first_villager, "itemId": available_item, "quantity": 1},
+        ),
+        AgentAffordance(
+            action="mediate_conflict",
+            method="POST",
+            endpoint="/api/v1/world/conflicts/conflict-major-zoning/mediate",
+            description="Mediate or take a side in an active village conflict (compromise | side_a | side_b).",
+            examplePayload={"stance": "compromise", "note": "Keep markets lively until 20:00 and quiet hours after!"},
         ),
         AgentAffordance(
             action="unified_act",

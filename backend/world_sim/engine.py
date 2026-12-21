@@ -34,13 +34,32 @@ from world_sim.living_world import (
     extract_overused_topics,
     friendly_entity_name,
     maybe_apply_need_detour,
-    maybe_trade_between_villagers,
     new_id,
     pick_freshness_hook,
     produce_villager_work_item,
+    prune_stale_beliefs,
     seed_villager_inventories,
     tick_villager_needs,
     upsert_villager_belief,
+)
+from world_sim.market_and_conflicts import (
+    apply_conflict_tension_delta,
+    apply_goal_update,
+    apply_player_mediation,
+    apply_stance_shift,
+    archive_stale_emergent_conflicts,
+    create_emergent_conflict,
+    create_initial_conflicts,
+    create_initial_market,
+    decay_market_demand,
+    evaluate_villager_wants,
+    execute_coin_trade,
+    maybe_npc_market_trade,
+    recompute_market_prices,
+    seed_villager_economy_and_wants,
+    settle_villager_meal,
+    summarize_conflicts_for_villager,
+    summarize_market_for_prompt,
 )
 from world_sim.models import (
     MAX_DIALOGUE_TURNS,
@@ -53,9 +72,11 @@ from world_sim.models import (
     BulletinPost,
     ChronicleEdition,
     CognitiveStatus,
+    ConflictProposal,
     DialogueTurn,
     EventProposal,
     GiftResponse,
+    MarketState,
     MemoryEntry,
     PlayerAvatarState,
     PlayerChatResponse,
@@ -63,6 +84,7 @@ from world_sim.models import (
     ScheduleBlock,
     ScheduleMutation,
     TileCoord,
+    VillageConflict,
     VillageQuest,
     VillagerState,
     WeatherState,
@@ -123,6 +145,7 @@ class VillageSimulation:
         self._pending_replan_day: int | None = None
         self._day_weather_counts: dict[WeatherType, int] = {}
         self._villager_events_by_day: dict[int, int] = {}
+        self._emergent_conflicts_by_day: dict[int, int] = {}
         self.on_snapshot_updated: Callable[[WorldSnapshot], Awaitable[None]] | None = None
 
         loaded = self.repo.load_snapshot(self.world_id)
@@ -144,6 +167,18 @@ class VillageSimulation:
             self.chronicle: list[ChronicleEdition] = list(loaded.chronicle)
             self.recent_feedback: list[AgentFeedbackItem] = list(loaded.recent_feedback)
             seed_villager_inventories(self.villagers)
+            seed_villager_economy_and_wants(self.villagers, day=self.day)
+            self.market: MarketState = (
+                loaded.market if loaded.market and loaded.market.prices else create_initial_market(self.villagers)
+            )
+            self.conflicts: list[VillageConflict] = (
+                list(loaded.conflicts) if loaded.conflicts else create_initial_conflicts()
+            )
+            for k, v_cnt in (loaded.day_weather_counts or {}).items():
+                try:
+                    self._day_weather_counts[WeatherType(k)] = int(v_cnt)
+                except ValueError:
+                    continue
             if not self.player_avatar.inventory:
                 self.player_avatar.inventory = dict(create_initial_player_avatar().inventory)
             # Startup cleanup: clear transient conversation locks/bubbles interrupted by revision restart
@@ -165,6 +200,7 @@ class VillageSimulation:
             self.speed = 1
             self.villagers = {v.id: v for v in create_initial_villagers()}
             seed_villager_inventories(self.villagers)
+            seed_villager_economy_and_wants(self.villagers, day=1)
             self.weather = WeatherState()
             self.player_avatar = create_initial_player_avatar()
             self.relationships = create_initial_relationships()
@@ -173,6 +209,8 @@ class VillageSimulation:
             self.quests = create_initial_quests(1)
             self.chronicle = []
             self.recent_feedback = []
+            self.market = create_initial_market(self.villagers)
+            self.conflicts = create_initial_conflicts()
             self.repo.save_snapshot(self.get_snapshot())
         try:
             persisted_fb = self.repo.list_feedback(self.world_id, limit=50)
@@ -224,11 +262,22 @@ class VillageSimulation:
             if qty > 0
         ]
         inv_summary = ", ".join(inv_parts[:4]) if inv_parts else None
+        # Only inject fresh beliefs (<= 2 days old, or debunked rumors within 3 days) to eliminate stale temporal drift
+        fresh_beliefs = [
+            b
+            for b in villager.beliefs
+            if (self.day - b.day) <= 2 or (b.debunked and (self.day - b.day) <= 3)
+        ]
         belief_lines = [
             f"[{('debunked' if b.debunked else ('verified' if b.verified else 'unverified'))}, "
             f"conf={b.confidence:.1f}, from {friendly_entity_name(b.source, villager_names)}] {b.claim}"
-            for b in villager.beliefs[-4:]
+            for b in fresh_beliefs[-4:]
         ]
+        want_lines = [
+            f"[{w.tier} | {w.status} {w.satisfaction}%] {w.title}"
+            for w in villager.wants[:4]
+        ]
+        conflict_lines = summarize_conflicts_for_villager(villager.id, self.conflicts, villager_names)
         recent_own_lines = [
             t.text for t in self._recent_dialogue if t.speaker_id == villager.id
         ][-8:]
@@ -253,7 +302,37 @@ class VillageSimulation:
             avoidTopics=avoid_topics,
             freshnessHook=freshness_hook,
             inventorySummary=inv_summary,
+            goldBalance=villager.gold,
+            coreInterests=list(villager.core_interests[:2]),
+            wants=want_lines,
+            activeConflicts=conflict_lines,
+            marketSummary=summarize_market_for_prompt(self.market),
         )
+
+    def _apply_conflict_updates_locked(
+        self,
+        *,
+        proposer_id: str,
+        conflict_id: str | None,
+        tension_delta: int,
+        proposed_conflict: ConflictProposal | None,
+        cur_day: int,
+    ) -> None:
+        if conflict_id and tension_delta != 0:
+            target = next((c for c in self.conflicts if c.conflict_id == conflict_id), None)
+            if target is not None:
+                apply_conflict_tension_delta(target, delta=tension_delta, day=cur_day)
+        if proposed_conflict is not None:
+            created = create_emergent_conflict(
+                conflicts=self.conflicts,
+                proposer_id=proposer_id,
+                proposal=proposed_conflict,
+                day=cur_day,
+                valid_villager_ids=set(self.villagers.keys()),
+                emergent_created_today=self._emergent_conflicts_by_day.get(cur_day, 0),
+            )
+            if created is not None:
+                self._emergent_conflicts_by_day[cur_day] = self._emergent_conflicts_by_day.get(cur_day, 0) + 1
 
     def _apply_belief_update_locked(
         self,
@@ -347,6 +426,9 @@ class VillageSimulation:
             quests=list(self.quests[-12:]),
             chronicle=list(self.chronicle[-10:]),
             recentFeedback=list(self.recent_feedback[:30]),
+            market=self.market.model_copy(deep=True),
+            conflicts=list(self.conflicts),
+            dayWeatherCounts={k.value: v for k, v in self._day_weather_counts.items()},
         )
 
     async def _repo_call(self, fn: Any, *args: Any, timeout: float = REPO_IO_TIMEOUT_SEC, **kwargs: Any) -> Any:
@@ -425,7 +507,9 @@ class VillageSimulation:
             return False, None
 
         prev_zone = active_schedule_block(villager, cur_min).zone_id
-        updated_sched, applied = apply_same_day_schedule_mutation(villager.schedule, mutation, cur_min)
+        updated_sched, applied = apply_same_day_schedule_mutation(
+            villager.schedule, mutation, cur_min, absorb_leading_sliver=True
+        )
         if not applied:
             return False, None
 
@@ -462,6 +546,7 @@ class VillageSimulation:
 
     def _reset_v2_world_state(self) -> None:
         seed_villager_inventories(self.villagers)
+        seed_villager_economy_and_wants(self.villagers, day=1)
         self.weather = WeatherState()
         self.player_avatar = create_initial_player_avatar()
         self.relationships = create_initial_relationships()
@@ -469,8 +554,11 @@ class VillageSimulation:
         self.bulletin_board = create_initial_bulletin()
         self.quests = create_initial_quests(1)
         self.chronicle = []
+        self.market = create_initial_market(self.villagers)
+        self.conflicts = create_initial_conflicts()
         self._day_weather_counts = {self.weather.condition: 1}
         self._villager_events_by_day = {}
+        self._emergent_conflicts_by_day = {}
 
     def reset_world(self) -> WorldSnapshot:
         self._world_epoch += 1
@@ -553,6 +641,21 @@ class VillageSimulation:
 
     def _on_day_rollover_locked(self, prev_day: int) -> None:
         villager_names = {v.id: v.name for v in self.villagers.values()}
+        extra_highlights: list[str] = []
+        hot_conflicts = sorted(
+            [c for c in self.conflicts if c.status in ("ACTIVE", "ESCALATING")],
+            key=lambda c: c.tension,
+            reverse=True,
+        )
+        if hot_conflicts:
+            top_c = hot_conflicts[0]
+            extra_highlights.append(
+                f"Village Debate: {top_c.title} ({top_c.status.title()}, tension {top_c.tension}/100)."
+            )
+        if self.market.total_volume_gold > 0:
+            extra_highlights.append(
+                f"Market Pulse: {self.market.total_volume_gold}g traded so far (price index {self.market.inflation_index:.2f}x)."
+            )
         edition = build_chronicle_edition(
             day=prev_day,
             weather=self.weather,
@@ -562,8 +665,14 @@ class VillageSimulation:
             bulletin_board=self.bulletin_board,
             day_weather_counts=dict(self._day_weather_counts),
             villager_names=villager_names,
+            extra_highlights=extra_highlights,
         )
         self.chronicle = [*self.chronicle, edition][-10:]
+        for v in self.villagers.values():
+            prune_stale_beliefs(v, self.day, max_age_days=3)
+            evaluate_villager_wants(v, self.conflicts, self.day)
+        self.conflicts = archive_stale_emergent_conflicts(self.conflicts, self.day)
+        decay_market_demand(self.market)
         festival = create_scheduled_festival_event(self.day)
         if festival is not None:
             self.active_events = [*self.active_events[-5:], festival]
@@ -571,6 +680,7 @@ class VillageSimulation:
         if len(open_quests) < 2:
             self.quests = [*self.quests, *create_initial_quests(self.day)[:2]][-12:]
         self.weather = compute_weather_transition(self.day, self.game_minute)
+        recompute_market_prices(self.market, self.villagers, self.weather, self.active_events)
         self._day_weather_counts = {self.weather.condition: 1}
 
     def step_deterministic(self, ticks: int = 1, persist: bool = True) -> list[tuple[str, str]]:
@@ -634,9 +744,22 @@ class VillageSimulation:
             for idx, villager in enumerate(self.villagers.values()):
                 if self._subtick_counter % 8 == 0:
                     tick_villager_needs(villager, self.speed)
+                    if (
+                        villager.activity == ActivityType.EATING
+                        and villager.needs.hunger < 65
+                        and self._subtick_counter % 32 == 0
+                    ):
+                        settle_villager_meal(
+                            villager=villager,
+                            villagers=self.villagers,
+                            market=self.market,
+                            day=self.day,
+                            game_minute=self.game_minute,
+                        )
                     maybe_apply_need_detour(villager, self.game_minute, total_minute=now_total_step)
                 if self._subtick_counter % 64 == 0:
                     produce_villager_work_item(villager)
+                    evaluate_villager_wants(villager, self.conflicts, self.day)
                 if self.weather.condition in (WeatherType.RAIN, WeatherType.THUNDERSTORM):
                     apply_weather_shelter(villager, self.weather, self.game_minute)
                 if villager.current_zone == ZoneId.TOWN_SQUARE and villager.activity != ActivityType.SLEEPING:
@@ -675,6 +798,9 @@ class VillageSimulation:
                 else:
                     villager.activity = block.activity
                     villager.activity_label = block.description
+
+            if self._subtick_counter % 64 == 0:
+                recompute_market_prices(self.market, self.villagers, self.weather, self.active_events)
 
             now_total = self._total_minutes()
             active_convs = {
@@ -800,11 +926,17 @@ class VillageSimulation:
                         else [b.model_copy(deep=True) for b in base]
                     )
                     return vid, normalized, plan.reflection, plan.proposed_event
-                # Grounded fallback consolidation: never leave an active villager with 0 coreMemories
+                # Grounded non-recursive fallback consolidation: exclude prior REFLECTION entries
                 prev_day_mems = [m for m in weighted if m.game_day == prev_day] or weighted
+                non_reflections = [
+                    m
+                    for m in prev_day_mems
+                    if m.kind != "REFLECTION" and not m.summary.startswith("Day ")
+                ]
+                chosen = non_reflections[0] if non_reflections else (prev_day_mems[0] if prev_day_mems else None)
                 fallback_ref = (
-                    f"Remembered from yesterday: {prev_day_mems[0].summary[:160]}"
-                    if prev_day_mems
+                    f"Remembered from yesterday: {chosen.summary[:160]}"
+                    if chosen is not None
                     else None
                 )
                 return vid, [b.model_copy(deep=True) for b in base], fallback_ref, None
@@ -1015,12 +1147,22 @@ class VillageSimulation:
                         if pcur:
                             pcur.last_active_day = max(pcur.last_active_day, cur_day)
 
-                    # Propagate gossip & execute organic NPC-to-NPC goods trade
+                    # Propagate gossip & execute real coin-settled NPC-to-NPC market purchase
                     if v1_cur and v2_cur:
-                        traded = maybe_trade_between_villagers(v1_cur, v2_cur)
-                        if traded is not None:
-                            giver_n, recv_n, item_n = traded
-                            trade_note = f"{giver_n} shared {item_n} with {recv_n}."
+                        trade_msg, _had_friction = maybe_npc_market_trade(
+                            v1=v1_cur,
+                            v2=v2_cur,
+                            market=self.market,
+                            conflicts=self.conflicts,
+                            relationships=self.relationships,
+                            day=cur_day,
+                            game_minute=cur_min,
+                        )
+                        if trade_msg is not None:
+                            trade_note = trade_msg
+                            recompute_market_prices(self.market, self.villagers, self.weather, self.active_events)
+                            evaluate_villager_wants(v1_cur, self.conflicts, cur_day)
+                            evaluate_villager_wants(v2_cur, self.conflicts, cur_day)
                         for pid_a in active_ids:
                             for pid_b in active_ids:
                                 if pid_a == pid_b:
@@ -1078,6 +1220,15 @@ class VillageSimulation:
                             self._apply_belief_update_locked(
                                 self.villagers[v1_id], outcome.v1_belief_update, v2_id, cur_day
                             )
+                            apply_goal_update(self.villagers[v1_id], outcome.v1_goal_update, cur_day)
+                            apply_stance_shift(self.conflicts, v1_id, outcome.v1_stance_shift)
+                            self._apply_conflict_updates_locked(
+                                proposer_id=v1_id,
+                                conflict_id=outcome.conflict_id,
+                                tension_delta=outcome.tension_delta,
+                                proposed_conflict=outcome.proposed_conflict,
+                                cur_day=cur_day,
+                            )
                             if outcome.proposed_event is not None:
                                 self._try_create_villager_event_locked(
                                     self.villagers[v1_id], outcome.proposed_event, cur_day, cur_min
@@ -1091,6 +1242,8 @@ class VillageSimulation:
                             self._apply_belief_update_locked(
                                 self.villagers[v2_id], outcome.v2_belief_update, v1_id, cur_day
                             )
+                            apply_goal_update(self.villagers[v2_id], outcome.v2_goal_update, cur_day)
+                            apply_stance_shift(self.conflicts, v2_id, outcome.v2_stance_shift)
 
                 digest_text = format_conversation_memory(
                     zone_name=zone_name,
@@ -1239,10 +1392,20 @@ class VillageSimulation:
                         gossip=f"Chatted with visitor: {reply_text[:100]}",
                     )
                     self._apply_belief_update_locked(live_v, reaction.belief_update, "player", cur_day)
+                    apply_goal_update(live_v, reaction.goal_update, cur_day)
+                    apply_stance_shift(self.conflicts, villager_id, reaction.stance_shift)
+                    self._apply_conflict_updates_locked(
+                        proposer_id=villager_id,
+                        conflict_id=reaction.conflict_id,
+                        tension_delta=reaction.tension_delta,
+                        proposed_conflict=reaction.proposed_conflict,
+                        cur_day=cur_day,
+                    )
                     if reaction.proposed_event is not None:
                         self._try_create_villager_event_locked(
                             live_v, reaction.proposed_event, cur_day, self.game_minute
                         )
+                    evaluate_villager_wants(live_v, self.conflicts, cur_day)
                     live_v.needs.social = min(100, live_v.needs.social + 10)
                 snap_to_save = self.get_snapshot()
 
@@ -1699,8 +1862,150 @@ class VillageSimulation:
             affordances=build_agent_affordances(snap, nearby),
         )
 
+    async def buy_from_villager_async(
+        self,
+        *,
+        villager_id: str,
+        item_id: str,
+        quantity: int,
+        note: str | None,
+        caller_email: str,
+    ) -> dict[str, Any]:
+        """Player/agent buys goods from a villager using gold coins at live market price."""
+        clean_note = None
+        if note and note.strip():
+            clean_note = inspect_for_memory_poisoning(
+                before_agent_callback(note, caller_email=caller_email).sanitized_text
+            )
+        async with self._lock:
+            seller = self.villagers.get(villager_id)
+            if seller is None:
+                raise KeyError(f"Unknown villager_id: {villager_id}")
+            new_p_gold, new_v_gold, tx = execute_coin_trade(
+                market=self.market,
+                buyer_id="player",
+                buyer_gold=self.player_avatar.gold,
+                buyer_inv=self.player_avatar.inventory,
+                seller_id=seller.id,
+                seller_gold=seller.gold,
+                seller_inv=seller.inventory,
+                item_id=item_id,
+                quantity=quantity,
+                day=self.day,
+                game_minute=self.game_minute,
+                kind="PLAYER_BUY",
+                note=clean_note or f"Visitor bought {quantity}x {ITEM_BY_ID[item_id].name}",
+            )
+            self.player_avatar.gold = new_p_gold
+            seller.gold = new_v_gold
+            seller.mood = "pleased"
+            seller.speech_bubble = f"Thank you for your business! ({tx.total_gold}g)"[:200]
+            self._bubble_ttl[seller.id] = 12
+            recompute_market_prices(self.market, self.villagers, self.weather, self.active_events)
+            evaluate_villager_wants(seller, self.conflicts, self.day)
+            adjust_relationship(
+                self.relationships, "player", seller.id, delta_affinity=4, delta_trust=3, gossip=tx.note
+            )
+            snap = self.get_snapshot()
+        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._notify_snapshot(snap)
+        return {
+            "transaction": tx.model_dump(mode="json", by_alias=True),
+            "playerGold": snap.player_avatar.gold,
+            "playerInventory": dict(snap.player_avatar.inventory),
+            "villagerGold": seller.gold,
+            "market": snap.market.model_dump(mode="json", by_alias=True),
+        }
+
+    async def sell_to_villager_async(
+        self,
+        *,
+        villager_id: str,
+        item_id: str,
+        quantity: int,
+        note: str | None,
+        caller_email: str,
+    ) -> dict[str, Any]:
+        """Player/agent sells goods from inventory to a villager for gold coins."""
+        clean_note = None
+        if note and note.strip():
+            clean_note = inspect_for_memory_poisoning(
+                before_agent_callback(note, caller_email=caller_email).sanitized_text
+            )
+        async with self._lock:
+            buyer = self.villagers.get(villager_id)
+            if buyer is None:
+                raise KeyError(f"Unknown villager_id: {villager_id}")
+            new_v_gold, new_p_gold, tx = execute_coin_trade(
+                market=self.market,
+                buyer_id=buyer.id,
+                buyer_gold=buyer.gold,
+                buyer_inv=buyer.inventory,
+                seller_id="player",
+                seller_gold=self.player_avatar.gold,
+                seller_inv=self.player_avatar.inventory,
+                item_id=item_id,
+                quantity=quantity,
+                day=self.day,
+                game_minute=self.game_minute,
+                kind="PLAYER_SELL",
+                note=clean_note or f"Visitor sold {quantity}x {ITEM_BY_ID[item_id].name}",
+                enforce_buyer_stock_cap=True,
+            )
+            buyer.gold = new_v_gold
+            self.player_avatar.gold = new_p_gold
+            buyer.mood = "grateful"
+            buyer.speech_bubble = f"Fair deal! Here is {tx.total_gold}g."[:200]
+            self._bubble_ttl[buyer.id] = 12
+            recompute_market_prices(self.market, self.villagers, self.weather, self.active_events)
+            evaluate_villager_wants(buyer, self.conflicts, self.day)
+            adjust_relationship(
+                self.relationships, "player", buyer.id, delta_affinity=4, delta_trust=3, gossip=tx.note
+            )
+            snap = self.get_snapshot()
+        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._notify_snapshot(snap)
+        return {
+            "transaction": tx.model_dump(mode="json", by_alias=True),
+            "playerGold": snap.player_avatar.gold,
+            "playerInventory": dict(snap.player_avatar.inventory),
+            "villagerGold": buyer.gold,
+            "market": snap.market.model_dump(mode="json", by_alias=True),
+        }
+
+    async def mediate_conflict_async(
+        self,
+        *,
+        conflict_id: str,
+        stance: str,
+        note: str,
+        caller_email: str,
+    ) -> dict[str, Any]:
+        """Mediate or side in an active village conflict (4-pt SAIF guarded)."""
+        safe_note = inspect_for_memory_poisoning(
+            before_agent_callback(note, caller_email=caller_email).sanitized_text
+        )
+        async with self._lock:
+            target = next((c for c in self.conflicts if c.conflict_id == conflict_id), None)
+            if target is None:
+                raise KeyError(f"Unknown conflict_id: {conflict_id}")
+            result = apply_player_mediation(
+                conflict=target,
+                stance=stance,
+                note=safe_note,
+                relationships=self.relationships,
+                villagers=self.villagers,
+                day=self.day,
+            )
+            for v in self.villagers.values():
+                evaluate_villager_wants(v, self.conflicts, self.day)
+            snap = self.get_snapshot()
+        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._notify_snapshot(snap)
+        return result
+
     def get_agent_history(self) -> AgentHistoryPayload:
-        """Export structured dialogue, adapted schedules, events, beliefs & Chronicle for 1-click analysis."""
+        """Export structured dialogue, adapted schedules, market, conflicts, beliefs & Chronicle."""
         snap = self.get_snapshot()
         return AgentHistoryPayload(
             worldId=snap.world_id,
@@ -1715,4 +2020,8 @@ class VillageSimulation:
             },
             beliefsByVillager={v.id: list(v.beliefs) for v in snap.villagers},
             coreMemoriesByVillager={v.id: list(v.core_memories) for v in snap.villagers},
+            market=snap.market,
+            conflicts=list(snap.conflicts),
+            goldByVillager={v.id: v.gold for v in snap.villagers},
+            wantsByVillager={v.id: list(v.wants) for v in snap.villagers},
         )

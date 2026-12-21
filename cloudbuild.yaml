@@ -251,10 +251,15 @@ steps:
           --format='value(status.latestReadyRevisionName)' 2>/dev/null || true)"
         echo "$${PREV_REV}" > /workspace/.previous_cloud_run_rev
 
+        MAX_INST_FLAG=""
+        if [[ "${_ENVIRONMENT}" == "nonprod" ]]; then
+          MAX_INST_FLAG="--max-instances=1"
+        fi
         gcloud run services update "${_SERVICE_NAME}" \
           --project="${_GCP_PROJECT}" \
           --region="${_GCP_REGION}" \
           --image="$${IMAGE_PINNED}" \
+          $${MAX_INST_FLAG} \
           --quiet
 
         gcloud run services update-traffic "${_SERVICE_NAME}" \

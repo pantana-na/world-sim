@@ -1,4 +1,4 @@
-# World-Sim External AI Agent Playable, Testing & Feedback API (`v2.1`)
+# World-Sim External AI Agent Playable, Testing & Feedback API (`v2.2`)
 
 **World-Sim (Willowbrook)** exposes **100% of its UI inputs, visual world state, villager cognition, and QA feedback channels** as a versioned, OpenAPI 3.1 documented REST + SSE + WebSocket API. External AI agents (Google ADK, Antigravity, Claude Code, Codex, or custom Python agents) can play the game live, verify invariants, report bugs, and submit feature suggestions in a clean `observe -> act -> verify -> report` loop.
 
@@ -60,7 +60,11 @@ Execute ANY game input through one consistent JSON envelope and receive both act
 | **Morning Newspaper** | `GET /api/v1/world/chronicle` | Daily editions of *The Willowbrook Chronicle* |
 | **Bulletin Board** | `GET / POST /api/v1/world/bulletin` | Read or pin SAIF-sanitized notices (`{"title", "body", "zoneId"}`) |
 | **Director Events** | `POST /api/v1/world/events` | Inject live or scheduled event (`{"title", "description", "kind", "zoneId", "durationMinutes", "weatherOverride", "startMinute", "scheduledDay"}`); supports optional `DIRECTOR_ALLOWED_EMAILS` RBAC |
-| **Telemetry History** | `GET /api/v1/agent/history` | Structured export of dialogue, schedule adaptations, events, beliefs, core memories & Chronicle |
+| **Market Economy** | `GET /api/v1/world/market` | Live dynamic supply/demand prices, coin wallets (`gold`), and rolling `tradeLedger[]` |
+| **Buy / Sell Goods** | `POST /api/v1/world/market/buy` / `sell` | `{"villagerId", "itemId", "quantity", "note"}` — coin-settled market trades (`gold >= 0`) |
+| **Village Conflicts** | `GET /api/v1/world/conflicts` | Active `MAJOR` & `EMERGENT` village disputes, stances, tension (`0..100`), and status |
+| **Mediate Conflict** | `POST /api/v1/world/conflicts/{id}/mediate` | `{"stance": "compromise|side_a|side_b", "note": "..."}` — adjust tension & villager bonds |
+| **Telemetry History** | `GET /api/v1/agent/history` | Structured export of dialogue, schedules, market, conflicts, wants, beliefs & Chronicle |
 | **Weather Control** | `POST /api/v1/world/weather` | `{"condition": "SUNNY|BREEZY|RAIN|THUNDERSTORM|FOG"}` (triggers indoor shelter rerouting on rain/storm) |
 | **Quests** | `GET /api/v1/world/quests` | List quests & player inventory |
 | **Quests** | `POST /api/v1/world/quests/{id}/accept` | Accept an `OPEN` quest |

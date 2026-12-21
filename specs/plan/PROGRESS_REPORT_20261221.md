@@ -7,7 +7,7 @@ lifecycle_status: ACTIVE
 owner_id: team-world-sim
 owner_email: pantana@google.com
 policy_source: LOCAL_FALLBACK_DEGRADED
-as_of_timestamp: "2026-12-21T09:56:00Z"
+as_of_timestamp: "2026-12-21T12:27:00Z"
 services:
   - svc-world-sim-gateway
   - svc-world-sim-village-agent
@@ -35,10 +35,10 @@ requirements:
 - **CI/CD & Toolkit URL Alignment:** Updated stale `ck6hhzxnia-as.a.run.app` references in `cloudbuild.yaml` and `.env.example` to live `s67m77fo7a-as.a.run.app`.
 
 ## 2. Verification Evidence
-- **Python Lint & Typecheck:** `ruff check backend/ agents/ evals/ tests/` (0 errors) + `mypy backend/ agents/ evals/` (0 errors across 17 source files)
-- **Python Unit + Hypothesis PBT:** `91/91` passing across 18 test suites (`tests/unit/` + `tests/property/`, including `v2.1` realism/economy/RBAC/sandbox unit & Hypothesis PBT suites).
+- **Python Lint & Typecheck:** `ruff check backend/ agents/ evals/ tests/` (0 errors) + `mypy backend/ agents/ evals/` (0 errors across 18 source files)
+- **Python Unit + Hypothesis PBT:** `101/101` passing across 20 test suites (`tests/unit/` + `tests/property/`, including `v2.2` playtest bug fixes, needs/wants equilibrium, coin-settled market conservation & 2-tier conflicts suites).
 - **Frontend TypeScript, Vitest + `fast-check` PBT & Build:** `19/19` passing + clean `vite build`.
-- **Agent Evaluation Gate:** `evals/run_eval.py` passing (`6/6` dataset + `2/2` `v2.1` parser safety checks).
+- **Agent Evaluation Gate:** `evals/run_eval.py` passing (`6/6` dataset + `2/2` `v2.1` + `2/2` `v2.2` conflict/market parser safety checks).
 - **Governance Validators:** `validate_waf_saif.py --workload-type hybrid --strict` (`10/10`) and `validate_sdlc_gate.py --phase all --strict`.
 
 ## 3. Milestone Log
@@ -49,7 +49,8 @@ requirements:
 | `2026-12-09` | `v1.2` Dynamic Routines & Cloud Run Hardening (`PR #5`) | Done | Dynamic moods, same-day & next-day re-planning, batched reset, cold-start/memory lifecycle |
 | `2026-12-21` | Unified Spec Consolidation, Re-Baseline & Non-Prod Deploy | Done | Consolidated 4 specs into 1, re-baselined app + game feature catalog, restored 71 Python + 13 Frontend tests, bootstrapped `world-sim-np-202612`, applied Terraform IAP, and deployed digest-pinned `world-sim-gateway-nonprod-00002-mlg` (`https://world-sim-gateway-nonprod-xgj5z7s6ha-as.a.run.app`, 9/10 Cloud Build stages green; Step 9 external Spanner middleware `404` while MCP service offline) |
 | `2026-12-21` | `v2.0` Living Willowbrook (Features 1–6) & Full Agent-Playable UI-as-API (Feature 7) | Done | Implemented all 7 features (`living_world.py`, `models.py`, `engine.py`, `app.py`, `soundscape.ts`, `VillageScene.ts`, `App.tsx`, `docs/AGENT_PLAYABLE_API.md`), verified 80/80 Python Unit/PBT + 17/17 Frontend + 6/6 Evals + 10/10 WAF/SAIF strict compliance |
-| `2026-12-21` | `v2.1` Realism, Economy, Social Depth & Agent Ergonomics (`GATE_2A_PRE_CODE` approved) | Done | P0 live world-context injection & anti-repetition, needs/hunger balance + sliver-free weather shelter, P1 dynamic attitude + rumor fact-checking + capped villager events + Chronicle polish + `DIRECTOR_ALLOWED_EMAILS` RBAC, 3–4 villager group roundtables + guaranteed `coreMemories`, real `WORKING` production + NPC trading, `villagerDistances` + UI auto-walk + sleep-aware `09:00` event scheduling, `💬 Chats` Memory/Belief Peek + keyword search + unread badge, `GET /api/v1/agent/history`, isolated `world_id` sandboxes. Verified `91/91` Python Unit/PBT + `19/19` Frontend + `6/6 + 2/2` Evals + `10/10` WAF/SAIF strict. |
+| `2026-12-21` | `v2.1` Realism, Economy, Social Depth & Agent Ergonomics (`GATE_2A_PRE_CODE` approved) | Done | Verified across a full 10-day `1×` live playtest (`334` turns, `372` inventory events, `10` Chronicles, `97.5%` rain/storm grounding, `4.8%` eating share, `6/6` villagers with `9` `coreMemories`, `3` 4-NPC roundtables, Nora's villager-initiated Bonfire event). |
+| `2026-12-21` | `v2.2` 5 Playtest Fixes, Realistic Needs/Wants, 2-Tier Conflicts, Money Market & Decluttered UI (`Option 1`) | Done | Pinned single-writer `max_instances=1`, non-recursive `coreMemories`, 2–3d belief decay, day-filtered Chronicle + balanced weather, universal `< 15m` sliver absorption, circadian needs + `CORE`/`EMERGENT` wants, dynamic gold market (`market_and_conflicts.py`) + coin-settled trades/meals, `MAJOR`+`EMERGENT` conflicts + mediation API, decluttered UI (`Plan|Bonds|Mind`, `Market|Conflicts|Quests|Director`, zero duplicate chat lists). Verified `101/101` Python + `19/19` Frontend + `6/6 + 2/2 + 2/2` Evals + `10/10` WAF/SAIF strict. |
 | `TBD` | `v1.3` WAF/SAIF Hardening Pack (OTel, `VillageAgentRuntime`, Split Evals, Terraform SLO/DLP/TTL) | Planned | Gated behind `GATE_2A_PRE_CODE` |
 
 ## 4. RCA Log (`GOV-R13`)

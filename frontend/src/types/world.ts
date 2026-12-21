@@ -117,11 +117,74 @@ export interface VillageQuest {
   completedDay?: number | null;
 }
 
+export interface VillagerWant {
+  wantId: string;
+  tier: 'CORE' | 'EMERGENT';
+  title: string;
+  category: 'WEALTH' | 'CRAFT' | 'SOCIAL' | 'PEACE' | 'SUPPLY';
+  targetGold?: number | null;
+  targetItemId?: string | null;
+  priority: number;
+  satisfaction: number;
+  status: 'ACTIVE' | 'SATISFIED' | 'FRUSTRATED';
+  createdDay: number;
+}
+
+export interface MarketPriceEntry {
+  itemId: string;
+  basePrice: number;
+  currentPrice: number;
+  minPrice: number;
+  maxPrice: number;
+  villageSupply: number;
+  recentDemand: number;
+  trend: 'RISING' | 'FALLING' | 'STABLE';
+}
+
+export interface TradeTransaction {
+  txId: string;
+  day: number;
+  gameMinute: number;
+  buyerId: string;
+  sellerId: string;
+  itemId: string;
+  quantity: number;
+  unitPrice: number;
+  totalGold: number;
+  kind: 'NPC_TRADE' | 'MEAL' | 'PLAYER_BUY' | 'PLAYER_SELL';
+  note?: string | null;
+}
+
+export interface MarketState {
+  prices: Record<string, MarketPriceEntry>;
+  tradeLedger: TradeTransaction[];
+  totalVolumeGold: number;
+  inflationIndex: number;
+}
+
+export interface VillageConflict {
+  conflictId: string;
+  scope: 'MAJOR' | 'EMERGENT';
+  title: string;
+  description: string;
+  category: 'RESOURCE' | 'ZONING' | 'PRICING' | 'RUMOR';
+  sideALabel: string;
+  sideBLabel: string;
+  sideAIds: string[];
+  sideBIds: string[];
+  tension: number;
+  status: 'DORMANT' | 'ACTIVE' | 'ESCALATING' | 'COMPROMISED' | 'RESOLVED';
+  createdDay: number;
+  resolvedDay?: number | null;
+  resolutionNote?: string | null;
+}
+
 export interface PlayerAvatarState {
   position: TileCoord;
   path: TileCoord[];
   currentZone: ZoneId;
   facing: 'up' | 'down' | 'left' | 'right';
+  gold?: number;
   inventory: Record<string, number>;
   lastBellMinute: number;
 }
@@ -173,9 +236,12 @@ export interface VillagerState {
   lastActiveDay?: number;
   coreMemories?: string[];
   needs?: VillagerNeeds;
+  gold?: number;
   inventory?: Record<string, number>;
   knownGossip?: string[];
   beliefs?: VillagerBelief[];
+  coreInterests?: string[];
+  wants?: VillagerWant[];
   lastHungerDetourMinute?: number;
 }
 
@@ -219,6 +285,8 @@ export interface WorldSnapshot {
   quests?: VillageQuest[];
   chronicle?: ChronicleEdition[];
   recentFeedback?: AgentFeedbackItem[];
+  market?: MarketState;
+  conflicts?: VillageConflict[];
 }
 
 export interface ZoneMetadata {

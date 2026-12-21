@@ -30,6 +30,8 @@ import type {
 } from './types/world';
 
 type SidebarTab = 'chats' | 'inspector' | 'village' | 'chronicle' | 'agent';
+type VillagerSubTab = 'plan' | 'bonds' | 'mind';
+type VillageSubTab = 'market' | 'conflicts' | 'quests' | 'director';
 
 const WEATHER_ICON: Record<WeatherType, string> = {
   SUNNY: '☀️',
@@ -57,6 +59,9 @@ export function App() {
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
   const [itemCatalog, setItemCatalog] = useState<VillageItemSpec[]>([]);
   const [activeTab, setActiveTab] = useState<SidebarTab>('chats');
+  const [villagerSubTab, setVillagerSubTab] = useState<VillagerSubTab>('plan');
+  const [villageSubTab, setVillageSubTab] = useState<VillageSubTab>('market');
+  const [showAllMemories, setShowAllMemories] = useState<boolean>(false);
   const [focusedThreadId, setFocusedThreadId] = useState<string | null>(null);
   const [participantFilter, setParticipantFilter] = useState<string>('all');
   const [chatSearchQuery, setChatSearchQuery] = useState<string>('');
@@ -75,8 +80,11 @@ export function App() {
   const [followMode, setFollowMode] = useState<'none' | 'selected' | 'player' | 'conversation'>('none');
   const [actionToast, setActionToast] = useState<string | null>(null);
 
-  // v2.0 interactive forms
+  // v2.0–v2.2 interactive forms
   const [selectedGiftItem, setSelectedGiftItem] = useState<string>('wild_berries');
+  const [tradeVillagerId, setTradeVillagerId] = useState<string>('clara-baker');
+  const [tradeItemId, setTradeItemId] = useState<string>('rosemary_sourdough');
+  const [mediationNotes, setMediationNotes] = useState<Record<string, string>>({});
   const [bulletinTitle, setBulletinTitle] = useState('');
   const [bulletinBody, setBulletinBody] = useState('');
   const [eventTitle, setEventTitle] = useState('');
@@ -701,6 +709,58 @@ export function App() {
     }
   }
 
+  async function submitMarketTrade(side: 'buy' | 'sell'): Promise<void> {
+    const res = await fetch(`/api/v1/world/market/${side}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        villagerId: tradeVillagerId,
+        itemId: tradeItemId,
+        quantity: 1,
+      }),
+    });
+    const body = await safeJson(res);
+    if (res.ok) {
+      soundRef.current?.playChime(side === 'buy' ? 660 : 784);
+      const tx = (body.transaction ?? {}) as Record<string, unknown>;
+      setActionToast(
+        side === 'buy'
+          ? `💰 Bought 1× ${itemNameById.get(tradeItemId)?.name ?? tradeItemId} for ${String(tx.totalGold ?? '')}g`
+          : `💰 Sold 1× ${itemNameById.get(tradeItemId)?.name ?? tradeItemId} for ${String(tx.totalGold ?? '')}g`,
+      );
+    } else {
+      setActionToast(String(body.detail ?? `Market ${side} failed`));
+    }
+  }
+
+  async function mediateConflict(
+    conflictId: string,
+    stance: 'compromise' | 'side_a' | 'side_b',
+  ): Promise<void> {
+    const rawNote = (mediationNotes[conflictId] ?? '').trim();
+    const note =
+      rawNote ||
+      (stance === 'compromise'
+        ? 'Let us balance commerce with quiet hours and fair market terms.'
+        : stance === 'side_a'
+          ? 'Backing side A in this village dispute.'
+          : 'Backing side B in this village dispute.');
+    const res = await fetch(`/api/v1/world/conflicts/${conflictId}/mediate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stance, note }),
+    });
+    const body = await safeJson(res);
+    if (res.ok) {
+      setMediationNotes((prev) => ({ ...prev, [conflictId]: '' }));
+      setActionToast(
+        `⚖️ Updated conflict (${String(body.status ?? '')}, tension ${String(body.tension ?? '')}/100)`,
+      );
+    } else {
+      setActionToast(String(body.detail ?? 'Mediation blocked by policy'));
+    }
+  }
+
   async function submitFeedback(e: React.FormEvent): Promise<void> {
     e.preventDefault();
     if (!fbTitle.trim() || !fbDesc.trim()) return;
@@ -730,8 +790,15 @@ export function App() {
   const weather = state.snapshot?.weather;
   const activeWorldEvent = state.snapshot?.activeEvents?.find((e) => e.active) ?? null;
   const playerInv = state.snapshot?.playerAvatar?.inventory ?? {};
+  const playerGold = state.snapshot?.playerAvatar?.gold ?? 100;
+  const market = state.snapshot?.market;
+  const conflicts = state.snapshot?.conflicts ?? [];
+  const activeConflictCount = conflicts.filter(
+    (c) => c.status === 'ACTIVE' || c.status === 'ESCALATING',
+  ).length;
   const playerPos = state.snapshot?.playerAvatar?.position ?? null;
-  const liveThreadCount = allThreads.filter((t) => t.isLive).length;
+  const liveThreads = allThreads.filter((t) => t.isLive);
+  const liveThreadCount = liveThreads.length;
   const sleepingVillagers = villagers.filter((v) => v.activity === 'SLEEPING');
   const peekVillager = effectiveReplyVillager ?? selectedVillager;
   const peekRelationship = useMemo(() => {
@@ -771,6 +838,9 @@ export function App() {
               {WEATHER_ICON[weather.condition]} {weather.condition.toLowerCase()} • {weather.temperatureC}°C
             </span>
           )}
+          <span className="gold-pill" title="Your village coin wallet">
+            💰 {playerGold}g
+          </span>
         </div>
 
         <div className="clock-controls">
@@ -858,7 +928,7 @@ export function App() {
 
       <main className="layout">
         <section className="canvas-panel">
-          {/* Always-visible Conversation Spotlight Bar above the 2D map */}
+          {/* Compact Map Spotlight Bar (no duplicate full conversation list — only focused/LIVE status) */}
           <div className="spotlight-bar">
             {focusedParticipants ? (
               <div className="spotlight-active">
@@ -884,24 +954,26 @@ export function App() {
               </div>
             ) : (
               <div className="spotlight-chips">
-                <span className="spotlight-heading">💬 Conversations:</span>
-                {allThreads.length === 0 ? (
-                  <span className="muted">Pick a villager to start chatting, or watch them meet!</span>
+                {liveThreads.length > 0 ? (
+                  <>
+                    <span className="spotlight-heading">🟢 Live Now:</span>
+                    {liveThreads.slice(0, 2).map((t) => (
+                      <button
+                        key={t.threadId}
+                        type="button"
+                        className="conv-pill live"
+                        onClick={() => focusThread(t.threadId)}
+                      >
+                        <span className="live-dot" />
+                        {villagerNameById.get(t.participantIds[0]) ?? t.participantIds[0]} ↔{' '}
+                        {villagerNameById.get(t.participantIds[1]) ?? t.participantIds[1]}
+                      </button>
+                    ))}
+                  </>
                 ) : (
-                  allThreads.slice(0, 4).map((t) => (
-                    <button
-                      key={t.threadId}
-                      type="button"
-                      className={t.isLive ? 'conv-pill live' : 'conv-pill'}
-                      onClick={() => focusThread(t.threadId)}
-                      title={`Focus conversation between ${villagerNameById.get(t.participantIds[0])} and ${villagerNameById.get(t.participantIds[1])}`}
-                    >
-                      {t.isLive && <span className="live-dot" />}
-                      {villagerNameById.get(t.participantIds[0]) ?? t.participantIds[0]} ↔{' '}
-                      {villagerNameById.get(t.participantIds[1]) ?? t.participantIds[1]}
-                      <span className="pill-count">{t.turnCount}</span>
-                    </button>
-                  ))
+                  <span className="muted">
+                    Select any conversation in 💬 Chats to spotlight it on the map, or click a villager to inspect.
+                  </span>
                 )}
               </div>
             )}
@@ -961,6 +1033,11 @@ export function App() {
               onClick={() => setActiveTab('village')}
             >
               🏘️ Village
+              {activeConflictCount > 0 && (
+                <span className="tab-badge" title={`${activeConflictCount} active village dispute(s)`}>
+                  ⚖️{activeConflictCount}
+                </span>
+              )}
             </button>
             <button
               className={activeTab === 'chronicle' ? 'tab-btn active' : 'tab-btn'}
@@ -1217,15 +1294,23 @@ export function App() {
               ) : (
                 <div className="thread-inbox-view">
                   <div className="inbox-section">
-                    <h3>Search &amp; Filter Conversations</h3>
                     <div className="chat-search-row">
                       <input
                         type="search"
                         aria-label="Search conversations"
-                        placeholder="Search chats by keyword or name (e.g. Mei, rain, rumor)..."
+                        placeholder="Search chats by keyword or name..."
                         value={chatSearchQuery}
                         onChange={(e) => setChatSearchQuery(e.target.value)}
                       />
+                      {participantFilter !== 'all' && participantFilter !== 'player' && (
+                        <button
+                          type="button"
+                          className="btn-xs active"
+                          onClick={() => startDirectChatWith(participantFilter)}
+                        >
+                          💬 Chat {villagerNameById.get(participantFilter)}
+                        </button>
+                      )}
                       {chatSearchQuery && (
                         <button
                           type="button"
@@ -1260,22 +1345,6 @@ export function App() {
                           onClick={() => setParticipantFilter(v.id)}
                         >
                           {v.name}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="inbox-section">
-                    <h3>Talk Directly to Someone</h3>
-                    <div className="filter-pills">
-                      {villagers.map((v) => (
-                        <button
-                          key={`start-${v.id}`}
-                          type="button"
-                          className="btn-xs"
-                          onClick={() => startDirectChatWith(v.id)}
-                        >
-                          💬 {v.name}
                         </button>
                       ))}
                     </div>
@@ -1340,7 +1409,7 @@ export function App() {
             </section>
           )}
 
-          {/* TAB 2: VILLAGER PROFILE & SCHEDULE INSPECTOR */}
+          {/* TAB 2: DECLUTTERED VILLAGER PROFILE, 2-TIER OBJECTIVES & SUB-TABS */}
           {activeTab === 'inspector' && (
             <>
               <div className="roster-strip">
@@ -1350,7 +1419,10 @@ export function App() {
                     className={v.id === state.selectedVillagerId ? 'chip selected' : 'chip'}
                     style={{ borderColor: v.accentColor }}
                     aria-pressed={v.id === state.selectedVillagerId}
-                    onClick={() => dispatch({ type: 'SELECT_VILLAGER', villagerId: v.id })}
+                    onClick={() => {
+                      dispatch({ type: 'SELECT_VILLAGER', villagerId: v.id });
+                      setShowAllMemories(false);
+                    }}
                   >
                     {v.name}
                   </button>
@@ -1364,13 +1436,14 @@ export function App() {
                       {selectedVillager.name} <span className="role">({selectedVillager.role})</span>
                     </h2>
                     <div className="row-gap-tight">
+                      <span className="gold-pill-sm">💰 {selectedVillager.gold ?? 80}g</span>
                       <span className="mood">{selectedVillager.mood}</span>
                       <button
                         type="button"
                         className="btn-xs active"
                         onClick={() => startDirectChatWith(selectedVillager.id)}
                       >
-                        💬 Focus Chat
+                        💬 Chat
                       </button>
                     </div>
                   </div>
@@ -1378,7 +1451,6 @@ export function App() {
                     <strong>Now:</strong> {selectedVillager.activityLabel} (
                     {zoneNameById.get(selectedVillager.currentZone) ?? selectedVillager.currentZone})
                   </p>
-                  <p className="bio">{selectedVillager.personality}</p>
 
                   {selectedVillager.needs && (
                     <div className="needs-grid">
@@ -1402,268 +1474,623 @@ export function App() {
                     </div>
                   )}
 
-                  <div className="gift-row">
-                    <select
-                      aria-label="Select gift item"
-                      value={selectedGiftItem}
-                      onChange={(e) => setSelectedGiftItem(e.target.value)}
-                    >
-                      {itemCatalog.map((item) => (
-                        <option key={item.itemId} value={item.itemId}>
-                          {item.icon} {item.name} ({playerInv[item.itemId] ?? 0})
-                        </option>
-                      ))}
-                    </select>
+                  {/* 2-Tier Interests & Personal Objectives (CORE + EMERGENT) */}
+                  {(selectedVillager.wants?.length ?? 0) > 0 && (
+                    <div className="wants-box">
+                      <h3>🎯 Objectives (Core &amp; Emergent)</h3>
+                      <div className="stack-list">
+                        {selectedVillager.wants!.slice(0, 4).map((w) => (
+                          <div key={w.wantId} className="want-item">
+                            <div className="row-between">
+                              <span>
+                                <span
+                                  className={
+                                    w.tier === 'CORE' ? 'tier-tag core' : 'tier-tag emergent'
+                                  }
+                                >
+                                  {w.tier}
+                                </span>{' '}
+                                {w.title}
+                              </span>
+                              <span
+                                className={
+                                  w.status === 'FRUSTRATED'
+                                    ? 'belief-tag debunked'
+                                    : w.status === 'SATISFIED'
+                                      ? 'belief-tag verified'
+                                      : 'mood'
+                                }
+                              >
+                                {w.satisfaction}%
+                              </span>
+                            </div>
+                            <div className="bar-track">
+                              <div className="bar-fill" style={{ width: `${w.satisfaction}%` }} />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Clean Sub-Tab Switcher to eliminate vertical clutter */}
+                  <div className="subtab-strip">
                     <button
                       type="button"
-                      className="btn"
-                      disabled={(playerInv[selectedGiftItem] ?? 0) <= 0}
-                      onClick={() => void giveGift()}
+                      className={villagerSubTab === 'plan' ? 'btn-xs active' : 'btn-xs'}
+                      onClick={() => setVillagerSubTab('plan')}
                     >
-                      🎁 Give Gift
+                      📅 Plan &amp; Stock
+                    </button>
+                    <button
+                      type="button"
+                      className={villagerSubTab === 'bonds' ? 'btn-xs active' : 'btn-xs'}
+                      onClick={() => setVillagerSubTab('bonds')}
+                    >
+                      🤝 Bonds &amp; Gift
+                    </button>
+                    <button
+                      type="button"
+                      className={villagerSubTab === 'mind' ? 'btn-xs active' : 'btn-xs'}
+                      onClick={() => setVillagerSubTab('mind')}
+                    >
+                      🧠 Mind
                     </button>
                   </div>
 
-                  {chatFeedbackById[selectedVillager.id] && (
-                    <p
-                      className={
-                        chatFeedbackById[selectedVillager.id]?.tone === 'info'
-                          ? 'chat-feedback info'
-                          : 'chat-feedback'
-                      }
-                      role="status"
-                    >
-                      {chatFeedbackById[selectedVillager.id]?.text}
-                    </p>
+                  {villagerSubTab === 'plan' && (
+                    <>
+                      {selectedVillager.inventory &&
+                        Object.keys(selectedVillager.inventory).length > 0 && (
+                          <div className="inv-chips">
+                            {Object.entries(selectedVillager.inventory).map(([iid, qty]) => {
+                              const spec = itemNameById.get(iid);
+                              return (
+                                <span key={iid} className="sched-item">
+                                  {spec?.icon ?? '📦'} {spec?.name ?? iid} ×{qty}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
+                      {selectedVillager.schedule.length > 0 && (
+                        <div className="schedule-strip">
+                          <h3>Daily Schedule</h3>
+                          <ul>
+                            {selectedVillager.schedule.map((block) => {
+                              const isActive =
+                                currentMinute >= block.startMinute &&
+                                currentMinute < block.endMinute;
+                              const itemClass = [
+                                'sched-item',
+                                isActive ? 'active' : '',
+                                block.isAdapted ? 'adapted' : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' ');
+                              return (
+                                <li
+                                  key={`${block.startMinute}-${block.endMinute}-${block.zoneId}`}
+                                  className={itemClass}
+                                  title={block.reason ?? block.description}
+                                >
+                                  <span className="mem-meta">
+                                    {formatGameClock(block.startMinute)}–
+                                    {formatGameClock(block.endMinute)}
+                                  </span>{' '}
+                                  <span>{zoneNameById.get(block.zoneId) ?? block.zoneId}</span>
+                                  {block.isAdapted && <span className="adapted-tag">Adapted</span>}
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </div>
+                      )}
+                    </>
                   )}
 
-                  {selectedRelationships.length > 0 && (
-                    <div className="schedule-strip">
-                      <h3>Relationships</h3>
-                      <ul>
-                        {selectedRelationships.slice(0, 6).map((r) => {
-                          const otherId =
-                            r.sourceId === selectedVillager.id ? r.targetId : r.sourceId;
-                          return (
-                            <li
-                              key={`${r.sourceId}-${r.targetId}`}
-                              className="sched-item"
-                              title={r.lastGossip ?? ''}
+                  {villagerSubTab === 'bonds' && (
+                    <>
+                      <div className="gift-row">
+                        <select
+                          aria-label="Select gift item"
+                          value={selectedGiftItem}
+                          onChange={(e) => setSelectedGiftItem(e.target.value)}
+                        >
+                          {itemCatalog.map((item) => (
+                            <option key={item.itemId} value={item.itemId}>
+                              {item.icon} {item.name} ({playerInv[item.itemId] ?? 0})
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={(playerInv[selectedGiftItem] ?? 0) <= 0}
+                          onClick={() => void giveGift()}
+                        >
+                          🎁 Gift
+                        </button>
+                      </div>
+                      {chatFeedbackById[selectedVillager.id] && (
+                        <p
+                          className={
+                            chatFeedbackById[selectedVillager.id]?.tone === 'info'
+                              ? 'chat-feedback info'
+                              : 'chat-feedback'
+                          }
+                          role="status"
+                        >
+                          {chatFeedbackById[selectedVillager.id]?.text}
+                        </p>
+                      )}
+                      {selectedRelationships.length > 0 && (
+                        <div className="schedule-strip">
+                          <h3>Relationships</h3>
+                          <ul>
+                            {selectedRelationships.slice(0, 6).map((r) => {
+                              const otherId =
+                                r.sourceId === selectedVillager.id ? r.targetId : r.sourceId;
+                              return (
+                                <li
+                                  key={`${r.sourceId}-${r.targetId}`}
+                                  className={
+                                    r.label === 'Rival' ? 'sched-item rival' : 'sched-item'
+                                  }
+                                  title={r.lastGossip ?? ''}
+                                >
+                                  <strong>{villagerNameById.get(otherId) ?? otherId}</strong> •{' '}
+                                  {r.label} (aff {r.affinity} / trust {r.trust})
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {villagerSubTab === 'mind' && (
+                    <>
+                      {(selectedVillager.coreInterests?.length ?? 0) > 0 && (
+                        <div className="schedule-strip">
+                          <h3>Core Interests</h3>
+                          <ul>
+                            {selectedVillager.coreInterests!.map((ci, i) => (
+                              <li key={i} className="sched-item">
+                                {ci}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {(selectedVillager.beliefs?.length ?? 0) > 0 && (
+                        <div className="schedule-strip">
+                          <h3>Fresh Beliefs &amp; Rumors</h3>
+                          <ul>
+                            {selectedVillager.beliefs!.slice(-3).map((b) => (
+                              <li key={b.beliefId} className="sched-item">
+                                <span
+                                  className={
+                                    b.debunked
+                                      ? 'belief-tag debunked'
+                                      : b.verified
+                                        ? 'belief-tag verified'
+                                        : 'belief-tag rumor'
+                                  }
+                                >
+                                  {b.debunked ? 'Debunked' : b.verified ? 'Verified' : 'Rumor'}
+                                </span>{' '}
+                                {b.claim}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      <div className="memories">
+                        <div className="row-between">
+                          <h3>Memory Highlights</h3>
+                          {memories.length > 3 && (
+                            <button
+                              type="button"
+                              className="btn-link"
+                              onClick={() => setShowAllMemories((prev) => !prev)}
                             >
-                              <strong>{villagerNameById.get(otherId) ?? otherId}</strong> •{' '}
-                              {r.label} ({r.affinity})
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </div>
+                              {showAllMemories ? 'Show less' : `Show all (${memories.length})`}
+                            </button>
+                          )}
+                        </div>
+                        {memories.length === 0 ? (
+                          <p className="muted">No episodic memories recorded yet.</p>
+                        ) : (
+                          <ul>
+                            {(showAllMemories ? memories : memories.slice(0, 3)).map((m) => (
+                              <li key={m.memoryId}>
+                                <span className="mem-meta">D{m.gameDay}</span> {m.summary}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </>
                   )}
-
-                  {(selectedVillager.beliefs?.length ?? 0) > 0 && (
-                    <div className="schedule-strip">
-                      <h3>Beliefs &amp; Fact-Checked Rumors</h3>
-                      <ul>
-                        {selectedVillager.beliefs!.slice(-5).map((b) => (
-                          <li key={b.beliefId} className="sched-item">
-                            <span
-                              className={
-                                b.debunked
-                                  ? 'belief-tag debunked'
-                                  : b.verified
-                                    ? 'belief-tag verified'
-                                    : 'belief-tag rumor'
-                              }
-                            >
-                              {b.debunked ? 'Debunked' : b.verified ? 'Verified' : 'Rumor'}
-                            </span>{' '}
-                            {b.claim}{' '}
-                            <span className="muted">
-                              (src: {villagerNameById.get(b.source) ?? b.source})
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-
-                  {selectedVillager.schedule.length > 0 && (
-                    <div className="schedule-strip">
-                      <h3>Daily Schedule</h3>
-                      <ul>
-                        {selectedVillager.schedule.map((block) => {
-                          const isActive =
-                            currentMinute >= block.startMinute && currentMinute < block.endMinute;
-                          const itemClass = [
-                            'sched-item',
-                            isActive ? 'active' : '',
-                            block.isAdapted ? 'adapted' : '',
-                          ]
-                            .filter(Boolean)
-                            .join(' ');
-                          return (
-                            <li
-                              key={`${block.startMinute}-${block.endMinute}-${block.zoneId}`}
-                              className={itemClass}
-                              title={block.reason ?? block.description}
-                            >
-                              <span className="mem-meta">
-                                {formatGameClock(block.startMinute)}–{formatGameClock(block.endMinute)}
-                              </span>{' '}
-                              <span>{zoneNameById.get(block.zoneId) ?? block.zoneId}</span>
-                              {block.isAdapted && <span className="adapted-tag">Adapted</span>}
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </div>
-                  )}
-
-                  <div className="memories">
-                    <h3>Recent Memories</h3>
-                    {memories.length === 0 ? (
-                      <p className="muted">No episodic memories recorded yet.</p>
-                    ) : (
-                      <ul>
-                        {memories.map((m) => (
-                          <li key={m.memoryId}>
-                            <span className="mem-meta">D{m.gameDay}</span> {m.summary}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
                 </section>
               )}
             </>
           )}
 
-          {/* TAB 3: VILLAGE, QUESTS, WEATHER & BULLETIN */}
+          {/* TAB 3: ORGANIZED VILLAGE HUB (MARKET | CONFLICTS | QUESTS | DIRECTOR) */}
           {activeTab === 'village' && (
             <section className="inspector-card scrollable-card">
-              <h3>
-                Your Inventory ({zoneNameById.get(state.snapshot?.playerAvatar?.currentZone ?? 'town_square')})
-              </h3>
-              <div className="inv-chips">
-                {Object.entries(playerInv).length === 0 ? (
-                  <span className="muted">Inventory empty</span>
-                ) : (
-                  Object.entries(playerInv).map(([id, qty]) => {
-                    const spec = itemNameById.get(id);
-                    return (
-                      <span key={id} className="sched-item">
-                        {spec?.icon ?? '📦'} {spec?.name ?? id} ×{qty}
-                      </span>
-                    );
-                  })
-                )}
-              </div>
-
-              <h3 className="section-gap">Village Quests</h3>
-              <div className="stack-list">
-                {(state.snapshot?.quests ?? []).map((q) => (
-                  <div key={q.questId} className="turn">
-                    <div className="row-between">
-                      <strong>{q.title}</strong>
-                      <span className="mood">{q.status}</span>
-                    </div>
-                    <p>{q.description}</p>
-                    <div className="row-gap">
-                      {q.status === 'OPEN' && (
-                        <button className="btn primary" onClick={() => void questAction(q.questId, 'accept')}>
-                          Accept
-                        </button>
-                      )}
-                      {q.status === 'ACTIVE' && (
-                        <button className="btn primary" onClick={() => void questAction(q.questId, 'complete')}>
-                          Deliver ({itemNameById.get(q.requiredItemId)?.name ?? q.requiredItemId})
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <h3 className="section-gap">Director: Weather &amp; World Events</h3>
-              {sleepingVillagers.length > 0 && (
-                <div className="sleep-warning-banner" role="note">
-                  🌙 <strong>{sleepingVillagers.length}/{villagers.length}</strong> villager(s) are
-                  currently sleeping — launching an event immediately will not wake them. Use{' '}
-                  <strong>Schedule 09:00 Morning</strong> to gather everyone when they wake!
-                </div>
-              )}
-              <div className="inv-chips">
-                {(['SUNNY', 'BREEZY', 'RAIN', 'THUNDERSTORM', 'FOG'] as WeatherType[]).map((w) => (
-                  <button
-                    key={w}
-                    className={weather?.condition === w ? 'btn active' : 'btn'}
-                    onClick={() => void handleWeatherChange(w)}
-                  >
-                    {WEATHER_ICON[w]} {w}
-                  </button>
-                ))}
-              </div>
-              <form className="stack-form" onSubmit={(e) => void submitWorldEvent(e)}>
-                <input
-                  type="text"
-                  placeholder="Event title (e.g., Traveling Spice Merchant)"
-                  value={eventTitle}
-                  onChange={(e) => setEventTitle(e.target.value)}
-                />
-                <input
-                  type="text"
-                  placeholder="Event description..."
-                  value={eventDesc}
-                  onChange={(e) => setEventDesc(e.target.value)}
-                />
-                <div className="row-gap">
-                  <select value={eventZone} onChange={(e) => setEventZone(e.target.value as ZoneId)}>
-                    {(state.map?.zones ?? []).map((z) => (
-                      <option key={z.id} value={z.id}>
-                        {z.name}
-                      </option>
-                    ))}
-                  </select>
-                  <button className="btn primary" type="submit">
-                    ✨ Launch Now
-                  </button>
-                  <button
-                    className="btn"
-                    type="button"
-                    title="Schedule this event to start automatically at 09:00 AM"
-                    onClick={(e) => void submitWorldEvent(e, true)}
-                  >
-                    🌅 09:00 Morning
-                  </button>
-                </div>
-              </form>
-
-              <h3 className="section-gap">Village Bulletin Board</h3>
-              <form className="stack-form" onSubmit={(e) => void submitBulletin(e)}>
-                <input
-                  type="text"
-                  placeholder="Notice headline..."
-                  value={bulletinTitle}
-                  onChange={(e) => setBulletinTitle(e.target.value)}
-                />
-                <input
-                  type="text"
-                  placeholder="Message for villagers to read & discuss..."
-                  value={bulletinBody}
-                  onChange={(e) => setBulletinBody(e.target.value)}
-                />
-                <button className="btn primary" type="submit">
-                  📌 Pin Notice
+              <div className="subtab-strip four-cols">
+                <button
+                  type="button"
+                  className={villageSubTab === 'market' ? 'btn-xs active' : 'btn-xs'}
+                  onClick={() => setVillageSubTab('market')}
+                >
+                  💰 Market
                 </button>
-              </form>
-              <div className="stack-list">
-                {[...(state.snapshot?.bulletinBoard ?? [])].reverse().map((p) => (
-                  <div key={p.postId} className="turn">
-                    <strong>{p.title}</strong> <span className="time">by {p.author}</span>
-                    <p>{p.body}</p>
-                    <span className="muted">Read by {p.readBy.length} villager(s)</span>
-                  </div>
-                ))}
+                <button
+                  type="button"
+                  className={villageSubTab === 'conflicts' ? 'btn-xs active' : 'btn-xs'}
+                  onClick={() => setVillageSubTab('conflicts')}
+                >
+                  ⚖️ Conflicts ({activeConflictCount})
+                </button>
+                <button
+                  type="button"
+                  className={villageSubTab === 'quests' ? 'btn-xs active' : 'btn-xs'}
+                  onClick={() => setVillageSubTab('quests')}
+                >
+                  📜 Quests
+                </button>
+                <button
+                  type="button"
+                  className={villageSubTab === 'director' ? 'btn-xs active' : 'btn-xs'}
+                  onClick={() => setVillageSubTab('director')}
+                >
+                  🎬 Director
+                </button>
               </div>
+
+              {villageSubTab === 'market' && (
+                <>
+                  <div className="row-between">
+                    <h3>Live Village Market</h3>
+                    <span className="muted">
+                      Vol: {market?.totalVolumeGold ?? 0}g • Idx:{' '}
+                      {(market?.inflationIndex ?? 1).toFixed(2)}×
+                    </span>
+                  </div>
+                  <div className="market-grid">
+                    {itemCatalog.map((item) => {
+                      const q = market?.prices?.[item.itemId];
+                      const trendClass =
+                        q?.trend === 'RISING'
+                          ? 'trend-up'
+                          : q?.trend === 'FALLING'
+                            ? 'trend-down'
+                            : 'muted';
+                      const trendSymbol =
+                        q?.trend === 'RISING' ? '▲' : q?.trend === 'FALLING' ? '▼' : '•';
+                      return (
+                        <div key={item.itemId} className="market-row">
+                          <span>
+                            {item.icon} <strong>{item.name}</strong>
+                          </span>
+                          <span className="row-gap-tight">
+                            <strong>{q?.currentPrice ?? 10}g</strong>
+                            <span className={trendClass}>{trendSymbol}</span>
+                            <span className="muted">sup {q?.villageSupply ?? 0}</span>
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <h3 className="section-gap">Buy / Sell with Villagers (Wallet: {playerGold}g)</h3>
+                  <div className="stack-form">
+                    <div className="row-gap">
+                      <select
+                        aria-label="Trade villager"
+                        value={tradeVillagerId}
+                        onChange={(e) => setTradeVillagerId(e.target.value)}
+                      >
+                        {villagers.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.name} ({v.gold ?? 80}g)
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        aria-label="Trade item"
+                        value={tradeItemId}
+                        onChange={(e) => setTradeItemId(e.target.value)}
+                      >
+                        {itemCatalog.map((item) => (
+                          <option key={item.itemId} value={item.itemId}>
+                            {item.icon} {item.name} ({market?.prices?.[item.itemId]?.currentPrice ?? 10}g)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="row-gap">
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={() => void submitMarketTrade('buy')}
+                      >
+                        🛒 Buy 1
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void submitMarketTrade('sell')}
+                      >
+                        💵 Sell 1 ({playerInv[tradeItemId] ?? 0} owned)
+                      </button>
+                    </div>
+                  </div>
+
+                  <h3 className="section-gap">Recent Trade Ledger</h3>
+                  <div className="stack-list">
+                    {(market?.tradeLedger?.length ?? 0) === 0 ? (
+                      <p className="muted">No coin transactions yet — trades appear here live.</p>
+                    ) : (
+                      [...(market?.tradeLedger ?? [])]
+                        .reverse()
+                        .slice(0, 8)
+                        .map((tx) => (
+                          <div key={tx.txId} className="turn">
+                            <div className="row-between">
+                              <strong>
+                                {villagerNameById.get(tx.buyerId) ?? tx.buyerId} ←{' '}
+                                {villagerNameById.get(tx.sellerId) ?? tx.sellerId}
+                              </strong>
+                              <span className="gold-pill-sm">{tx.totalGold}g</span>
+                            </div>
+                            <span className="muted">
+                              D{tx.day} {formatGameClock(tx.gameMinute)} • {tx.quantity}×{' '}
+                              {itemNameById.get(tx.itemId)?.name ?? tx.itemId} ({tx.kind})
+                            </span>
+                          </div>
+                        ))
+                    )}
+                  </div>
+                </>
+              )}
+
+              {villageSubTab === 'conflicts' && (
+                <>
+                  <h3>Active &amp; Emergent Village Disputes</h3>
+                  <div className="stack-list">
+                    {conflicts.map((c) => (
+                      <div key={c.conflictId} className="turn conflict-card">
+                        <div className="row-between">
+                          <span>
+                            <span
+                              className={
+                                c.scope === 'MAJOR' ? 'tier-tag core' : 'tier-tag emergent'
+                              }
+                            >
+                              {c.scope}
+                            </span>{' '}
+                            <strong>{c.title}</strong>
+                          </span>
+                          <span
+                            className={
+                              c.status === 'ESCALATING'
+                                ? 'belief-tag debunked'
+                                : c.status === 'COMPROMISED' || c.status === 'RESOLVED'
+                                  ? 'belief-tag verified'
+                                  : 'belief-tag rumor'
+                            }
+                          >
+                            {c.status} • {c.tension}%
+                          </span>
+                        </div>
+                        <div className="bar-track">
+                          <div
+                            className={c.tension >= 65 ? 'bar-fill danger' : 'bar-fill'}
+                            style={{ width: `${c.tension}%` }}
+                          />
+                        </div>
+                        <p>{c.description}</p>
+                        <div className="conflict-sides">
+                          <span>
+                            <strong>A ({c.sideALabel}):</strong>{' '}
+                            {c.sideAIds.map((id) => villagerNameById.get(id) ?? id).join(', ') || 'None'}
+                          </span>
+                          <span>
+                            <strong>B ({c.sideBLabel}):</strong>{' '}
+                            {c.sideBIds.map((id) => villagerNameById.get(id) ?? id).join(', ') || 'None'}
+                          </span>
+                        </div>
+                        {c.resolutionNote && <p className="muted">Note: {c.resolutionNote}</p>}
+                        {c.status !== 'RESOLVED' && (
+                          <div className="stack-form">
+                            <input
+                              type="text"
+                              placeholder="Propose compromise or reason..."
+                              value={mediationNotes[c.conflictId] ?? ''}
+                              onChange={(e) =>
+                                setMediationNotes((prev) => ({
+                                  ...prev,
+                                  [c.conflictId]: e.target.value,
+                                }))
+                              }
+                            />
+                            <div className="row-gap">
+                              <button
+                                type="button"
+                                className="btn primary"
+                                onClick={() => void mediateConflict(c.conflictId, 'compromise')}
+                              >
+                                🤝 Mediate
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-xs"
+                                onClick={() => void mediateConflict(c.conflictId, 'side_a')}
+                              >
+                                Back A
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-xs"
+                                onClick={() => void mediateConflict(c.conflictId, 'side_b')}
+                              >
+                                Back B
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {villageSubTab === 'quests' && (
+                <>
+                  <h3>
+                    Your Bag ({playerGold}g •{' '}
+                    {zoneNameById.get(state.snapshot?.playerAvatar?.currentZone ?? 'town_square')})
+                  </h3>
+                  <div className="inv-chips">
+                    {Object.entries(playerInv).length === 0 ? (
+                      <span className="muted">Inventory empty</span>
+                    ) : (
+                      Object.entries(playerInv).map(([id, qty]) => {
+                        const spec = itemNameById.get(id);
+                        return (
+                          <span key={id} className="sched-item">
+                            {spec?.icon ?? '📦'} {spec?.name ?? id} ×{qty}
+                          </span>
+                        );
+                      })
+                    )}
+                  </div>
+                  <h3 className="section-gap">Village Quests</h3>
+                  <div className="stack-list">
+                    {(state.snapshot?.quests ?? []).map((q) => (
+                      <div key={q.questId} className="turn">
+                        <div className="row-between">
+                          <strong>{q.title}</strong>
+                          <span className="mood">{q.status}</span>
+                        </div>
+                        <p>{q.description}</p>
+                        <div className="row-gap">
+                          {q.status === 'OPEN' && (
+                            <button
+                              className="btn primary"
+                              onClick={() => void questAction(q.questId, 'accept')}
+                            >
+                              Accept
+                            </button>
+                          )}
+                          {q.status === 'ACTIVE' && (
+                            <button
+                              className="btn primary"
+                              onClick={() => void questAction(q.questId, 'complete')}
+                            >
+                              Deliver ({itemNameById.get(q.requiredItemId)?.name ?? q.requiredItemId})
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {villageSubTab === 'director' && (
+                <>
+                  <h3>Director: Weather &amp; World Events</h3>
+                  {sleepingVillagers.length > 0 && (
+                    <div className="sleep-warning-banner" role="note">
+                      🌙 <strong>{sleepingVillagers.length}/{villagers.length}</strong> villager(s)
+                      are currently sleeping — use <strong>09:00 Morning</strong> to gather everyone
+                      when they wake!
+                    </div>
+                  )}
+                  <div className="inv-chips">
+                    {(['SUNNY', 'BREEZY', 'RAIN', 'THUNDERSTORM', 'FOG'] as WeatherType[]).map((w) => (
+                      <button
+                        key={w}
+                        className={weather?.condition === w ? 'btn active' : 'btn'}
+                        onClick={() => void handleWeatherChange(w)}
+                      >
+                        {WEATHER_ICON[w]} {w}
+                      </button>
+                    ))}
+                  </div>
+                  <form className="stack-form" onSubmit={(e) => void submitWorldEvent(e)}>
+                    <input
+                      type="text"
+                      placeholder="Event title (e.g., Traveling Spice Merchant)"
+                      value={eventTitle}
+                      onChange={(e) => setEventTitle(e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      placeholder="Event description..."
+                      value={eventDesc}
+                      onChange={(e) => setEventDesc(e.target.value)}
+                    />
+                    <div className="row-gap">
+                      <select
+                        value={eventZone}
+                        onChange={(e) => setEventZone(e.target.value as ZoneId)}
+                      >
+                        {(state.map?.zones ?? []).map((z) => (
+                          <option key={z.id} value={z.id}>
+                            {z.name}
+                          </option>
+                        ))}
+                      </select>
+                      <button className="btn primary" type="submit">
+                        ✨ Launch Now
+                      </button>
+                      <button
+                        className="btn"
+                        type="button"
+                        onClick={(e) => void submitWorldEvent(e, true)}
+                      >
+                        🌅 09:00 Morning
+                      </button>
+                    </div>
+                  </form>
+
+                  <h3 className="section-gap">Village Bulletin Board</h3>
+                  <form className="stack-form" onSubmit={(e) => void submitBulletin(e)}>
+                    <input
+                      type="text"
+                      placeholder="Notice headline..."
+                      value={bulletinTitle}
+                      onChange={(e) => setBulletinTitle(e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      placeholder="Message for villagers to read & discuss..."
+                      value={bulletinBody}
+                      onChange={(e) => setBulletinBody(e.target.value)}
+                    />
+                    <button className="btn primary" type="submit">
+                      📌 Pin Notice
+                    </button>
+                  </form>
+                  <div className="stack-list">
+                    {[...(state.snapshot?.bulletinBoard ?? [])].reverse().map((p) => (
+                      <div key={p.postId} className="turn">
+                        <strong>{p.title}</strong> <span className="time">by {p.author}</span>
+                        <p>{p.body}</p>
+                        <span className="muted">Read by {p.readBy.length} villager(s)</span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
             </section>
           )}
 

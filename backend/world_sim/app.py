@@ -31,9 +31,11 @@ from world_sim.models import (
     AgentObservation,
     BulletinPost,
     BulletinPostRequest,
+    ConflictMediateRequest,
     ControlRequest,
     GiftRequest,
     GiftResponse,
+    MarketTradeRequest,
     PlayerAvatarState,
     PlayerChatRequest,
     PlayerChatResponse,
@@ -310,6 +312,106 @@ def create_app(
     ) -> dict[str, Any]:
         snap = _resolve_sim(request).get_snapshot()
         return {"editions": [c.model_dump(mode="json", by_alias=True) for c in snap.chronicle]}
+
+    @app.get("/api/v1/world/market", tags=["Economy"])
+    async def get_world_market(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        snap = _resolve_sim(request).get_snapshot()
+        return {
+            "market": snap.market.model_dump(mode="json", by_alias=True),
+            "playerGold": snap.player_avatar.gold,
+            "playerInventory": dict(snap.player_avatar.inventory),
+            "villagerWallets": {v.id: {"gold": v.gold, "inventory": dict(v.inventory)} for v in snap.villagers},
+        }
+
+    @app.post("/api/v1/world/market/buy", tags=["Economy"])
+    async def buy_from_market(
+        request: Request,
+        body: MarketTradeRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        target = _resolve_sim(request)
+        try:
+            res = await target.buy_from_villager_async(
+                villager_id=body.villager_id,
+                item_id=body.item_id,
+                quantity=body.quantity,
+                note=body.note,
+                caller_email=caller,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except GuardrailBlockedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
+            )
+        await _broadcast_event({"type": "market_trade", "trade": res["transaction"]}, target_sim=target)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=res)
+
+    @app.post("/api/v1/world/market/sell", tags=["Economy"])
+    async def sell_to_market(
+        request: Request,
+        body: MarketTradeRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        target = _resolve_sim(request)
+        try:
+            res = await target.sell_to_villager_async(
+                villager_id=body.villager_id,
+                item_id=body.item_id,
+                quantity=body.quantity,
+                note=body.note,
+                caller_email=caller,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except GuardrailBlockedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
+            )
+        await _broadcast_event({"type": "market_trade", "trade": res["transaction"]}, target_sim=target)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=res)
+
+    @app.get("/api/v1/world/conflicts", tags=["Social"])
+    async def get_world_conflicts(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        snap = _resolve_sim(request).get_snapshot()
+        return {"conflicts": [c.model_dump(mode="json", by_alias=True) for c in snap.conflicts]}
+
+    @app.post("/api/v1/world/conflicts/{conflict_id}/mediate", tags=["Social"])
+    async def mediate_world_conflict(
+        request: Request,
+        conflict_id: str,
+        body: ConflictMediateRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        target = _resolve_sim(request)
+        try:
+            res = await target.mediate_conflict_async(
+                conflict_id=conflict_id,
+                stance=body.stance,
+                note=body.note,
+                caller_email=caller,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except GuardrailBlockedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
+            )
+        await _broadcast_event({"type": "conflict_update", "detail": res}, target_sim=target)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=res)
 
     @app.get("/api/v1/world/bulletin", tags=["World"])
     async def get_world_bulletin(
@@ -717,6 +819,36 @@ def create_app(
                 )
                 data = gresp.model_dump(mode="json", by_alias=True)
                 summary = f"Gifted {greq.item_id} to {vid} (affinity={gresp.affinity})"
+            elif action == "buy":
+                treq = MarketTradeRequest.model_validate(p)
+                data = await target.buy_from_villager_async(
+                    villager_id=treq.villager_id,
+                    item_id=treq.item_id,
+                    quantity=treq.quantity,
+                    note=treq.note,
+                    caller_email=caller,
+                )
+                summary = f"Bought {treq.quantity}x {treq.item_id} from {treq.villager_id}"
+            elif action == "sell":
+                treq = MarketTradeRequest.model_validate(p)
+                data = await target.sell_to_villager_async(
+                    villager_id=treq.villager_id,
+                    item_id=treq.item_id,
+                    quantity=treq.quantity,
+                    note=treq.note,
+                    caller_email=caller,
+                )
+                summary = f"Sold {treq.quantity}x {treq.item_id} to {treq.villager_id}"
+            elif action == "mediate_conflict":
+                cid = str(p.get("conflictId") or p.get("conflict_id") or "")
+                mreq_c = ConflictMediateRequest.model_validate(p)
+                data = await target.mediate_conflict_async(
+                    conflict_id=cid,
+                    stance=mreq_c.stance,
+                    note=mreq_c.note,
+                    caller_email=caller,
+                )
+                summary = f"Mediated {cid} ({mreq_c.stance}, tension={data['tension']})"
             elif action == "post_bulletin":
                 breq = BulletinPostRequest.model_validate(p)
                 post = await target.post_bulletin_async(

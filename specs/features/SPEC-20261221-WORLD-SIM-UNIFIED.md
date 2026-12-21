@@ -7,7 +7,7 @@ lifecycle_status: ACTIVE
 owner_id: team-world-sim
 owner_email: pantana@google.com
 policy_source: LOCAL_FALLBACK_DEGRADED
-as_of_timestamp: "2026-12-21T09:38:00Z"
+as_of_timestamp: "2026-12-21T12:12:00Z"
 gate_1_proposal_id: GATE1-SPEC-20261215-WORLD-SIM-HARDENING
 services:
   - svc-world-sim-gateway
@@ -85,6 +85,46 @@ apis:
     is_public: false
     latency_budget_ms: 100
     criticality: HIGH
+  - id: api-world-sim-market
+    service_id: svc-world-sim-gateway
+    method: GET
+    path: /api/v1/world/market
+    version: v1
+    is_public: false
+    latency_budget_ms: 150
+    criticality: MEDIUM
+  - id: api-world-sim-market-buy
+    service_id: svc-world-sim-gateway
+    method: POST
+    path: /api/v1/world/market/buy
+    version: v1
+    is_public: false
+    latency_budget_ms: 250
+    criticality: MEDIUM
+  - id: api-world-sim-market-sell
+    service_id: svc-world-sim-gateway
+    method: POST
+    path: /api/v1/world/market/sell
+    version: v1
+    is_public: false
+    latency_budget_ms: 250
+    criticality: MEDIUM
+  - id: api-world-sim-conflicts
+    service_id: svc-world-sim-gateway
+    method: GET
+    path: /api/v1/world/conflicts
+    version: v1
+    is_public: false
+    latency_budget_ms: 150
+    criticality: MEDIUM
+  - id: api-world-sim-conflicts-mediate
+    service_id: svc-world-sim-gateway
+    method: POST
+    path: /api/v1/world/conflicts/{conflict_id}/mediate
+    version: v1
+    is_public: false
+    latency_budget_ms: 300
+    criticality: MEDIUM
   - id: api-world-sim-agent-invoke
     service_id: svc-world-sim-village-agent
     method: POST
@@ -133,10 +173,10 @@ requirements:
 | :--- | :--- |
 | **Spec ID** | `SPEC-20261221-WORLD-SIM-UNIFIED` |
 | **Workload Type** | `Hybrid` |
-| **Status** | `Active (Consolidated v1.0–v2.0 Live + v2.1 Realism & Economy + v1.3 Hardening Roadmap)` |
+| **Status** | `Active (Consolidated v1.0–v2.1 Live + v2.2 Market Economy, Conflicts & Balance + v1.3 Hardening Roadmap)` |
 | **Author** | `Pantana (team-world-sim)` |
 | **Date** | `2026-12-21` |
-| **Version** | `2.1` |
+| **Version** | `2.2` |
 | **Consolidates & Supersedes** | `SPEC-20261207-VILLAGE-SIM`, `SPEC-20261209-GAMEPLAY-UX-FIXES`, `SPEC-20261209-DYNAMIC-ROUTINES`, `SPEC-20261215-WAF-SAIF-HARDENING` |
 | **Discovery Reference** | `N/A` |
 | **Baseline Reference** | `specs/baseline/world-sim-baseline.md` (`BASELINE-20261221-WORLD-SIM`) |
@@ -170,7 +210,8 @@ requirements:
 | **Cloud Run & IAP Production Reliability** | Pattern 1B Direct Cloud Run IAP with cached ES256 `PyJWKClient` JWT verification, startup stale-conversation cleanup, `SIGTERM` graceful snapshot flush, 3-state `CircuitBreaker` + fast-fail `CognitiveConfigError`, and transparent `503 UPSTREAM_UNAVAILABLE_DEGRADED` + WS broadcast | **Live (`v1.1`–`v1.2`)** | `backend/world_sim/security.py`, `app.py`, `agents/village_agent/agent.py`, `terraform/` |
 | **WAF/SAIF Hardening Pack (`v1.3`)** | OpenTelemetry `traceparent` + DLP-safe JSON Cloud Logging (`telemetry.py`), pluggable `VillageAgentRuntime` adapter + `ExecutionBudget` (`max_llm_calls=6`) + `CanonicalIntent.OTHERS`, Unicode NFKC/MEV & `<untrusted_content>` stripping, split `single_turn`/`multi_turn` evals (`safety_v3 <= 0.05`), and Terraform Monitoring SLOs + DLP templates + Firestore TTL IaC | **Planned (`v1.3`)** | Tracked in §9 |
 | **Living Willowbrook & Agent-Playable API (`v2.0`)** | 1. **Relationships, Gossip & Morning Chronicle** (`affinity/trust`, multi-hop rumor sharing, daily newspaper)<br>2. **Dynamic Weather & Village Events** (`SUNNY/BREEZY/RAIN/THUNDERSTORM/FOG`, Phaser particles, indoor shelter rerouting, festivals)<br>3. **Village Bulletin Board & Director Event Injector** (SAIF-guarded notices & live world-event injection)<br>4. **Living Economy, Trade Goods, Gifts & Emergent Mini-Quests** (goods inventory, gift reactions, errands)<br>5. **Playable Visitor Avatar** (WASD/click movement, proximity interaction, Town Square bell)<br>6. **Needs/Energy System & Expressive Pixel-Art Polish** (`energy/hunger/social/inspiration`, night lanterns, Follow Cam, procedural Web Audio)<br>7. **Full UI-as-API & External AI Agent Play/Test/Feedback API** (`GET /api/v1/agent/observation` with legal `affordances[]`, full UI parity REST/SSE/WS endpoints, `POST /api/v1/agent/feedback` for bug reports & feature suggestions, OpenAPI 3.1 + `docs/AGENT_PLAYABLE_API.md`) | **Live (`v2.0`)** | `living_world.py`, `models.py`, `engine.py`, `app.py`, `soundscape.ts`, `VillageScene.ts`, `App.tsx`, `docs/AGENT_PLAYABLE_API.md` |
-| **Realism, Economy, Social Depth & Agent Ergonomics (`v2.1`)** | 1. **P0 Live World Context & Anti-Repetition** (inject weather, active events, bulletin/gossip, needs, beliefs, pairwise relationships & freshness hooks into Gemini 4)<br>2. **P0 Needs & Hunger Balance + Sliver-Free Weather Shelter** (sleep hunger floor `>= 45`, `+12` meal restore, `180m` detour cooldown, slowed energy drain)<br>3. **P1 Dynamic Attitude, Rumor Fact-Checking & Villager-Initiated Events** (bounded `affinityDelta`/`trustDelta`, `VillagerBelief` verification/debunking, capped `<= 1/day` villager `EventProposal`, optional `DIRECTOR_ALLOWED_EMAILS` RBAC, polished Chronicle)<br>4. **Social Depth** (3–4 villager group roundtables during festivals/events/bell gatherings + guaranteed midnight `coreMemories` consolidation)<br>5. **Tangible Economy & Avatar Presence** (real `WORKING` production + NPC-to-NPC trading, `villagerDistances` Manhattan map in `/agent/observation`, UI auto-walk to chat, sleep-aware Director UX + `09:00` scheduled events)<br>6. **UI & Agent Ergonomics** ("Why Did They Say That?" Memory/Belief Peek drawer in `💬 Chats`, chat keyword search + unread pulse badge, `GET /api/v1/agent/history`, isolated sandbox `world_id`) | **Implemented (`v2.1` on `feat/gameplay-realism-and-hardening`)** | `models.py`, `living_world.py`, `engine.py`, `agents/village_agent/agent.py`, `security.py`, `app.py`, `frontend/src/` |
+| **Realism, Economy, Social Depth & Agent Ergonomics (`v2.1`)** | 1. **P0 Live World Context & Anti-Repetition** (inject weather, active events, bulletin/gossip, needs, beliefs, pairwise relationships & freshness hooks into Gemini 4)<br>2. **P0 Needs & Hunger Balance + Sliver-Free Weather Shelter** (sleep hunger floor `>= 45`, `+12` meal restore, `180m` detour cooldown, slowed energy drain)<br>3. **P1 Dynamic Attitude, Rumor Fact-Checking & Villager-Initiated Events** (bounded `affinityDelta`/`trustDelta`, `VillagerBelief` verification/debunking, capped `<= 1/day` villager `EventProposal`, optional `DIRECTOR_ALLOWED_EMAILS` RBAC, polished Chronicle)<br>4. **Social Depth** (3–4 villager group roundtables during festivals/events/bell gatherings + guaranteed midnight `coreMemories` consolidation)<br>5. **Tangible Economy & Avatar Presence** (real `WORKING` production + NPC-to-NPC trading, `villagerDistances` Manhattan map in `/agent/observation`, UI auto-walk to chat, sleep-aware Director UX + `09:00` scheduled events)<br>6. **UI & Agent Ergonomics** ("Why Did They Say That?" Memory/Belief Peek drawer in `💬 Chats`, chat keyword search + unread pulse badge, `GET /api/v1/agent/history`, isolated sandbox `world_id`) | **Live (`v2.1` on Non-Prod `world-sim-gateway-nonprod-00005-kxx`)** | `models.py`, `living_world.py`, `engine.py`, `agents/village_agent/agent.py`, `security.py`, `app.py`, `frontend/src/` |
+| **Playtest Bug Fixes, Realistic Needs/Wants, 2-Tier Conflicts & Market Economy (`v2.2`)** | 1. **5 `v2.1` 10-Day Playtest Fixes:** Cloud Run single-writer `max_instances=1` (prevents split-brain), non-recursive fallback `coreMemories`, 2–3 day `VillagerBelief` decay/pruning, Chronicle `day == prev_day` filter + balanced sunny/rainy weather cycle, universal `< 15m` sliver absorption<br>2. **Realistic Needs & 2-Tier Personal Wants (`CORE` + `EMERGENT`):** Circadian energy/hunger/social/inspiration curves (bedtime fatigue `~25–35`, paid meal restoration consuming real food/coins) + persistent `CORE` craft/worldview milestones (auto-graduating `120g→180g→250g`) + dynamic `EMERGENT` objectives triggered by economy events or bounded Gemini 4 `goalUpdate`<br>3. **2-Tier Competing Conflicts & Cooperation (`MAJOR` + `EMERGENT`):** 3 persistent `MAJOR` civic issues (*Town Square Expansion vs. Quiet Park*, *Wild Berry Supply Competition*, *Forge Soot & Iron Pricing*) with `DORMANT↔ACTIVE↔ESCALATING↔COMPROMISED↔RESOLVED` lifecycle + bounded Gemini 4 `EMERGENT` disputes (`<= 1/day`, max `2` active, auto-archived after resolution) + dynamic `stanceShift` & `Tense`/`Rival` tiers + Mediation API<br>4. **Monetary Market Economy (`gold`, `MarketState`, `TradeTransaction`):** Villager & Player coin wallets (`gold >= 0`), dynamic supply/demand pricing (`[0.5×, 2.5×]` base price), real coin-settled NPC trades & paid meals, `GET /api/v1/world/market`, `POST /api/v1/world/market/buy|sell`, `GET /api/v1/world/conflicts`, `POST /api/v1/world/conflicts/{id}/mediate`<br>5. **Decluttered UI Redesign & Inspection Views:** Eliminate duplicate conversation lists & redundant villager chip rows; clean `👤 Villager` card with `Schedule | Bonds | Mind` sub-tabs & concise `3–4` top memories + `CORE`/`EMERGENT` goal bars; organized `🏘️ Village` sub-tabs (`💰 Market | ⚖️ Conflicts | 📜 Quests | 🎬 Director`) | **Implemented (`v2.2` on `feat/gameplay-realism-and-hardening`)** | `models.py`, `living_world.py`, `market_and_conflicts.py`, `schedule_planner.py`, `engine.py`, `agents/village_agent/agent.py`, `app.py`, `terraform/`, `frontend/src/` |
 
 ### 1.2 Scope Definition & Operational / `[AI-Agent Only]` Autonomy Boundaries
 - **In-Scope Automated Capabilities:**
@@ -277,6 +318,12 @@ sequenceDiagram
     - `GET /api/v1/agent/history` (`v2.1`) — Structured telemetry export returning recent dialogue turns, schedule adaptations, world events, relationships, beliefs, and Chronicle editions for 1-click analysis.
     - Isolated sandbox worlds (`v2.1`): Optional `?world_id=<slug>` or `X-World-Id: <slug>` header (strict slug regex `^[a-z0-9][a-z0-9_-]{1,31}$`, capped at max `5` concurrent sandboxes in `local`/`nonprod` to enforce `SAIF-DMS`) allowing external AI QA agents to run clean isolated tests without resetting the shared village.
     - `POST /api/v1/world/events` (`v2.1`) — Adds optional `startMinute` (`0..1439`) & `scheduledDay` (`current` or `next`) so Directors can schedule events for `09:00` morning when villagers are sleeping; optional `DIRECTOR_ALLOWED_EMAILS` env var enables RBAC enforcement on Director endpoints (`events`, `weather`, `control`, `reset`).
+  - **Proposed `v2.2` Market Economy & Competing Conflicts Endpoints (100% OpenAPI 3.1 Documented):**
+    - `GET /api/v1/world/market` — Live dynamic supply/demand market prices (`currentPrice`, `basePrice`, `villageSupply`, `recentDemand`, `priceTrend`), villager & player `gold` wallets, and recent `tradeLedger[]` (last `40` monetary transactions).
+    - `POST /api/v1/world/market/buy` / `POST /api/v1/world/market/sell` — Player/external AI agent buys or sells goods with a villager using `gold` coins (`X-Idempotency-Key` supported, strict conservation `gold >= 0`, `inventory >= 0`, price updates on supply/demand).
+    - `GET /api/v1/world/conflicts` — Active & resolved `VillageConflict[]` issues (e.g., *Town Square Expansion vs. Quiet Park*, *Wild Berry Supply Bidding*, *Forge Soot & Hinge Pricing*), participant stances (`FOR | AGAINST | NEUTRAL`), tension (`0..100`), and resolution history.
+    - `POST /api/v1/world/conflicts/{conflict_id}/mediate` — Player/agent proposes a SAIF-guarded compromise or sides with a party (`stance: "compromise" | "side_a" | "side_b"`, `note`), adjusting conflict tension, moods, and pairwise affinity/trust across involved villagers.
+    - Unified `POST /api/v1/agent/act` extended with `buy`, `sell`, and `mediate_conflict` actions.
     - `POST /api/v1/agent/act` — Unified action dispatch endpoint for external AI agents (`move`, `chat`, `gift`, `post_bulletin`, `inject_event`, `set_weather`, `ring_bell`, `accept_quest`, `complete_quest`, `control`, `reset`) with `X-Idempotency-Key` & SAIF guardrails.
     - `GET /api/v1/agent/stream` — Server-Sent Events (`text/event-stream`, `X-Accel-Buffering: no`) mirroring every WebSocket `world_tick`, `dialogue_turn`, `weather_change`, `bulletin_post`, and `quest_update` for HTTP-native AI agents.
     - `POST /api/v1/player/move`, `POST /api/v1/player/ring-bell` — Playable visitor avatar A* movement & Town Square bell gathering.
@@ -408,24 +455,46 @@ sequenceDiagram
 ### Completed Release `v2.0` ("Living Willowbrook & Agent-Playable API" — Live on Non-Prod `world-sim-np-202612`)
 - Delivered full `v2.0` living-world mechanics, playable visitor avatar, procedural Web Audio, Full UI-as-API (`observation`, `act`, `stream`, `feedback`), and redesigned **Conversation Spotlight & `💬 Chats` Focus Hub** (`80` Python Unit/PBT + `17` Frontend Vitest/`fast-check` PBT + `6/6` Evals passing).
 
-### Implemented Release `v2.1` ("Realism, Economy, Social Depth & Agent Ergonomics" — Branch `feat/gameplay-realism-and-hardening`, `GATE_2A_PRE_CODE` Approved)
-- **Step 2.1-1 (P0/P1 Domain Models, Needs Balance, Weather Slivers, Economy & Chronicle Polish — `models.py`, `living_world.py`):**
-  - **Implementation:** Add `VillagerBelief`, `EventProposal`, `WorldContextBrief`, `AgentHistoryPayload`, `villagerDistances` on `AgentObservation`, `affinityDelta`/`trustDelta`/`proposedEvent`/`beliefUpdate` on `ConversationReaction` & `NpcConversationOutcome`, optional `startMinute` on `WorldEventRequest`, `beliefs` & `lastHungerDetourMinute` on `VillagerState`, and `dayWeatherCounts` tracking. Fix `tick_villager_needs` (`SLEEPING` hunger floor `>= 45`, `EATING` `+12` restore, slowed daytime energy drain), add `180m` hunger-detour cooldown in `maybe_apply_need_detour`, eliminate `< 15m` slivers in `apply_weather_shelter`, add bounded `WORKING` production (`<= 8` per item) + deterministic NPC-to-NPC trading, and polish `build_chronicle_edition` (dominant daytime weather, friendly display names, singular/plural grammar).
-  - **Unit Tests (`tests/unit/test_v21_realism_and_economy.py`):** Verify overnight sleep hunger never drops below `45`, single meal restores hunger cleanly, `180m` cooldown stops back-to-back hunger loops, weather shelter emits zero `< 15m` blocks, `WORKING` crafts capped goods, NPC trading transfers items without negative stock, and Chronicle prints friendly names + dominant daytime weather + clean singular/plural grammar.
-  - **Property-Based Tests (`tests/property/test_v21_realism_pbt.py`):** Hypothesis PBT verifying needs stay in `[0, 100]` with sleep hunger `>= 45` over randomized multi-day ticks, schedules remain strictly contiguous `[0, 1440)` with zero `< 15m` shelter slivers, and villager inventories remain non-negative and bounded `<= 8` during production/trading.
-- **Step 2.1-2 (P0/P1 Cognitive Prompts, Rumor Fact-Checking, Villager Events, Group Roundtables & Core Memories — `agents/village_agent/agent.py`, `engine.py`):**
-  - **Implementation:** Inject live `WorldContextBrief` (`weather`, `activeEvents`, `knownGossip`, `needs`, `beliefs`, pairwise `relationship`, anti-repetition overused keywords, and rotating curiosity hooks) into all 4 Gemini 4 prompt builders. Parse and apply bounded `affinityDelta (-15..+15)`, `trustDelta (-10..+10)`, `beliefUpdate` (recording rumor sources, verifying/debunking against eyewitnesses with rumor-monger trust penalty), and SAIF-sanitized villager `proposedEvent` (`<= 1`/day, valid `ZoneId`). Support 3–4 villager group conversations during Festivals/Events/Bell gatherings (`MAX_DIALOGUE_TURNS=6`), and guarantee grounded midnight `coreMemories` consolidation for every active villager.
-  - **Unit Tests (`tests/unit/test_v21_realism_and_economy.py`):** Verify prompts contain live weather/event/bulletin/relationship/anti-repetition context, negative `affinityDelta`/`trustDelta` reduces relationship scores, debunked rumors lower source trust, villager-initiated events are capped at `1/day` and SAIF-sanitized, group conversations include 3–4 participants cleanly, and midnight rollover consolidates `coreMemories` even when LLM block JSON is partial.
-  - **Property-Based Tests (`tests/property/test_v21_realism_pbt.py`):** Hypothesis PBT fuzzing `ConversationReaction` and `NpcConversationOutcome` JSON payloads to verify strict clamping (`affinityDelta in [-15, 15]`, `trustDelta in [-10, 10]`, `confidence in [0.0, 1.0]`), zero memory poisoning, and `<= 1` villager event/day invariant.
-- **Step 2.1-3 (Agent Ergonomics, Telemetry History, Sandbox `world_id`, Scheduled Events & Director RBAC — `app.py`, `engine.py`, `docs/AGENT_PLAYABLE_API.md`):**
-  - **Implementation:** Add exact `villagerDistances` to `GET /api/v1/agent/observation`, expose `GET /api/v1/agent/history`, support optional `startMinute` scheduling on `POST /api/v1/world/events`, add optional `DIRECTOR_ALLOWED_EMAILS` RBAC guard on Director endpoints (`events`, `weather`, `control`, `reset`), and add bounded isolated sandbox `world_id` routing (`?world_id=` / `X-World-Id`, max `5` active sandboxes in `local`/`nonprod`). Update `docs/AGENT_PLAYABLE_API.md`.
-  - **Unit Tests (`tests/unit/test_v21_realism_and_economy.py`):** Verify `villagerDistances` matches exact Manhattan distances, `GET /api/v1/agent/history` returns structured telemetry, `startMinute=540` schedules an event for `09:00` without waking sleeping villagers, `DIRECTOR_ALLOWED_EMAILS` returns `403` for non-directors while allowing listed directors, and isolated `world_id` sandboxes do not mutate the primary world.
-  - **Property-Based Tests (`tests/property/test_v21_realism_pbt.py`):** Hypothesis PBT fuzzing `X-World-Id` slugs to verify strict regex validation and bounded sandbox eviction (`<= 5`).
-- **Step 2.1-4 (Frontend Usability: Memory Peek, Chat Search/Unread Badge, Auto-Walk to Chat & Sleep-Aware Director UX — `frontend/src/`):**
-  - **Implementation:** Add toggleable **"🧠 Memory & Beliefs"** peek drawer inside the focused `💬 Chats` thread, add chat keyword search + unread live-chat badge on `💬 Chats`, auto-walk `⭐ You` toward the villager when chatting (with distance chip), and show sleeping-villager warnings + 1-click **"Schedule for 09:00 Morning"** button in Director Controls.
-  - **Unit Tests & Property-Based Tests (`frontend/src/state/conversationThreads.test.ts`):** Vitest + `fast-check` tests verifying keyword thread search filtering, unread live-thread counting, Manhattan distance calculation, and `npm run typecheck && npm run test && npm run build`.
-- **Step 2.1-5 (Evals, Strict WAF/SAIF Gates & Non-Prod Redeployment — `evals/`, `cloudbuild.yaml`):**
-  - **Implementation:** Expand `evals/run_eval.py` to cover villager event proposal SAIF sanitization & belief/rumor safety, run full `ruff`, `mypy`, `pytest`, `vitest`, `validate_waf_saif.py --strict`, `validate_sdlc_gate.py --phase all --strict`, update living docs, commit/push to `feat/gameplay-realism-and-hardening`, and deploy to `world-sim-np-202612` via Cloud Build.
+### Completed Release `v2.1` ("Realism, Economy, Social Depth & Agent Ergonomics" — Live on Non-Prod `world-sim-gateway-nonprod-00005-kxx`)
+- Verified across a full **10-day normal-speed (`1×`) live playtest** (`334` dialogue turns, `372` inventory events, `10` Chronicles, `97.5%` rain/storm grounding with `0` false sunny mentions, `4.8%` eating share down from `41.3%`, `6/6` villagers with `9` `coreMemories`, `3` live 4-villager roundtables, Nora's villager-initiated *Bonfire & Music Night*, and `91/91` Python + `19/19` Frontend tests).
+
+### Implemented Release `v2.2` ("Playtest Bug Fixes, Realistic Needs/Wants, 2-Tier Conflicts & Money-Based Market Economy + Decluttered UI" — Branch `feat/gameplay-realism-and-hardening`, `GATE_2A_PRE_CODE` Approved Option 1)
+- **Step 2.2-1 (5 Live Playtest Bug Fixes & Single-Writer Reliability — `terraform/`, `living_world.py`, `schedule_planner.py`, `engine.py`):**
+  - **Implementation:**
+    1. **Cloud Run Single-Writer Guard (`WAF-03`):** Pin `max_instances = 1` in `terraform/environments/nonprod.tfvars` (and `variables.tf` default for single-world simulation mode) + persist `dayWeatherCounts` inside `WorldSnapshot` so split-brain containers cannot diverge or lose weather/belief state.
+    2. **Non-Recursive Fallback `coreMemories`:** Filter out `m.kind == "REFLECTION"` and `"Day "`-prefixed summaries in `run_next_day_replanning` fallback consolidation.
+    3. **Belief Age Decay (`2–3` Days):** Inject only fresh beliefs (`current_day - b.day <= 2`, or debunked rumors within `3` days) into Gemini 4 prompts and archive/prune stale beliefs (`> 3` days) at midnight rollover.
+    4. **Chronicle Day-Filter & Balanced Weather Cycle:** Filter `active_events` by `e.day == prev_day` in `build_chronicle_edition`, and expand `compute_weather_transition` to a 10-slot cycle with ~55% `SUNNY`/`BREEZY` days so Chronicles aren't 100% Rain/Thunderstorm.
+    5. **Universal `< 15m` Sliver Absorption:** Enable `absorb_leading_sliver=True` (plus trailing `< 15m` absorption) inside `_apply_villager_reaction_locked` so events, bells, and LLM mutations leave zero `< 15m` blocks.
+  - **Unit Tests (`tests/unit/test_v22_market_conflicts_and_balance.py`):** Verify Chronicle ignores Day `N+1` future scheduled events, fallback `coreMemories` never nest `"Day N plan:"`, stale beliefs `> 3` days prune cleanly at midnight, balanced weather produces sunny/breezy days, and zero `< 15m` slivers appear when events splice adjacent to hunger detours.
+  - **Property-Based Tests (`tests/property/test_v22_economy_conflicts_pbt.py`):** Hypothesis PBT verifying arbitrary sequences of weather + needs + event + LLM schedule mutations preserve `[0, 1440)` contiguity with zero `< 15m` slivers, and belief pruning never drops current-day beliefs.
+- **Step 2.2-2 (Realistic Needs & 2-Tier Personal Wants Equilibrium — `models.py`, `living_world.py`, `roster.py`, `engine.py`):**
+  - **Implementation:** Add `VillagerWant` (`wantId`, `tier: CORE|EMERGENT`, `title`, `category: WEALTH|CRAFT|SOCIAL|PEACE|SUPPLY`, `targetGold`, `targetItemId`, `priority: 1..5`, `satisfaction: 0..100`, `status: ACTIVE|SATISFIED|FRUSTRATED`, `createdDay`) and `gold: int` (`ge=0`), `coreInterests: list[str]`, `wants: list[VillagerWant]` on `VillagerState`, plus `gold: int` (`ge=0`) on `PlayerAvatarState`. Rebalance `tick_villager_needs` with realistic circadian rates (waking `WORKING` burns `energy` & `hunger` naturally so villagers finish the day at `~25–35` energy ready for bed; `SOCIALIZING` restores `social` & `inspiration`; `EATING` consumes a real food item or pays for a meal at Bakery/Inn to restore `+35..+50` hunger; `SLEEPING` recharges energy to `100` with `>= 45` dawn hunger floor). Auto-graduate satisfied `CORE` gold milestones (`120g -> 180g -> 250g`), deterministically spawn `EMERGENT` wants on low cash (`< 40g`) or trade friction, and accept bounded Gemini 4 `goalUpdate` (`<= 2` active emergent wants/villager).
+  - **Unit Tests (`tests/unit/test_v22_market_conflicts_and_balance.py`):** Simulate a full 24h cycle verifying realistic energy trough at bedtime (`15..45`), dawn recovery (`95..100`), meal consumption/payment restoring hunger without Bakery spam, and want satisfaction updating mood/inspiration.
+  - **Property-Based Tests (`tests/property/test_v22_economy_conflicts_pbt.py`):** Hypothesis PBT verifying all 4 needs and want satisfaction remain strictly clamped `[0, 100]` across multi-day randomized activity sequences with zero NaN/overflow.
+- **Step 2.2-3 (Money-Based Market Economy: Coins, Dynamic Supply/Demand Pricing & Trade Ledger — `models.py`, `market_and_conflicts.py`, `engine.py`):**
+  - **Implementation:** Create `backend/world_sim/market_and_conflicts.py` defining `MarketPriceEntry` (`itemId`, `basePrice`, `currentPrice`, `minPrice`, `maxPrice`, `villageSupply`, `recentDemand`, `trend: RISING|FALLING|STABLE`), `TradeTransaction` (`txId`, `day`, `gameMinute`, `buyerId`, `sellerId`, `itemId`, `quantity`, `unitPrice`, `totalGold`, `kind: NPC_TRADE|MEAL|PLAYER_BUY|PLAYER_SELL`, `note`), and `MarketState` (`prices`, `tradeLedger`, `totalVolumeGold`, `inflationIndex`) on `WorldSnapshot`.
+    - Seed realistic base prices (`wild_berries: 8g`, `rosemary_sourdough: 10g`, `chamomile_tea: 12g`, `hearth_stew: 14g`, `starlight_almanac: 18g`, `iron_hinges: 22g`) and starting wallets (`player: 100g`, villagers `70–100g`).
+    - Dynamically recompute `currentPrice` from village supply, rolling demand, and weather/event modifiers (clamped `[0.5×, 2.5×]` base price).
+    - Upgrade `WORKING` production to optionally transform inputs for bonus value (e.g., Clara uses `1 wild_berries` if available to bake extra value) and upgrade NPC-to-NPC interactions to execute real coin-settled purchases (`buyer.gold >= price`, `seller.inventory[item] >= 1`), paid Bakery/Inn meals, and walk-away refusals when a buyer cannot afford or rejects an overpriced item (triggering pricing friction!).
+  - **Unit Tests (`tests/unit/test_v22_market_conflicts_and_balance.py`):** Verify supply scarcity & storms raise prices within `[0.5×, 2.5×]`, NPC purchases transfer exact `unitPrice` gold & `1` item, unaffordable purchases fail cleanly without negative gold/stock, paid meals transfer gold to Clara/Nora, and `tradeLedger` records every transaction.
+  - **Property-Based Tests (`tests/property/test_v22_economy_conflicts_pbt.py`):** Hypothesis PBT verifying strict **conservation of gold** (`sum(gold_before) == sum(gold_after)`) and **conservation of items** across arbitrary randomized sequences of `buy`, `sell`, `npc_trade`, and `paid_meal` operations, with `gold >= 0`, `inventory >= 0`, and `minPrice <= currentPrice <= maxPrice`.
+- **Step 2.2-4 (2-Tier Competing Interests, Conflicts, Stance Shifts & Non-Sycophantic Cognition — `market_and_conflicts.py`, `agents/village_agent/agent.py`, `engine.py`):**
+  - **Implementation:** Add `VillageConflict` (`conflictId`, `scope: MAJOR|EMERGENT`, `title`, `description`, `category: RESOURCE|ZONING|PRICING|RUMOR`, `sideALabel`, `sideBLabel`, `sideAIds`, `sideBIds`, `tension: 0..100`, `status: DORMANT|ACTIVE|ESCALATING|COMPROMISED|RESOLVED`, `createdDay`, `resolvedDay`, `resolutionNote`) on `WorldSnapshot`, plus `Tense` (`-24..-1`) alongside `Rival` (`<= -25`) in `relationship_label()`.
+    - Seed 3 persistent `MAJOR` civic tensions (*Town Square Expansion vs. Quiet Park Heritage*, *Wild Meadow Berry Supply Competition*, *Forge Soot & Iron Pricing Dispute*) that evolve across `DORMANT↔ACTIVE↔ESCALATING↔COMPROMISED↔RESOLVED` and can re-ignite if market shocks/price spikes break a compromise.
+    - Support bounded Gemini 4 `EMERGENT` conflict proposals (`proposedConflict`, `<= 1`/day, max `2` active emergent conflicts, auto-archived `2–3` days after resolution), `goalUpdate` (`EMERGENT` objective updates), and `stanceShift` (villagers shifting sides or moving to compromise when alliances/incentives change), plus bounded `tensionDelta (-20..+20)` on `ConversationReaction` & `NpcConversationOutcome`.
+    - Inject active conflicts, `CORE`+`EMERGENT` wants, wallet gold, and live market prices into `WorldContextBrief` so Gemini 4 villagers genuinely **debate, haggle, push back, form alliances, escalate tension, or compromise & cooperate**.
+  - **Unit Tests (`tests/unit/test_v22_market_conflicts_and_balance.py`):** Verify prompts include active conflicts, personal wants, and live market prices; verify negative haggling/competing-interest chats raise conflict tension and can push relationships into `Tense`/`Rival`; verify mediation lowers tension and moves conflict to `COMPROMISED`/`RESOLVED`; verify `tensionDelta` clamps strictly to `[-20, +20]`.
+  - **Property-Based Tests (`tests/property/test_v22_economy_conflicts_pbt.py`):** Hypothesis PBT fuzzing `tensionDelta` and mediation payloads to verify `0 <= conflict.tension <= 100`, valid status transitions, and zero SAIF policy bypasses.
+- **Step 2.2-5 (Market & Conflict REST/Agent APIs + Decluttered Frontend UI Redesign — `app.py`, `docs/AGENT_PLAYABLE_API.md`, `frontend/src/`):**
+  - **Implementation:** Expose `GET /api/v1/world/market`, `POST /api/v1/world/market/buy`, `POST /api/v1/world/market/sell`, `GET /api/v1/world/conflicts`, `POST /api/v1/world/conflicts/{conflict_id}/mediate` + `buy`/`sell`/`mediate_conflict` in `POST /api/v1/agent/act` + live market/conflict/wants summary in `GET /api/v1/agent/observation` and `GET /api/v1/agent/history` (all IAP-protected + 4-pt SAIF guarded).
+  - **UI Declutter & Inspection Redesign (`frontend/src/App.tsx`, `styles.css`):**
+    1. Eliminate duplicate conversation lists & redundant villager button rows: keep the map Spotlight Bar strictly for active/focused thread telemetry (`LIVE` indicator + Follow/Clear) rather than duplicating the `💬 Chats` inbox, and merge `💬 Chats` person filter + direct-chat chips into one clean bar.
+    2. Declutter `👤 Villager` Inspector: compact header (`Name`, `Role`, `Mood`, `💰 Gold`, `Zone`, `💬 Chat`), compact 4-needs strip, visible `CORE` vs `EMERGENT` Interests/Objectives with satisfaction bars, and clean sub-tabs (`Schedule` | `Bonds` | `Mind`) showing only top `3` recent memories by default (with expandable toggle) instead of dumping all memories at once.
+    3. Organize `🏘️ Village` with 4 clean sub-tabs: **`💰 Market`** (live prices, trends, wallets, Buy/Sell, Trade Ledger), **`⚖️ Conflicts`** (`MAJOR` & `EMERGENT` issues, stances, tension bars, 1-click Mediate / Side A / Side B), **`📜 Quests`** (inventory + errands), and **`🎬 Director`** (weather, sleep-aware events, bulletin board).
+  - **Unit Tests & Property-Based Tests (`tests/unit/test_v22_market_conflicts_and_balance.py`, `frontend/src/state/conversationThreads.test.ts`):** Test all new market & conflict API endpoints (including SAIF 403 on poisoned mediation notes, 400 on insufficient gold/stock, idempotency), plus Vitest + `fast-check` tests verifying price trend formatting, conflict tension clamping, and `npm run typecheck && npm run test && npm run build`.
+- **Step 2.2-6 (Evals, Strict WAF/SAIF Gates, Terraform Single-Writer Update & Non-Prod Deploy — `evals/`, `terraform/`, `cloudbuild.yaml`):**
+  - **Implementation:** Expand `evals/run_eval.py` with `v2.2` conflict/mediation & market-note SAIF safety checks, update `terraform/environments/nonprod.tfvars` (`max_instances = 1`), apply Terraform + full local verification (`ruff`, `mypy`, `pytest`, `vitest`, `validate_waf_saif.py --strict`, `validate_sdlc_gate.py --phase all --strict`), update living docs, commit/push, and deploy to `world-sim-np-202612`.
 
 ### Queued Hardening Increment (`v1.3` — Pending `GATE_2A_PRE_CODE`)
 - **Step 1 (`WAF-01`, `SAIF-EDH`):** Implement `backend/world_sim/telemetry.py` (W3C `traceparent` / `X-Cloud-Trace-Context` OTel middleware + DLP-safe `CloudJsonLogFormatter` + `X-Trace-Id` header).

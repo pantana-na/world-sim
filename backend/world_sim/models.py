@@ -138,8 +138,124 @@ class EventProposal(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+class VillagerWant(BaseModel):
+    """2-tier personal objective (`CORE` persistent craft/value anchor or `EMERGENT` dynamic goal)."""
+
+    want_id: str = Field(alias="wantId", min_length=1, max_length=64)
+    tier: Literal["CORE", "EMERGENT"] = "CORE"
+    title: str = Field(min_length=1, max_length=120)
+    category: Literal["WEALTH", "CRAFT", "SOCIAL", "PEACE", "SUPPLY"] = "WEALTH"
+    target_gold: int | None = Field(alias="targetGold", default=None, ge=0)
+    target_item_id: str | None = Field(alias="targetItemId", default=None, max_length=48)
+    priority: int = Field(default=3, ge=1, le=5)
+    satisfaction: int = Field(default=50, ge=0, le=100)
+    status: Literal["ACTIVE", "SATISFIED", "FRUSTRATED"] = "ACTIVE"
+    created_day: int = Field(alias="createdDay", default=1, ge=1)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class GoalUpdate(BaseModel):
+    """Advisory `EMERGENT` objective update returned by Gemini 4 (SAIF-RAC bounded)."""
+
+    title: str = Field(min_length=1, max_length=120)
+    category: Literal["WEALTH", "CRAFT", "SOCIAL", "PEACE", "SUPPLY"] = "SOCIAL"
+    status: Literal["ACTIVE", "SATISFIED", "FRUSTRATED"] = "ACTIVE"
+    satisfaction: int = Field(default=50, ge=0, le=100)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class ConflictProposal(BaseModel):
+    """Advisory `EMERGENT` interpersonal/trade conflict proposed by Gemini 4 (`<= 1/day`)."""
+
+    title: str = Field(min_length=1, max_length=100)
+    description: str = Field(min_length=1, max_length=240)
+    category: Literal["RESOURCE", "ZONING", "PRICING", "RUMOR"] = "RESOURCE"
+    side_a_label: str = Field(alias="sideALabel", min_length=1, max_length=64)
+    side_b_label: str = Field(alias="sideBLabel", min_length=1, max_length=64)
+    other_villager_id: str = Field(alias="otherVillagerId", min_length=1, max_length=64)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class StanceShift(BaseModel):
+    """Advisory stance shift on an active conflict when alliances or incentives change."""
+
+    conflict_id: str = Field(alias="conflictId", min_length=1, max_length=64)
+    new_side: Literal["side_a", "side_b", "neutral"] = Field(alias="newSide")
+    reason: str = Field(min_length=1, max_length=160)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class MarketPriceEntry(BaseModel):
+    """Live supply-and-demand market quote for a Willowbrook good."""
+
+    item_id: str = Field(alias="itemId", min_length=1, max_length=48)
+    base_price: int = Field(alias="basePrice", ge=1)
+    current_price: int = Field(alias="currentPrice", ge=1)
+    min_price: int = Field(alias="minPrice", ge=1)
+    max_price: int = Field(alias="maxPrice", ge=1)
+    village_supply: int = Field(alias="villageSupply", ge=0, default=0)
+    recent_demand: int = Field(alias="recentDemand", ge=0, default=0)
+    trend: Literal["RISING", "FALLING", "STABLE"] = "STABLE"
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class TradeTransaction(BaseModel):
+    """Recorded coin-settled market transaction in the Willowbrook Trade Ledger."""
+
+    tx_id: str = Field(alias="txId", min_length=1, max_length=64)
+    day: int = Field(ge=1, default=1)
+    game_minute: int = Field(alias="gameMinute", ge=0, le=1439, default=360)
+    buyer_id: str = Field(alias="buyerId", min_length=1, max_length=64)
+    seller_id: str = Field(alias="sellerId", min_length=1, max_length=64)
+    item_id: str = Field(alias="itemId", min_length=1, max_length=48)
+    quantity: int = Field(ge=1, default=1)
+    unit_price: int = Field(alias="unitPrice", ge=1)
+    total_gold: int = Field(alias="totalGold", ge=1)
+    kind: Literal["NPC_TRADE", "MEAL", "PLAYER_BUY", "PLAYER_SELL"] = "NPC_TRADE"
+    note: str | None = Field(default=None, max_length=180)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class MarketState(BaseModel):
+    """Live village market quotes, rolling trade ledger, and macro indicators."""
+
+    prices: dict[str, MarketPriceEntry] = Field(default_factory=dict)
+    trade_ledger: list[TradeTransaction] = Field(alias="tradeLedger", default_factory=list, max_length=40)
+    total_volume_gold: int = Field(alias="totalVolumeGold", ge=0, default=0)
+    inflation_index: float = Field(alias="inflationIndex", ge=0.5, le=2.5, default=1.0)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class VillageConflict(BaseModel):
+    """2-tier competing interest or dispute (`MAJOR` persistent civic issue or `EMERGENT` dynamic dispute)."""
+
+    conflict_id: str = Field(alias="conflictId", min_length=1, max_length=64)
+    scope: Literal["MAJOR", "EMERGENT"] = "MAJOR"
+    title: str = Field(min_length=1, max_length=100)
+    description: str = Field(min_length=1, max_length=240)
+    category: Literal["RESOURCE", "ZONING", "PRICING", "RUMOR"] = "ZONING"
+    side_a_label: str = Field(alias="sideALabel", min_length=1, max_length=64)
+    side_b_label: str = Field(alias="sideBLabel", min_length=1, max_length=64)
+    side_a_ids: list[str] = Field(alias="sideAIds", default_factory=list)
+    side_b_ids: list[str] = Field(alias="sideBIds", default_factory=list)
+    tension: int = Field(default=45, ge=0, le=100)
+    status: Literal["DORMANT", "ACTIVE", "ESCALATING", "COMPROMISED", "RESOLVED"] = "ACTIVE"
+    created_day: int = Field(alias="createdDay", ge=1, default=1)
+    resolved_day: int | None = Field(alias="resolvedDay", default=None)
+    resolution_note: str | None = Field(alias="resolutionNote", default=None, max_length=200)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
 class WorldContextBrief(BaseModel):
-    """Compact live world context injected into Gemini 4 cognitive prompts (v2.1 P0)."""
+    """Compact live world context injected into Gemini 4 cognitive prompts (v2.1–v2.2)."""
 
     weather_condition: str = Field(alias="weatherCondition", default="SUNNY")
     weather_description: str = Field(alias="weatherDescription", default="")
@@ -152,12 +268,17 @@ class WorldContextBrief(BaseModel):
     avoid_topics: list[str] = Field(alias="avoidTopics", default_factory=list)
     freshness_hook: str | None = Field(alias="freshnessHook", default=None)
     inventory_summary: str | None = Field(alias="inventorySummary", default=None)
+    gold_balance: int | None = Field(alias="goldBalance", default=None)
+    core_interests: list[str] = Field(alias="coreInterests", default_factory=list)
+    wants: list[str] = Field(default_factory=list)
+    active_conflicts: list[str] = Field(alias="activeConflicts", default_factory=list)
+    market_summary: str | None = Field(alias="marketSummary", default=None)
 
     model_config = ConfigDict(populate_by_name=True)
 
 
 class ConversationReaction(BaseModel):
-    """Structured single-call Gemini 4 Player-to-NPC reaction (reply + mood, attitude, beliefs & plan)."""
+    """Structured single-call Gemini 4 Player-to-NPC reaction (reply + mood, attitude, beliefs, conflicts & plan)."""
 
     reply: str = Field(min_length=1, max_length=400)
     mood: str | None = Field(default=None, max_length=32)
@@ -166,6 +287,11 @@ class ConversationReaction(BaseModel):
     trust_delta: int = Field(alias="trustDelta", default=0, ge=-10, le=10)
     belief_update: BeliefUpdate | None = Field(alias="beliefUpdate", default=None)
     proposed_event: EventProposal | None = Field(alias="proposedEvent", default=None)
+    conflict_id: str | None = Field(alias="conflictId", default=None, max_length=64)
+    tension_delta: int = Field(alias="tensionDelta", default=0, ge=-20, le=20)
+    goal_update: GoalUpdate | None = Field(alias="goalUpdate", default=None)
+    proposed_conflict: ConflictProposal | None = Field(alias="proposedConflict", default=None)
+    stance_shift: StanceShift | None = Field(alias="stanceShift", default=None)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -182,6 +308,13 @@ class NpcConversationOutcome(BaseModel):
     v1_belief_update: BeliefUpdate | None = Field(alias="v1BeliefUpdate", default=None)
     v2_belief_update: BeliefUpdate | None = Field(alias="v2BeliefUpdate", default=None)
     proposed_event: EventProposal | None = Field(alias="proposedEvent", default=None)
+    conflict_id: str | None = Field(alias="conflictId", default=None, max_length=64)
+    tension_delta: int = Field(alias="tensionDelta", default=0, ge=-20, le=20)
+    v1_goal_update: GoalUpdate | None = Field(alias="v1GoalUpdate", default=None)
+    v2_goal_update: GoalUpdate | None = Field(alias="v2GoalUpdate", default=None)
+    proposed_conflict: ConflictProposal | None = Field(alias="proposedConflict", default=None)
+    v1_stance_shift: StanceShift | None = Field(alias="v1StanceShift", default=None)
+    v2_stance_shift: StanceShift | None = Field(alias="v2StanceShift", default=None)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -322,6 +455,7 @@ class PlayerAvatarState(BaseModel):
     path: list[TileCoord] = Field(default_factory=list)
     current_zone: ZoneId = Field(alias="currentZone", default=ZoneId.TOWN_SQUARE)
     facing: Literal["up", "down", "left", "right"] = "down"
+    gold: int = Field(default=100, ge=0)
     inventory: dict[str, int] = Field(default_factory=dict)
     last_bell_minute: int = Field(alias="lastBellMinute", default=-1000)
 
@@ -372,9 +506,12 @@ class VillagerState(BaseModel):
     last_active_day: int = Field(alias="lastActiveDay", default=0, ge=0)
     core_memories: list[str] = Field(alias="coreMemories", default_factory=list, max_length=12)
     needs: VillagerNeeds = Field(default_factory=VillagerNeeds)
+    gold: int = Field(default=80, ge=0)
     inventory: dict[str, int] = Field(default_factory=dict)
     known_gossip: list[str] = Field(alias="knownGossip", default_factory=list, max_length=8)
     beliefs: list[VillagerBelief] = Field(default_factory=list, max_length=12)
+    core_interests: list[str] = Field(alias="coreInterests", default_factory=list, max_length=4)
+    wants: list[VillagerWant] = Field(default_factory=list, max_length=6)
     last_hunger_detour_minute: int = Field(alias="lastHungerDetourMinute", default=-1000)
 
     model_config = ConfigDict(populate_by_name=True)
@@ -433,6 +570,9 @@ class WorldSnapshot(BaseModel):
     quests: list[VillageQuest] = Field(default_factory=list)
     chronicle: list[ChronicleEdition] = Field(default_factory=list)
     recent_feedback: list[AgentFeedbackItem] = Field(alias="recentFeedback", default_factory=list)
+    market: MarketState = Field(default_factory=MarketState)
+    conflicts: list[VillageConflict] = Field(default_factory=list)
+    day_weather_counts: dict[str, int] = Field(alias="dayWeatherCounts", default_factory=dict)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -554,6 +694,22 @@ class WeatherUpdateRequest(BaseModel):
     description: str | None = Field(default=None, max_length=160)
 
 
+class MarketTradeRequest(BaseModel):
+    villager_id: str = Field(alias="villagerId", min_length=1, max_length=64)
+    item_id: str = Field(alias="itemId", min_length=1, max_length=48)
+    quantity: int = Field(default=1, ge=1, le=5)
+    note: str | None = Field(default=None, max_length=160)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class ConflictMediateRequest(BaseModel):
+    stance: Literal["compromise", "side_a", "side_b"] = "compromise"
+    note: str = Field(min_length=1, max_length=240)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
 class AgentFeedbackRequest(BaseModel):
     kind: Literal["BUG_REPORT", "FEATURE_SUGGESTION"]
     severity: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"] = "MEDIUM"
@@ -609,6 +765,10 @@ class AgentHistoryPayload(BaseModel):
     adapted_schedules: dict[str, list[ScheduleBlock]] = Field(alias="adaptedSchedules", default_factory=dict)
     beliefs_by_villager: dict[str, list[VillagerBelief]] = Field(alias="beliefsByVillager", default_factory=dict)
     core_memories_by_villager: dict[str, list[str]] = Field(alias="coreMemoriesByVillager", default_factory=dict)
+    market: MarketState = Field(default_factory=MarketState)
+    conflicts: list[VillageConflict] = Field(default_factory=list)
+    gold_by_villager: dict[str, int] = Field(alias="goldByVillager", default_factory=dict)
+    wants_by_villager: dict[str, list[VillagerWant]] = Field(alias="wantsByVillager", default_factory=dict)
     exported_at: str = Field(
         alias="exportedAt",
         default_factory=lambda: datetime.now(tz=UTC).isoformat(),
@@ -626,6 +786,9 @@ class AgentActionRequest(BaseModel):
         "ring_bell",
         "chat",
         "gift",
+        "buy",
+        "sell",
+        "mediate_conflict",
         "post_bulletin",
         "inject_event",
         "set_weather",

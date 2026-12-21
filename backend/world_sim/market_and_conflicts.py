@@ -1,0 +1,842 @@
+"""v2.2 Money-Based Market Economy & 2-Tier (CORE/MAJOR + EMERGENT) Conflicts and Personal Wants Engine."""
+
+from __future__ import annotations
+
+import uuid
+
+from world_sim.living_world import (
+    ITEM_BY_ID,
+    ITEM_CATALOG,
+    MAX_VILLAGER_ITEM_STOCK,
+    adjust_relationship,
+    clamp_need,
+    friendly_entity_name,
+)
+from world_sim.models import (
+    ConflictProposal,
+    GoalUpdate,
+    MarketPriceEntry,
+    MarketState,
+    PlayerAvatarState,
+    RelationshipEdge,
+    StanceShift,
+    TradeTransaction,
+    VillageConflict,
+    VillagerState,
+    VillagerWant,
+    WeatherState,
+    WeatherType,
+    WorldEvent,
+)
+
+BASE_ITEM_PRICES: dict[str, int] = {
+    "wild_berries": 8,
+    "rosemary_sourdough": 10,
+    "chamomile_tea": 12,
+    "hearth_stew": 14,
+    "starlight_almanac": 18,
+    "iron_hinges": 22,
+}
+
+STARTING_VILLAGER_GOLD: dict[str, int] = {
+    "clara-baker": 95,
+    "bram-blacksmith": 110,
+    "mei-herbalist": 85,
+    "owen-librarian": 90,
+    "tariq-farmer": 80,
+    "nora-innkeeper": 105,
+}
+
+CORE_INTERESTS_BY_VILLAGER: dict[str, list[str]] = {
+    "clara-baker": [
+        "Grow Sunlit Bakery revenue through lively Town Square commerce",
+        "Secure reliable, affordable Wild Meadow Berries for honey tarts",
+    ],
+    "bram-blacksmith": [
+        "Protect skilled craftsmanship pricing for Forged Iron Hinges",
+        "Keep Ember Forge operating efficiently on independent hours",
+    ],
+    "mei-herbalist": [
+        "Preserve Whispering Park's quiet air and wild flora from smoke & crowds",
+        "Sustain Dewdrop Apothecary through herbal tea trade",
+    ],
+    "owen-librarian": [
+        "Protect quiet reading hours and historical heritage at Starlight Library",
+        "Ensure village disputes and rumors are settled with verified facts",
+    ],
+    "tariq-farmer": [
+        "Earn fair harvest profit margins for Wild Meadow Berries",
+        "Keep farm tools and gates repaired without paying inflated forge prices",
+    ],
+    "nora-innkeeper": [
+        "Keep Lantern Inn bustling with evening markets and hearty hearth stew",
+        "Maintain steady pantry supplies of berries and bread at fair prices",
+    ],
+}
+
+
+def _new_id(prefix: str) -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:8]}"
+
+
+def seed_villager_economy_and_wants(villagers: dict[str, VillagerState], day: int = 1) -> None:
+    """Initialize starting coin wallets, persistent `CORE` interests, and initial `CORE` objectives."""
+    core_wants: dict[str, list[VillagerWant]] = {
+        "clara-baker": [
+            VillagerWant(
+                wantId="want-core-clara-wealth",
+                tier="CORE",
+                title="Save 135g to expand Sunlit Bakery's ovens",
+                category="WEALTH",
+                targetGold=135,
+                priority=4,
+                satisfaction=65,
+                createdDay=day,
+            ),
+            VillagerWant(
+                wantId="want-core-clara-supply",
+                tier="CORE",
+                title="Keep fresh Wild Meadow Berries stocked for tarts",
+                category="SUPPLY",
+                targetItemId="wild_berries",
+                priority=4,
+                satisfaction=55,
+                createdDay=day,
+            ),
+        ],
+        "bram-blacksmith": [
+            VillagerWant(
+                wantId="want-core-bram-wealth",
+                tier="CORE",
+                title="Save 150g by holding firm on ironwork value",
+                category="WEALTH",
+                targetGold=150,
+                priority=4,
+                satisfaction=70,
+                createdDay=day,
+            ),
+            VillagerWant(
+                wantId="want-core-bram-craft",
+                tier="CORE",
+                title="Keep Ember Forge stocked with Forged Iron Hinges",
+                category="CRAFT",
+                targetItemId="iron_hinges",
+                priority=3,
+                satisfaction=75,
+                createdDay=day,
+            ),
+        ],
+        "mei-herbalist": [
+            VillagerWant(
+                wantId="want-core-mei-peace",
+                tier="CORE",
+                title="Keep Whispering Park quiet and free of forge soot",
+                category="PEACE",
+                priority=5,
+                satisfaction=55,
+                createdDay=day,
+            ),
+            VillagerWant(
+                wantId="want-core-mei-wealth",
+                tier="CORE",
+                title="Save 120g for rare botanical seeds & drying racks",
+                category="WEALTH",
+                targetGold=120,
+                priority=3,
+                satisfaction=65,
+                createdDay=day,
+            ),
+        ],
+        "owen-librarian": [
+            VillagerWant(
+                wantId="want-core-owen-peace",
+                tier="CORE",
+                title="Preserve quiet study hours and Willowbrook heritage",
+                category="PEACE",
+                priority=5,
+                satisfaction=60,
+                createdDay=day,
+            ),
+            VillagerWant(
+                wantId="want-core-owen-wealth",
+                tier="CORE",
+                title="Save 125g to bind new Starlight Almanacs",
+                category="WEALTH",
+                targetGold=125,
+                priority=3,
+                satisfaction=68,
+                createdDay=day,
+            ),
+        ],
+        "tariq-farmer": [
+            VillagerWant(
+                wantId="want-core-tariq-wealth",
+                tier="CORE",
+                title="Save 130g from strong berry harvest sales",
+                category="WEALTH",
+                targetGold=130,
+                priority=4,
+                satisfaction=60,
+                createdDay=day,
+            ),
+            VillagerWant(
+                wantId="want-core-tariq-supply",
+                tier="CORE",
+                title="Acquire sturdy Iron Hinges for farm gates at a fair price",
+                category="SUPPLY",
+                targetItemId="iron_hinges",
+                priority=4,
+                satisfaction=45,
+                createdDay=day,
+            ),
+        ],
+        "nora-innkeeper": [
+            VillagerWant(
+                wantId="want-core-nora-wealth",
+                tier="CORE",
+                title="Save 145g through busy Lantern Inn dining nights",
+                category="WEALTH",
+                targetGold=145,
+                priority=4,
+                satisfaction=68,
+                createdDay=day,
+            ),
+            VillagerWant(
+                wantId="want-core-nora-supply",
+                tier="CORE",
+                title="Keep Inn pantry stocked with berries & sourdough",
+                category="SUPPLY",
+                targetItemId="wild_berries",
+                priority=4,
+                satisfaction=55,
+                createdDay=day,
+            ),
+        ],
+    }
+    for vid, v in villagers.items():
+        if v.gold == 80 and vid in STARTING_VILLAGER_GOLD:
+            v.gold = STARTING_VILLAGER_GOLD[vid]
+        if not v.core_interests and vid in CORE_INTERESTS_BY_VILLAGER:
+            v.core_interests = list(CORE_INTERESTS_BY_VILLAGER[vid])
+        if not v.wants and vid in core_wants:
+            v.wants = [w.model_copy(deep=True) for w in core_wants[vid]]
+
+
+def create_initial_market(villagers: dict[str, VillagerState]) -> MarketState:
+    prices: dict[str, MarketPriceEntry] = {}
+    for spec in ITEM_CATALOG:
+        base = BASE_ITEM_PRICES.get(spec.item_id, 10)
+        supply = sum(v.inventory.get(spec.item_id, 0) for v in villagers.values())
+        prices[spec.item_id] = MarketPriceEntry(
+            itemId=spec.item_id,
+            basePrice=base,
+            currentPrice=base,
+            minPrice=max(2, round(base * 0.5)),
+            maxPrice=max(base + 4, round(base * 2.5)),
+            villageSupply=supply,
+            recentDemand=0,
+            trend="STABLE",
+        )
+    return MarketState(prices=prices, tradeLedger=[], totalVolumeGold=0, inflationIndex=1.0)
+
+
+def recompute_market_prices(
+    market: MarketState,
+    villagers: dict[str, VillagerState],
+    weather: WeatherState,
+    active_events: list[WorldEvent],
+) -> None:
+    """Deterministically recompute dynamic supply-and-demand quotes clamped to [minPrice, maxPrice]."""
+    has_active_festival = any(e.active and e.kind in ("FESTIVAL", "MERCHANT") for e in active_events)
+    is_stormy = weather.condition in (WeatherType.RAIN, WeatherType.THUNDERSTORM)
+
+    ratios: list[float] = []
+    for spec in ITEM_CATALOG:
+        iid = spec.item_id
+        entry = market.prices.get(iid)
+        base = BASE_ITEM_PRICES.get(iid, 10)
+        if entry is None:
+            entry = MarketPriceEntry(
+                itemId=iid,
+                basePrice=base,
+                currentPrice=base,
+                minPrice=max(2, round(base * 0.5)),
+                maxPrice=max(base + 4, round(base * 2.5)),
+            )
+            market.prices[iid] = entry
+
+        supply = sum(v.inventory.get(iid, 0) for v in villagers.values())
+        prev_price = entry.current_price
+        entry.village_supply = supply
+
+        # Scarcity factor: ideal village stock around ~6 units; scarce (<4) drives price up, glut (>14) drives down
+        mult = 1.0
+        if supply <= 2:
+            mult += 0.45
+        elif supply <= 4:
+            mult += 0.22
+        elif supply >= 16:
+            mult -= 0.25
+        elif supply >= 11:
+            mult -= 0.12
+
+        # Demand pressure from recent transactions
+        mult += min(0.45, entry.recent_demand * 0.08)
+
+        # Weather & event shocks
+        if is_stormy and iid in ("chamomile_tea", "hearth_stew", "wild_berries"):
+            mult += 0.18
+        if has_active_festival and iid in ("rosemary_sourdough", "hearth_stew", "chamomile_tea"):
+            mult += 0.15
+
+        raw_price = int(round(entry.base_price * mult))
+        new_price = max(entry.min_price, min(entry.max_price, raw_price))
+        entry.current_price = new_price
+        if new_price > prev_price:
+            entry.trend = "RISING"
+        elif new_price < prev_price:
+            entry.trend = "FALLING"
+        else:
+            entry.trend = "STABLE"
+        ratios.append(new_price / entry.base_price)
+
+    if ratios:
+        market.inflation_index = round(max(0.5, min(2.5, sum(ratios) / len(ratios))), 2)
+
+
+def decay_market_demand(market: MarketState) -> None:
+    """Gentle daily decay on rolling demand counters at midnight so prices normalize over time."""
+    for entry in market.prices.values():
+        entry.recent_demand = max(0, entry.recent_demand // 2)
+
+
+def execute_coin_trade(
+    *,
+    market: MarketState,
+    buyer_id: str,
+    buyer_gold: int,
+    buyer_inv: dict[str, int],
+    seller_id: str,
+    seller_gold: int,
+    seller_inv: dict[str, int],
+    item_id: str,
+    quantity: int,
+    day: int,
+    game_minute: int,
+    kind: str,
+    note: str | None = None,
+    unit_price_override: int | None = None,
+    enforce_buyer_stock_cap: bool = False,
+) -> tuple[int, int, TradeTransaction]:
+    """Execute a strictly conserved coin-for-goods transaction (`gold >= 0`, `inventory >= 0`)."""
+    if item_id not in ITEM_BY_ID:
+        raise ValueError(f"Unknown itemId: {item_id}")
+    if quantity <= 0:
+        raise ValueError("quantity must be positive")
+    avail = seller_inv.get(item_id, 0)
+    if avail < quantity:
+        raise ValueError(f"Seller only has {avail} {ITEM_BY_ID[item_id].name}")
+    if enforce_buyer_stock_cap and (buyer_inv.get(item_id, 0) + quantity) > MAX_VILLAGER_ITEM_STOCK:
+        raise ValueError("Buyer inventory stock cap reached")
+
+    price_entry = market.prices.get(item_id)
+    unit_price = unit_price_override or (
+        price_entry.current_price if price_entry is not None else BASE_ITEM_PRICES.get(item_id, 10)
+    )
+    total_gold = unit_price * quantity
+    if buyer_gold < total_gold:
+        raise ValueError(f"Insufficient gold: need {total_gold}g, have {buyer_gold}g")
+
+    # Mutate stock & balances atomically (strict conservation!)
+    seller_inv[item_id] = avail - quantity
+    if seller_inv[item_id] <= 0:
+        del seller_inv[item_id]
+    buyer_inv[item_id] = buyer_inv.get(item_id, 0) + quantity
+
+    new_buyer_gold = buyer_gold - total_gold
+    new_seller_gold = seller_gold + total_gold
+
+    if price_entry is not None:
+        price_entry.recent_demand = min(20, price_entry.recent_demand + quantity)
+
+    tx = TradeTransaction(
+        txId=_new_id("tx"),
+        day=day,
+        gameMinute=game_minute,
+        buyerId=buyer_id,
+        sellerId=seller_id,
+        itemId=item_id,
+        quantity=quantity,
+        unitPrice=unit_price,
+        totalGold=total_gold,
+        kind=kind,  # type: ignore[arg-type]
+        note=note[:180] if note else None,
+    )
+    market.trade_ledger = [*market.trade_ledger, tx][-40:]
+    market.total_volume_gold += total_gold
+    return new_buyer_gold, new_seller_gold, tx
+
+
+def maybe_npc_market_trade(
+    *,
+    v1: VillagerState,
+    v2: VillagerState,
+    market: MarketState,
+    conflicts: list[VillageConflict],
+    relationships: list[RelationshipEdge],
+    day: int,
+    game_minute: int,
+) -> tuple[str | None, bool]:
+    """Attempt a real money-based NPC-to-NPC purchase; returns (narrative_note, had_price_friction)."""
+    for seller, buyer in ((v1, v2), (v2, v1)):
+        for item_id, qty in list(seller.inventory.items()):
+            if qty < 2:
+                continue
+            spec = ITEM_BY_ID.get(item_id)
+            if spec is None or buyer.id not in spec.preferred_by:
+                continue
+            if buyer.inventory.get(item_id, 0) >= MAX_VILLAGER_ITEM_STOCK:
+                continue
+            price_entry = market.prices.get(item_id)
+            unit_price = price_entry.current_price if price_entry else BASE_ITEM_PRICES.get(item_id, 10)
+            base_price = price_entry.base_price if price_entry else BASE_ITEM_PRICES.get(item_id, 10)
+
+            # Realistic reservation willingness-to-pay: refuse or haggle if overpriced (>1.6x base) or short on gold!
+            if buyer.gold < unit_price:
+                note = f"{buyer.name} wanted {spec.name} from {seller.name} ({unit_price}g) but lacked coins ({buyer.gold}g)."
+                return note, True
+            if unit_price >= int(base_price * 1.6) and buyer.gold < unit_price * 3:
+                # Walk away over high price -> raises pricing friction!
+                adjust_relationship(
+                    relationships,
+                    buyer.id,
+                    seller.id,
+                    delta_affinity=-4,
+                    delta_trust=-2,
+                    gossip=f"Felt {seller.name}'s {spec.name} price ({unit_price}g) was too steep",
+                )
+                for c in conflicts:
+                    if c.category in ("PRICING", "RESOURCE") and (
+                        buyer.id in c.side_a_ids or buyer.id in c.side_b_ids
+                    ):
+                        apply_conflict_tension_delta(c, delta=6, day=day)
+                note = f"{buyer.name} balked at {seller.name}'s steep {unit_price}g price for {spec.name}."
+                return note, True
+
+            new_b_gold, new_s_gold, _tx = execute_coin_trade(
+                market=market,
+                buyer_id=buyer.id,
+                buyer_gold=buyer.gold,
+                buyer_inv=buyer.inventory,
+                seller_id=seller.id,
+                seller_gold=seller.gold,
+                seller_inv=seller.inventory,
+                item_id=item_id,
+                quantity=1,
+                day=day,
+                game_minute=game_minute,
+                kind="NPC_TRADE",
+                note=f"{buyer.name} bought {spec.name} from {seller.name}",
+                enforce_buyer_stock_cap=True,
+            )
+            buyer.gold = new_b_gold
+            seller.gold = new_s_gold
+
+            # Competing berry demand escalates berry supply conflict slightly when Clara or Nora buys out scarce berries
+            if item_id == "wild_berries" and seller.inventory.get("wild_berries", 0) <= 2:
+                for c in conflicts:
+                    if c.conflict_id == "conflict-major-berries":
+                        apply_conflict_tension_delta(c, delta=5, day=day)
+            return f"{buyer.name} paid {seller.name} {unit_price}g for {spec.name}.", False
+    return None, False
+
+
+def settle_villager_meal(
+    *,
+    villager: VillagerState,
+    villagers: dict[str, VillagerState],
+    market: MarketState,
+    day: int,
+    game_minute: int,
+) -> str | None:
+    """When EATING at Bakery or Inn, consume own food or pay Clara/Nora in real coins for a meal."""
+    # Option 1: eat food already carried in own inventory
+    for food_id in ("hearth_stew", "rosemary_sourdough", "wild_berries"):
+        if villager.inventory.get(food_id, 0) > 0:
+            villager.inventory[food_id] -= 1
+            if villager.inventory[food_id] <= 0:
+                del villager.inventory[food_id]
+            villager.needs.hunger = clamp_need(villager.needs.hunger + 42)
+            return f"{villager.name} ate {ITEM_BY_ID[food_id].name} from stock."
+
+    # Option 2: buy a fresh meal from Nora (Inn) or Clara (Bakery)
+    host_id, meal_id = (
+        ("clara-baker", "rosemary_sourdough")
+        if villager.current_zone.value == "bakery"
+        else ("nora-innkeeper", "hearth_stew")
+    )
+    host = villagers.get(host_id)
+    if host is None or host.id == villager.id:
+        villager.needs.hunger = clamp_need(villager.needs.hunger + 35)
+        return None
+    if host.inventory.get(meal_id, 0) <= 0:
+        return None
+    price_entry = market.prices.get(meal_id)
+    meal_price = price_entry.current_price if price_entry else BASE_ITEM_PRICES.get(meal_id, 10)
+    if villager.gold < meal_price:
+        return None
+
+    new_b_gold, new_s_gold, _tx = execute_coin_trade(
+        market=market,
+        buyer_id=villager.id,
+        buyer_gold=villager.gold,
+        buyer_inv=villager.inventory,
+        seller_id=host.id,
+        seller_gold=host.gold,
+        seller_inv=host.inventory,
+        item_id=meal_id,
+        quantity=1,
+        day=day,
+        game_minute=game_minute,
+        kind="MEAL",
+        note=f"{villager.name} bought a meal from {host.name}",
+    )
+    villager.gold = new_b_gold
+    host.gold = new_s_gold
+    # Immediately consume the purchased meal
+    if villager.inventory.get(meal_id, 0) > 0:
+        villager.inventory[meal_id] -= 1
+        if villager.inventory[meal_id] <= 0:
+            del villager.inventory[meal_id]
+    villager.needs.hunger = clamp_need(villager.needs.hunger + 45)
+    return f"{villager.name} paid {host.name} {meal_price}g for a hot {ITEM_BY_ID[meal_id].name}."
+
+
+def evaluate_villager_wants(
+    villager: VillagerState,
+    conflicts: list[VillageConflict],
+    day: int,
+) -> None:
+    """Update `CORE` & `EMERGENT` wants dynamically: auto-graduate wealth milestones & spawn low-cash goals."""
+    for want in villager.wants:
+        if want.target_gold is not None and want.target_gold > 0:
+            ratio = min(100, int((villager.gold / want.target_gold) * 100))
+            want.satisfaction = clamp_need(ratio)
+            if villager.gold >= want.target_gold:
+                if want.tier == "CORE":
+                    # Graduate persistent CORE milestone to next realistic tier!
+                    next_target = want.target_gold + 50
+                    want.target_gold = next_target
+                    want.title = f"Grow savings to {next_target}g for {villager.role.lower()} expansion"
+                    want.status = "ACTIVE"
+                    want.satisfaction = clamp_need(int((villager.gold / next_target) * 100))
+                    villager.needs.inspiration = clamp_need(villager.needs.inspiration + 12)
+                else:
+                    want.status = "SATISFIED"
+                    want.satisfaction = 100
+                    villager.needs.inspiration = clamp_need(villager.needs.inspiration + 8)
+            elif ratio < 35:
+                want.status = "FRUSTRATED"
+            else:
+                want.status = "ACTIVE"
+        elif want.target_item_id is not None:
+            qty = villager.inventory.get(want.target_item_id, 0)
+            want.satisfaction = clamp_need(min(100, qty * 30))
+            if qty >= 2:
+                want.status = "SATISFIED" if want.tier == "EMERGENT" else "ACTIVE"
+            elif qty == 0:
+                want.status = "FRUSTRATED"
+            else:
+                want.status = "ACTIVE"
+        elif want.category == "PEACE":
+            # Tied to tension on conflicts involving this villager
+            relevant = [
+                c.tension
+                for c in conflicts
+                if c.status in ("ACTIVE", "ESCALATING")
+                and (villager.id in c.side_a_ids or villager.id in c.side_b_ids)
+            ]
+            avg_t = sum(relevant) / len(relevant) if relevant else 20.0
+            want.satisfaction = clamp_need(int(100 - avg_t))
+            want.status = "FRUSTRATED" if avg_t >= 65 else "ACTIVE"
+
+    # Deterministic EMERGENT trigger: low cash (< 40g) spawns urgent earning goal
+    emergent_active = [w for w in villager.wants if w.tier == "EMERGENT" and w.status != "SATISFIED"]
+    has_cash_goal = any("Raise cash" in w.title for w in villager.wants)
+    if villager.gold < 40 and not has_cash_goal and len(emergent_active) < 2:
+        villager.wants = [
+            *villager.wants,
+            VillagerWant(
+                wantId=_new_id("want-em"),
+                tier="EMERGENT",
+                title="Raise cash reserves back above 60g via market sales",
+                category="WEALTH",
+                targetGold=60,
+                priority=5,
+                satisfaction=clamp_need(int((villager.gold / 60) * 100)),
+                status="FRUSTRATED",
+                createdDay=day,
+            ),
+        ][-6:]
+
+
+def apply_goal_update(villager: VillagerState, update: GoalUpdate | None, day: int) -> None:
+    """Apply a bounded Gemini 4 `EMERGENT` goal update (never overwrites `CORE` anchors)."""
+    if update is None:
+        return
+    norm = " ".join(update.title.lower().split())
+    for existing in villager.wants:
+        if existing.tier == "EMERGENT" and (
+            norm in existing.title.lower() or existing.title.lower() in norm
+        ):
+            existing.status = update.status
+            existing.satisfaction = clamp_need(update.satisfaction)
+            return
+
+    core_wants = [w for w in villager.wants if w.tier == "CORE"]
+    emergent_wants = [w for w in villager.wants if w.tier == "EMERGENT" and w.status != "SATISFIED"]
+    new_want = VillagerWant(
+        wantId=_new_id("want-em"),
+        tier="EMERGENT",
+        title=update.title[:120],
+        category=update.category,
+        priority=3,
+        satisfaction=clamp_need(update.satisfaction),
+        status=update.status,
+        createdDay=day,
+    )
+    # Keep all CORE anchors + up to 2 active EMERGENT goals
+    villager.wants = [*core_wants[:3], *emergent_wants[-1:], new_want][:6]
+
+
+def create_initial_conflicts() -> list[VillageConflict]:
+    """Seed the 3 persistent `MAJOR` structural village tensions (Tier 1)."""
+    return [
+        VillageConflict(
+            conflictId="conflict-major-zoning",
+            scope="MAJOR",
+            title="Town Square Expansion vs. Quiet Park Heritage",
+            description=(
+                "Clara and Nora want bustling evening markets and extended Town Square stalls, "
+                "while Owen and Mei want quiet reading hours and Whispering Park protected from commercial noise."
+            ),
+            category="ZONING",
+            sideALabel="Expand Market Hours",
+            sideBLabel="Preserve Quiet Heritage",
+            sideAIds=["clara-baker", "nora-innkeeper"],
+            sideBIds=["owen-librarian", "mei-herbalist"],
+            tension=48,
+            status="ACTIVE",
+            createdDay=1,
+        ),
+        VillageConflict(
+            conflictId="conflict-major-berries",
+            scope="MAJOR",
+            title="Wild Meadow Berry Supply Competition",
+            description=(
+                "Clara (honey tarts) and Nora (hearth stew) compete for Tariq's limited berry harvest, "
+                "bidding up prices and pressuring Tariq for exclusive morning deliveries."
+            ),
+            category="RESOURCE",
+            sideALabel="Bakery Priority Supply",
+            sideBLabel="Inn Priority Supply",
+            sideAIds=["clara-baker"],
+            sideBIds=["nora-innkeeper"],
+            tension=42,
+            status="ACTIVE",
+            createdDay=1,
+        ),
+        VillageConflict(
+            conflictId="conflict-major-forge",
+            scope="MAJOR",
+            title="Forge Soot & Ironwork Pricing Dispute",
+            description=(
+                "Bram defends premium pricing and early forging hours for durable iron hinges, "
+                "clashing with Mei over soot drifting toward her herbs and Tariq over farm tool costs."
+            ),
+            category="PRICING",
+            sideALabel="Craftsman Pricing & Hours",
+            sideBLabel="Lower Costs & Clean Air",
+            sideAIds=["bram-blacksmith"],
+            sideBIds=["mei-herbalist", "tariq-farmer"],
+            tension=50,
+            status="ACTIVE",
+            createdDay=1,
+        ),
+    ]
+
+
+def apply_conflict_tension_delta(conflict: VillageConflict, *, delta: int, day: int, note: str | None = None) -> None:
+    """Update conflict tension (0..100) and transition lifecycle state deterministically."""
+    clamped_delta = max(-20, min(20, int(delta)))
+    conflict.tension = max(0, min(100, conflict.tension + clamped_delta))
+    if note:
+        conflict.resolution_note = note[:200]
+    if conflict.tension <= 15:
+        conflict.status = "RESOLVED" if conflict.scope == "EMERGENT" else "COMPROMISED"
+        conflict.resolved_day = day
+    elif conflict.tension <= 30:
+        conflict.status = "COMPROMISED"
+        conflict.resolved_day = conflict.resolved_day or day
+    elif conflict.tension >= 75:
+        conflict.status = "ESCALATING"
+        conflict.resolved_day = None
+    else:
+        conflict.status = "ACTIVE"
+        conflict.resolved_day = None
+
+
+def apply_stance_shift(
+    conflicts: list[VillageConflict],
+    villager_id: str,
+    shift: StanceShift | None,
+) -> bool:
+    """Allow a villager to shift sides or move to neutral on an active conflict."""
+    if shift is None:
+        return False
+    target = next((c for c in conflicts if c.conflict_id == shift.conflict_id), None)
+    if target is None:
+        return False
+    target.side_a_ids = [vid for vid in target.side_a_ids if vid != villager_id]
+    target.side_b_ids = [vid for vid in target.side_b_ids if vid != villager_id]
+    if shift.new_side == "side_a":
+        target.side_a_ids.append(villager_id)
+    elif shift.new_side == "side_b":
+        target.side_b_ids.append(villager_id)
+    target.resolution_note = f"{friendly_entity_name(villager_id)} shifted stance: {shift.reason}"[:200]
+    return True
+
+
+def create_emergent_conflict(
+    *,
+    conflicts: list[VillageConflict],
+    proposer_id: str,
+    proposal: ConflictProposal | None,
+    day: int,
+    valid_villager_ids: set[str],
+    emergent_created_today: int,
+) -> VillageConflict | None:
+    """Create a bounded `EMERGENT` conflict (`<= 1/day`, max `2` active emergent disputes)."""
+    if proposal is None or emergent_created_today >= 1:
+        return None
+    if proposal.other_villager_id not in valid_villager_ids or proposal.other_villager_id == proposer_id:
+        return None
+    active_emergent = [
+        c for c in conflicts if c.scope == "EMERGENT" and c.status in ("ACTIVE", "ESCALATING")
+    ]
+    if len(active_emergent) >= 2:
+        return None
+    created = VillageConflict(
+        conflictId=_new_id("conflict-em"),
+        scope="EMERGENT",
+        title=proposal.title[:100],
+        description=proposal.description[:240],
+        category=proposal.category,
+        sideALabel=proposal.side_a_label[:64],
+        sideBLabel=proposal.side_b_label[:64],
+        sideAIds=[proposer_id],
+        sideBIds=[proposal.other_villager_id],
+        tension=55,
+        status="ACTIVE",
+        createdDay=day,
+    )
+    conflicts.append(created)
+    return created
+
+
+def archive_stale_emergent_conflicts(conflicts: list[VillageConflict], current_day: int) -> list[VillageConflict]:
+    """Keep all `MAJOR` civic conflicts permanently and archive resolved `EMERGENT` disputes after 2 days."""
+    kept: list[VillageConflict] = []
+    for c in conflicts:
+        if c.scope == "MAJOR":
+            kept.append(c)
+        elif c.status == "RESOLVED" and c.resolved_day is not None and (current_day - c.resolved_day) >= 2:
+            continue
+        else:
+            kept.append(c)
+    return kept[-6:]
+
+
+def summarize_market_for_prompt(market: MarketState) -> str:
+    parts = [
+        f"{ITEM_BY_ID[iid].name}={entry.current_price}g({entry.trend.lower()},sup={entry.village_supply})"
+        for iid, entry in market.prices.items()
+        if iid in ITEM_BY_ID
+    ]
+    return "; ".join(parts[:6])
+
+
+def summarize_conflicts_for_villager(
+    villager_id: str,
+    conflicts: list[VillageConflict],
+    villager_names: dict[str, str],
+) -> list[str]:
+    lines: list[str] = []
+    for c in conflicts:
+        if c.status == "RESOLVED":
+            continue
+        if villager_id in c.side_a_ids:
+            stance = f"YOUR SIDE ({c.side_a_label}) vs {', '.join(friendly_entity_name(x, villager_names) for x in c.side_b_ids)} ({c.side_b_label})"
+        elif villager_id in c.side_b_ids:
+            stance = f"YOUR SIDE ({c.side_b_label}) vs {', '.join(friendly_entity_name(x, villager_names) for x in c.side_a_ids)} ({c.side_a_label})"
+        else:
+            stance = f"Neutral observer ({c.side_a_label} vs {c.side_b_label})"
+        lines.append(f"[{c.conflict_id} | {c.scope} | {c.status} tension={c.tension}/100] {c.title} — {stance}")
+    return lines[:4]
+
+
+def apply_player_mediation(
+    *,
+    conflict: VillageConflict,
+    stance: str,
+    note: str,
+    relationships: list[RelationshipEdge],
+    villagers: dict[str, VillagerState],
+    day: int,
+) -> dict[str, object]:
+    """Apply player mediation (`compromise`, `side_a`, or `side_b`), updating tension, moods, and bonds."""
+    if stance == "compromise":
+        apply_conflict_tension_delta(conflict, delta=-20, day=day, note=f"Compromise mediated: {note}")
+        for vid in [*conflict.side_a_ids, *conflict.side_b_ids]:
+            if vid in villagers:
+                villagers[vid].mood = "receptive"
+                adjust_relationship(
+                    relationships, "player", vid, delta_affinity=8, delta_trust=6, gossip=f"Mediated {conflict.title}"
+                )
+        for a in conflict.side_a_ids:
+            for b in conflict.side_b_ids:
+                adjust_relationship(
+                    relationships, a, b, delta_affinity=10, delta_trust=8, gossip=f"Compromise on {conflict.title}"
+                )
+    elif stance == "side_a":
+        apply_conflict_tension_delta(conflict, delta=12, day=day, note=f"Visitor backed {conflict.side_a_label}: {note}")
+        for vid in conflict.side_a_ids:
+            if vid in villagers:
+                villagers[vid].mood = "vindicated"
+                adjust_relationship(relationships, "player", vid, delta_affinity=10, delta_trust=5)
+        for vid in conflict.side_b_ids:
+            if vid in villagers:
+                villagers[vid].mood = "frustrated"
+                adjust_relationship(relationships, "player", vid, delta_affinity=-10, delta_trust=-6)
+    else:
+        apply_conflict_tension_delta(conflict, delta=12, day=day, note=f"Visitor backed {conflict.side_b_label}: {note}")
+        for vid in conflict.side_b_ids:
+            if vid in villagers:
+                villagers[vid].mood = "vindicated"
+                adjust_relationship(relationships, "player", vid, delta_affinity=10, delta_trust=5)
+        for vid in conflict.side_a_ids:
+            if vid in villagers:
+                villagers[vid].mood = "frustrated"
+                adjust_relationship(relationships, "player", vid, delta_affinity=-10, delta_trust=-6)
+
+    return {
+        "conflict": conflict.model_dump(mode="json", by_alias=True),
+        "stance": stance,
+        "tension": conflict.tension,
+        "status": conflict.status,
+    }
+
+
+def ensure_player_gold(avatar: PlayerAvatarState) -> None:
+    if avatar.gold < 0:
+        avatar.gold = 0

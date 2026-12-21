@@ -188,7 +188,7 @@ def test_coalition_alliance_formation_vote_coordination_and_ally_discount() -> N
         sharedCause="Shared culinary supply",
         discountPct=10,
     )
-    assert award_craft_xp(clara, 12) == "MASTER"
+    assert award_craft_xp(clara, 16) == "MASTER"
     total_before = clara.gold + nora.gold
     note, _ = maybe_npc_market_trade(
         v1=clara,
@@ -202,7 +202,7 @@ def test_coalition_alliance_formation_vote_coordination_and_ally_discount() -> N
     )
     assert note is not None
     assert clara.gold + nora.gold == total_before
-    assert clara.craft_xp >= 13
+    assert clara.craft_xp >= 17
 
     sim.alliances = [custom_pact]
     ctx = sim._build_world_context_locked(clara, counterpart_id="mateo-fisher")

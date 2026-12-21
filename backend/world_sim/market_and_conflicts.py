@@ -38,15 +38,15 @@ from world_sim.models import (
 
 
 def award_craft_xp(villager: VillagerState, delta_xp: int = 1) -> str:
-    """v2.10 FEAT-V210-3: Advance artisan craft XP and Mastery Tier (APPRENTICE -> GRANDMASTER)."""
+    """v2.11 BUG-V210-02: Calibrated 10-day mastery curve (JOURNEYMAN>=6, MASTER>=16, GRANDMASTER>=28)."""
     if delta_xp > 0:
         villager.craft_xp = max(0, villager.craft_xp + delta_xp)
     xp = villager.craft_xp
-    if xp >= 18:
+    if xp >= 28:
         villager.craft_mastery_tier = "GRANDMASTER"
-    elif xp >= 10:
+    elif xp >= 16:
         villager.craft_mastery_tier = "MASTER"
-    elif xp >= 4:
+    elif xp >= 6:
         villager.craft_mastery_tier = "JOURNEYMAN"
     else:
         villager.craft_mastery_tier = "APPRENTICE"
@@ -1847,13 +1847,24 @@ def contribute_to_project(
     if gold_amount > 0:
         if new_gold < gold_amount:
             raise ValueError(f"Insufficient gold ({new_gold}g < {gold_amount}g)")
-        # Pay construction wages directly to the project's lead artisan builder (exact coin conservation!)
+        # v2.11 BUG-V210-03: Split construction wages between lead builder & lowest-gold helper (exact coin conservation!)
         lead = villagers.get(project.lead_builder_id)
         if lead is not None and lead.id != contributor_id:
             new_gold -= gold_amount
-            lead.gold += gold_amount
+            helpers = sorted(
+                [v for v in villagers.values() if v.id not in (contributor_id, lead.id)],
+                key=lambda x: x.gold,
+            )
+            if helpers and gold_amount >= 2:
+                lead_share = (gold_amount + 1) // 2
+                helper_share = gold_amount - lead_share
+                lead.gold += lead_share
+                helpers[0].gold += helper_share
+                desc_parts.append(f"{lead_share}g wages to {lead.name} & {helper_share}g to {helpers[0].name}")
+            else:
+                lead.gold += gold_amount
+                desc_parts.append(f"{gold_amount}g builder wages to {lead.name}")
             points_added += max(1, gold_amount // 15)
-            desc_parts.append(f"{gold_amount}g builder wages to {lead.name}")
         else:
             raise ValueError("Lead builder must contribute craft materials rather than paying themselves")
 
@@ -1906,18 +1917,22 @@ def contribute_to_project(
             del bulletin_board[:-14]
         for v in villagers.values():
             v.reputation = clamp_need(v.reputation + 4)
-            v.emotion_valence = min(100, v.emotion_valence + 10)
-            if v.needs.hunger > 20 and v.needs.energy > 20:
+            v.emotion_valence = min(100, v.emotion_valence + 8)
+            if v.needs.hunger > 20 and v.needs.energy > 20 and v.name in project.contributors:
                 v.mood = "proud"
+        # v2.11 BUG-V210-01: Scope grudge thaw (+4) to contributors so genuine rivalries endure realistically!
+        contributor_ids = {v.id for v in villagers.values() if v.name in project.contributors}
+        if "Rowan" in project.contributors:
+            contributor_ids.add("player")
         for edge in relationships:
-            if edge.affinity < 0:
+            if edge.affinity < 0 and (edge.source_id in contributor_ids or edge.target_id in contributor_ids):
                 adjust_relationship(
                     relationships,
                     edge.source_id,
                     edge.target_id,
-                    delta_affinity=10,
-                    delta_trust=6,
-                    gossip=f"United celebrating {project.title}",
+                    delta_affinity=4,
+                    delta_trust=3,
+                    gossip=f"Shared guild pride completing {project.title}",
                 )
 
     return new_gold, {
@@ -1997,3 +2012,54 @@ def maybe_villager_contribute_to_project(
         proj.last_npc_contrib_minute = now_total
         return str(info["summary"])
     return None
+
+
+def maybe_spawn_traveling_caravan(
+    *,
+    market: MarketState,
+    active_events: list[WorldEvent],
+    bulletin_board: list[BulletinPost],
+    day: int,
+    game_minute: int,
+) -> WorldEvent | None:
+    """v2.11 FEAT-V211-2: Spawn Day 4 & Day 8 Traveling Merchant Caravan boosting craft demand."""
+    if day not in (4, 8) or game_minute < 660 or game_minute > 960:
+        return None
+    caravan_id = f"evt-caravan-d{day}"
+    if any(e.event_id == caravan_id for e in active_events):
+        return None
+    evt = WorldEvent(
+        eventId=caravan_id,
+        title="🐪 Silk & Spice Traveling Merchant Caravan",
+        description=(
+            "Regional caravan traders set up colorful wagons in Town Square, eagerly bidding on "
+            "Willowbrook's handmade lanterns, linen cloaks, iron hinges, and smoked trout!"
+        ),
+        kind="MERCHANT",
+        zoneId=ZoneId.TOWN_SQUARE,
+        day=day,
+        startMinute=game_minute,
+        endMinute=min(1440, game_minute + 120),
+        createdBy="traveling-caravan",
+        active=True,
+    )
+    active_events.append(evt)
+    for iid in ("glazed_lanterns", "linen_cloaks", "iron_hinges", "river_trout", "oak_planks"):
+        entry = market.prices.get(iid)
+        if entry is not None:
+            entry.recent_demand = min(20, entry.recent_demand + 2)
+    bulletin_board.append(
+        BulletinPost(
+            postId=f"post-caravan-d{day}",
+            author="Caravan Master Tariq's Guild",
+            title=f"🐪 Day {day} Traveling Caravan Arrives!",
+            body="Out-of-town merchants are bidding briskly for Willowbrook lanterns, cloaks, planks & ironwork in Town Square!",
+            zoneId=ZoneId.TOWN_SQUARE,
+            day=day,
+            gameMinute=game_minute,
+            readBy=[],
+        )
+    )
+    if len(bulletin_board) > 14:
+        del bulletin_board[:-14]
+    return evt

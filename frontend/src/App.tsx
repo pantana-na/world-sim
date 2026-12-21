@@ -736,6 +736,21 @@ export function App() {
     }
   }
 
+  async function endorseSteward(candidateId: string): Promise<void> {
+    const res = await fetch('/api/v1/world/steward/endorse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidateId }),
+    });
+    const body = await safeJson(res);
+    if (res.ok) {
+      soundRef.current?.playChime(880);
+      setActionToast(String(body.note ?? '👑 Endorsed candidate for Day 5 Village Steward!'));
+    } else {
+      setActionToast(String(body.detail ?? 'Could not endorse candidate'));
+    }
+  }
+
   async function contributeProject(
     projectId: string,
     payload: { goldAmount?: number; itemId?: string },
@@ -1558,6 +1573,16 @@ export function App() {
                       >
                         💬 Chat
                       </button>
+                      {!state.snapshot?.steward && (
+                        <button
+                          type="button"
+                          className="btn-xs"
+                          title="Endorse for Day 5 Village Steward Election"
+                          onClick={() => void endorseSteward(selectedVillager.id)}
+                        >
+                          👑 Endorse
+                        </button>
+                      )}
                     </div>
                   </div>
                   <p className="activity-line">
@@ -1991,6 +2016,18 @@ export function App() {
 
               {villageSubTab === 'conflicts' && (
                 <>
+                  {state.snapshot?.steward && (
+                    <div className="turn">
+                      <div className="row-between">
+                        <strong>👑 Village Steward: {state.snapshot.steward.stewardName}</strong>
+                        <span className="belief-tag verified">Day {state.snapshot.steward.electedDay} Term</span>
+                      </div>
+                      <p>
+                        <strong>{state.snapshot.steward.policyTitle}:</strong>{' '}
+                        {state.snapshot.steward.policyEffect}
+                      </p>
+                    </div>
+                  )}
                   {(state.snapshot?.alliances?.length ?? 0) > 0 && (
                     <>
                       <h3>🤝 Active Village Coalitions</h3>

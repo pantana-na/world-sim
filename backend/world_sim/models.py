@@ -295,6 +295,7 @@ class WorldContextBrief(BaseModel):
     active_projects: list[str] = Field(alias="activeProjects", default_factory=list)
     alliance_summary: str | None = Field(alias="allianceSummary", default=None)
     craft_mastery_summary: str | None = Field(alias="craftMasterySummary", default=None)
+    steward_summary: str | None = Field(alias="stewardSummary", default=None)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -615,6 +616,29 @@ class AlliancePact(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+class StewardTerm(BaseModel):
+    """v2.11 Elected Village Steward term (Day 5 Democratic Election) enacting a 5-day civic policy."""
+
+    steward_id: str = Field(alias="stewardId", min_length=1, max_length=64)
+    steward_name: str = Field(alias="stewardName", min_length=1, max_length=64)
+    elected_day: int = Field(alias="electedDay", ge=1, default=5)
+    policy_code: Literal["FAIR_TRADE_REBATE", "HARVEST_FESTIVAL_SPIRIT", "ARTISAN_APPRENTICE_GRANT"] = Field(
+        alias="policyCode"
+    )
+    policy_title: str = Field(alias="policyTitle", min_length=1, max_length=80)
+    policy_effect: str = Field(alias="policyEffect", min_length=1, max_length=180)
+    vote_tallies: dict[str, int] = Field(alias="voteTallies", default_factory=dict)
+    endorsed_candidate_id: str | None = Field(alias="endorsedCandidateId", default=None)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class StewardEndorseRequest(BaseModel):
+    candidate_id: str = Field(alias="candidateId", min_length=1, max_length=64)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
 class ProjectContributeRequest(BaseModel):
     item_id: str | None = Field(alias="itemId", default=None, max_length=48)
     gold_amount: int = Field(alias="goldAmount", default=0, ge=0, le=100)
@@ -646,6 +670,7 @@ class WorldSnapshot(BaseModel):
     conflicts: list[VillageConflict] = Field(default_factory=list)
     projects: list[CooperativeProject] = Field(default_factory=list)
     alliances: list[AlliancePact] = Field(default_factory=list)
+    steward: StewardTerm | None = None
     day_weather_counts: dict[str, int] = Field(alias="dayWeatherCounts", default_factory=dict)
 
     model_config = ConfigDict(populate_by_name=True)

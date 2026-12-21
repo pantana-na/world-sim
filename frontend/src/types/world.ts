@@ -312,6 +312,17 @@ export interface AlliancePact {
   discountPct: number;
 }
 
+export interface StewardTerm {
+  stewardId: string;
+  stewardName: string;
+  electedDay: number;
+  policyCode: 'FAIR_TRADE_REBATE' | 'HARVEST_FESTIVAL_SPIRIT' | 'ARTISAN_APPRENTICE_GRANT';
+  policyTitle: string;
+  policyEffect: string;
+  voteTallies: Record<string, number>;
+  endorsedCandidateId?: string | null;
+}
+
 export interface WorldSnapshot {
   worldId: string;
   day: number;
@@ -333,6 +344,7 @@ export interface WorldSnapshot {
   conflicts?: VillageConflict[];
   projects?: CooperativeProject[];
   alliances?: AlliancePact[];
+  steward?: StewardTerm | null;
 }
 
 export interface ZoneMetadata {

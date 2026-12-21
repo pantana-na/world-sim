@@ -26,6 +26,7 @@ from world_sim.civic_dynamics import (
     execute_conflict_lobbying_or_town_vote,
     generate_dynamic_scenario_fallback,
     maybe_form_village_alliances,
+    run_village_steward_election,
     sync_conflict_crisis_and_consequences,
 )
 from world_sim.living_world import (
@@ -76,6 +77,7 @@ from world_sim.market_and_conflicts import (
     maybe_spawn_emergent_world_conflict,
     maybe_spawn_followup_guild_project,
     maybe_spawn_reconciliation_quest_and_thaw,
+    maybe_spawn_traveling_caravan,
     maybe_villager_contribute_to_project,
     recompute_market_prices,
     run_eatery_wholesale_orders,
@@ -108,6 +110,7 @@ from world_sim.models import (
     RelationshipEdge,
     ScheduleBlock,
     ScheduleMutation,
+    StewardTerm,
     TileCoord,
     VillageConflict,
     VillageQuest,
@@ -203,6 +206,10 @@ class VillageSimulation:
                 list(loaded.projects) if loaded.projects else create_initial_projects()
             )
             self.alliances: list[AlliancePact] = list(loaded.alliances) if loaded.alliances else []
+            self.steward: StewardTerm | None = loaded.steward
+            self._endorsed_steward_id: str | None = (
+                loaded.steward.endorsed_candidate_id if loaded.steward else None
+            )
             for k, v_cnt in (loaded.day_weather_counts or {}).items():
                 try:
                     self._day_weather_counts[WeatherType(k)] = int(v_cnt)
@@ -242,6 +249,8 @@ class VillageSimulation:
             self.conflicts = create_initial_conflicts()
             self.projects = create_initial_projects()
             self.alliances = []
+            self.steward = None
+            self._endorsed_steward_id = None
             align_relationships_with_conflicts(self.relationships, self.conflicts)
             self.repo.save_snapshot(self.get_snapshot())
         try:
@@ -371,6 +380,12 @@ class VillageSimulation:
         craft_mastery_summary = (
             f"{villager.craft_mastery_tier.title()} Artisan (XP {villager.craft_xp})"
         )
+        steward_summary = (
+            f"{self.steward.steward_name} (elected Day {self.steward.elected_day}) — "
+            f"{self.steward.policy_title}: {self.steward.policy_effect}"
+            if self.steward
+            else None
+        )
         return WorldContextBrief(
             weatherCondition=self.weather.condition.value,
             weatherDescription=self.weather.description,
@@ -394,6 +409,7 @@ class VillageSimulation:
             activeProjects=project_lines,
             allianceSummary=alliance_summary,
             craftMasterySummary=craft_mastery_summary,
+            stewardSummary=steward_summary,
         )
 
     def _apply_conflict_updates_locked(
@@ -460,6 +476,26 @@ class VillageSimulation:
                     delta_trust=-10,
                     gossip=f"Debunked false rumor: {belief.claim[:80]}",
                 )
+            # v2.11 FEAT-V211-3: Public Rumor Fact-Check Notice (bounded <= 1/day) on Town Board!
+            fc_today = sum(
+                1 for p in self.bulletin_board if p.day == cur_day and p.post_id.startswith("post-factcheck-")
+            )
+            if fc_today < 1:
+                src_label = friendly_entity_name(target_id, {vid: v.name for vid, v in self.villagers.items()})
+                self.bulletin_board.append(
+                    BulletinPost(
+                        postId=f"post-factcheck-d{cur_day}-{new_id('fc')[-4:]}",
+                        author=f"{villager.name} ({villager.role})",
+                        title=f"🔍 Fact-Check: Rumor from {src_label} Debunked",
+                        body=f"{villager.name} publicly debunked the claim '{belief.claim[:100]}' attributed to {src_label} (-8 credibility).",
+                        zoneId=ZoneId.TOWN_SQUARE,
+                        day=cur_day,
+                        gameMinute=self.game_minute,
+                        readBy=[villager.id],
+                    )
+                )
+                if len(self.bulletin_board) > 14:
+                    del self.bulletin_board[:-14]
             if target_id in self.villagers and target_id != villager.id:
                 rumor_prop = ConflictProposal(
                     title="Village Rumor & Reputation Row",
@@ -545,6 +581,7 @@ class VillageSimulation:
             conflicts=list(self.conflicts),
             projects=list(self.projects),
             alliances=list(self.alliances),
+            steward=self.steward,
             dayWeatherCounts={k.value: v for k, v in self._day_weather_counts.items()},
         )
 
@@ -760,6 +797,8 @@ class VillageSimulation:
                 self._last_reset_conflict_titles = {c.title for c in self.conflicts}
                 self.projects = create_initial_projects()
                 self.alliances = []
+                self.steward = None
+                self._endorsed_steward_id = None
                 align_relationships_with_conflicts(self.relationships, self.conflicts)
                 sync_conflict_crisis_and_consequences(
                     conflicts=self.conflicts,
@@ -1114,6 +1153,24 @@ class VillageSimulation:
                     day=self.day,
                     game_minute=self.game_minute,
                 )
+                maybe_spawn_traveling_caravan(
+                    market=self.market,
+                    active_events=self.active_events,
+                    bulletin_board=self.bulletin_board,
+                    day=self.day,
+                    game_minute=self.game_minute,
+                )
+                if self.day >= 5 and self.game_minute >= 720 and self.steward is None:
+                    self.steward = run_village_steward_election(
+                        villagers=self.villagers,
+                        relationships=self.relationships,
+                        alliances=self.alliances,
+                        active_events=self.active_events,
+                        bulletin_board=self.bulletin_board,
+                        day=self.day,
+                        game_minute=self.game_minute,
+                        endorsed_candidate_id=self._endorsed_steward_id,
+                    )
                 if self.day in (5, 10) and self.game_minute >= 1080:
                     maybe_award_seasonal_craft_champion(
                         villagers=self.villagers,
@@ -2470,6 +2527,33 @@ class VillageSimulation:
             "playerGold": snap.player_avatar.gold,
             "playerReputation": snap.player_avatar.reputation,
             "playerInventory": dict(snap.player_avatar.inventory),
+        }
+
+    async def endorse_steward_async(self, *, candidate_id: str, caller_email: str = "") -> dict[str, Any]:
+        """Allow Rowan to endorse a candidate for the Day 5 Village Steward Election."""
+        _ = caller_email
+        async with self._lock:
+            if candidate_id not in self.villagers:
+                raise KeyError(f"Unknown candidate_id: {candidate_id}")
+            if self.steward is not None:
+                raise ValueError(f"{self.steward.steward_name} has already been elected Village Steward")
+            self._endorsed_steward_id = candidate_id
+            cand = self.villagers[candidate_id]
+            adjust_relationship(
+                self.relationships,
+                "player",
+                candidate_id,
+                delta_affinity=8,
+                delta_trust=6,
+                gossip=f"Rowan endorsed {cand.name} for Village Steward!",
+            )
+            snap = self.get_snapshot()
+        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._notify_snapshot(snap)
+        return {
+            "endorsedCandidateId": candidate_id,
+            "candidateName": cand.name,
+            "note": f"Rowan endorsed {cand.name} for the Day 5 Village Steward Election!",
         }
 
     def get_agent_history(self) -> AgentHistoryPayload:

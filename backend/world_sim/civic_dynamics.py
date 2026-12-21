@@ -22,6 +22,7 @@ from world_sim.models import (
     MarketState,
     RelationshipEdge,
     ScheduleMutation,
+    StewardTerm,
     VillageConflict,
     VillagerState,
     VillagerWant,
@@ -500,7 +501,7 @@ def compute_holistic_emotion(
 ) -> tuple[str, int, list[str]]:
     """Derive balanced mood, valence (-100..+100), and drivers via mean-reverting equilibrium (no -100 spiral!)."""
     drivers: list[str] = []
-    target = 10  # Neutral-warm village baseline
+    target = 0  # v2.11 BUG-V210-01: Neutral centered baseline preventing 79% positive proud drift
 
     # 1. Physiological needs (balanced positive & negative!)
     n = villager.needs
@@ -508,34 +509,34 @@ def compute_holistic_emotion(
         target -= 32
         drivers.append(f"Hungry ({n.hunger}/100)")
     elif n.hunger >= 65:
-        target += 14
+        target += 8
     if n.energy <= 20:
         target -= 26
         drivers.append(f"Exhausted ({n.energy}/100)")
     elif n.energy >= 65:
-        target += 14
+        target += 8
     if n.social <= 25:
         target -= 16
         drivers.append("Feeling isolated")
     elif n.social >= 65:
-        target += 12
+        target += 7
     if n.inspiration >= 65:
-        target += 10
+        target += 6
 
     if weather_condition in ("SUNNY", "BREEZY"):
-        target += 8
-    elif weather_condition == "THUNDERSTORM":
-        target -= 6
+        target += 5
+    elif weather_condition in ("RAIN", "THUNDERSTORM"):
+        target -= 12
 
     # 2. Objective progress & frustration
     frustrated_wants = [w for w in villager.wants if w.status == "FRUSTRATED"]
     if frustrated_wants:
-        target -= 16 * min(2, len(frustrated_wants))
+        target -= 18 * min(2, len(frustrated_wants))
         drivers.append(f"Frustrated: {frustrated_wants[0].title[:38]}")
     elif villager.wants:
         avg_sat = sum(w.satisfaction for w in villager.wants) / len(villager.wants)
-        if avg_sat >= 62:
-            target += 18
+        if avg_sat >= 65:
+            target += 10
             drivers.append("Objectives thriving")
 
     # 3. Conflict pressure & OPEN_CONFLICT crises (bounded target — never compounds every hour!)
@@ -600,13 +601,15 @@ def compute_holistic_emotion(
         mood = "bitter"
     elif valence <= -22:
         mood = "frustrated" if (frustrated_wants or worst_conflict) else "stressed"
-    elif valence <= -8:
+    elif valence <= -10:
         mood = "guarded" if (near_rival or worst_conflict) else "tense"
-    elif valence >= 50:
+    elif valence >= 58:
         mood = "proud" if any("thriving" in d or "won" in d.lower() for d in drivers) else "delighted"
+    elif valence >= 44:
+        mood = "delighted"
     elif valence >= 26:
         mood = "warm" if near_close_friend else "hopeful"
-    elif valence >= 8:
+    elif valence >= 6:
         mood = "content"
     else:
         mood = "thoughtful"
@@ -1378,3 +1381,113 @@ def maybe_form_village_alliances(
 def are_coalition_allies(alliances: list[AlliancePact], a: str, b: str) -> bool:
     """Return True if `a` and `b` belong to the same active AlliancePact."""
     return any(a in p.member_ids and b in p.member_ids for p in alliances)
+
+
+# =============================================================================
+# 7. v2.11 Day 5 Village Steward Election (Coalition-Aware 10-Villager Vote)
+# =============================================================================
+
+_STEWARD_POLICY_BY_VILLAGER: dict[str, tuple[Literal["FAIR_TRADE_REBATE", "HARVEST_FESTIVAL_SPIRIT", "ARTISAN_APPRENTICE_GRANT"], str, str]] = {
+    "clara-baker": ("HARVEST_FESTIVAL_SPIRIT", "Warm Hearth & Festival Charter", "+6 village inspiration & social cheer at gatherings"),
+    "nora-innkeeper": ("HARVEST_FESTIVAL_SPIRIT", "Lantern Hospitality Accord", "+6 village inspiration & social cheer at gatherings"),
+    "tariq-farmer": ("FAIR_TRADE_REBATE", "Fair Harvest Market Charter", "Balanced seasonal produce supply & fair square pricing"),
+    "mateo-fisher": ("FAIR_TRADE_REBATE", "Creek & Market Fair-Trade Charter", "Balanced seasonal river & square trade harmony"),
+    "mei-herbalist": ("HARVEST_FESTIVAL_SPIRIT", "Apothecary Wellness Charter", "+6 village calm, social warmth & herbal cheer"),
+    "owen-librarian": ("ARTISAN_APPRENTICE_GRANT", "Guild Archive & Mastery Grant", "+1 bonus craft XP on every completed artisan sale"),
+    "bram-blacksmith": ("ARTISAN_APPRENTICE_GRANT", "Master Forge & Craft Grant", "+1 bonus craft XP on every completed artisan sale"),
+    "darius-carpenter": ("ARTISAN_APPRENTICE_GRANT", "Timber Guild Apprenticeship Grant", "+1 bonus craft XP on every completed artisan sale"),
+    "elena-tailor": ("FAIR_TRADE_REBATE", "Loom & Craft Fair-Trade Charter", "Fair artisan trade & coalition solidarity"),
+    "priya-potter": ("ARTISAN_APPRENTICE_GRANT", "Ceramicists & Kiln Mastery Grant", "+1 bonus craft XP on every completed artisan sale"),
+}
+
+
+def run_village_steward_election(
+    *,
+    villagers: dict[str, VillagerState],
+    relationships: list[RelationshipEdge],
+    alliances: list[AlliancePact],
+    active_events: list[WorldEvent],
+    bulletin_board: list[BulletinPost],
+    day: int,
+    game_minute: int,
+    endorsed_candidate_id: str | None = None,
+) -> StewardTerm:
+    """v2.11 FEAT-V211-1: Hold a coalition-aware 10-villager election among top 3 high-reputation candidates."""
+    ranked = sorted(
+        villagers.values(),
+        key=lambda v: (v.reputation, v.craft_xp, v.gold, v.id),
+        reverse=True,
+    )
+    candidates = [v.id for v in ranked[:3]]
+    if endorsed_candidate_id and endorsed_candidate_id in villagers and endorsed_candidate_id not in candidates:
+        candidates = [*candidates[:2], endorsed_candidate_id]
+
+    tallies: dict[str, int] = {cid: 0 for cid in candidates}
+    for vid in villagers:
+        if vid in candidates:
+            tallies[vid] += 1
+            continue
+        best_cid = candidates[0]
+        best_score = -10**9
+        for cid in candidates:
+            score = _affinity_between(relationships, vid, cid) + (villagers[cid].reputation // 3)
+            if are_coalition_allies(alliances, vid, cid):
+                score += 25
+            if endorsed_candidate_id == cid and _affinity_between(relationships, "player", vid) >= 25:
+                score += 20
+            if score > best_score:
+                best_score = score
+                best_cid = cid
+        tallies[best_cid] += 1
+
+    winner_id = max(candidates, key=lambda cid: (tallies[cid], villagers[cid].reputation, villagers[cid].craft_xp))
+    winner = villagers[winner_id]
+    policy_code, policy_title, policy_effect = _STEWARD_POLICY_BY_VILLAGER.get(
+        winner_id,
+        ("ARTISAN_APPRENTICE_GRANT", "Willowbrook Guild Grant", "+1 bonus craft XP on artisan sales"),
+    )
+    winner.reputation = clamp_need(winner.reputation + 8)
+    winner.emotion_valence = min(100, winner.emotion_valence + 24)
+    if winner.needs.hunger > 20 and winner.needs.energy > 20:
+        winner.mood = "proud"
+
+    term = StewardTerm(
+        stewardId=winner.id,
+        stewardName=winner.name,
+        electedDay=day,
+        policyCode=policy_code,
+        policyTitle=policy_title,
+        policyEffect=policy_effect,
+        voteTallies={villagers[k].name: v for k, v in tallies.items()},
+        endorsedCandidateId=endorsed_candidate_id,
+    )
+    active_events.append(
+        WorldEvent(
+            eventId=_uid(f"evt-steward-d{day}"),
+            title=f"👑 Steward Inauguration: {winner.name}",
+            description=f"{winner.name} was elected Willowbrook Steward ({tallies[winner_id]}/{len(villagers)} votes), enacting '{policy_title}'.",
+            kind="FESTIVAL",
+            zoneId=ZoneId.TOWN_SQUARE,
+            day=day,
+            startMinute=game_minute,
+            endMinute=min(1440, game_minute + 75),
+            createdBy="village-council",
+            active=True,
+        )
+    )
+    tally_str = ", ".join(f"{villagers[k].name}: {v}" for k, v in tallies.items())
+    bulletin_board.append(
+        BulletinPost(
+            postId=f"post-steward-d{day}",
+            author="Willowbrook Civic Council",
+            title=f"👑 Elected Village Steward: {winner.name}!",
+            body=f"Day {day} Election ({tally_str}). {winner.name} enacted '{policy_title}': {policy_effect}.",
+            zoneId=ZoneId.TOWN_SQUARE,
+            day=day,
+            gameMinute=game_minute,
+            readBy=[],
+        )
+    )
+    if len(bulletin_board) > 14:
+        del bulletin_board[:-14]
+    return term

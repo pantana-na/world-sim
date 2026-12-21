@@ -286,6 +286,8 @@ def _format_world_context_block(world_context: WorldContextBrief | None) -> str:
         lines.append(f"Craft Mastery Standing: {world_context.craft_mastery_summary}")
     if world_context.alliance_summary:
         lines.append(f"Active Village Coalition / Alliance: {world_context.alliance_summary}")
+    if world_context.steward_summary:
+        lines.append(f"Elected Village Steward & Active Policy: {world_context.steward_summary}")
     if world_context.active_projects:
         lines.append("Cooperative Village Guild Projects: " + "; ".join(world_context.active_projects[:3]))
     if world_context.needs_summary:

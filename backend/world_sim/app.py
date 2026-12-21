@@ -43,6 +43,7 @@ from world_sim.models import (
     PlayerMoveRequest,
     ProjectContributeRequest,
     ResetRequest,
+    StewardEndorseRequest,
     WeatherState,
     WeatherUpdateRequest,
     WorldEvent,
@@ -994,6 +995,24 @@ def create_app(
                 project_id=project_id,
                 item_id=body.item_id,
                 gold_amount=body.gold_amount,
+                caller_email=caller,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return JSONResponse(status_code=status.HTTP_200_OK, content=res)
+
+    @app.post("/api/v1/world/steward/endorse", tags=["World"])
+    async def endorse_village_steward(
+        request: Request,
+        body: StewardEndorseRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        target = _resolve_sim(request)
+        try:
+            res = await target.endorse_steward_async(
+                candidate_id=body.candidate_id,
                 caller_email=caller,
             )
         except KeyError as exc:

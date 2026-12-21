@@ -52,11 +52,13 @@ export class VillageScene extends Phaser.Scene {
   private ambientOverlay: Phaser.GameObjects.Rectangle | null = null;
   private weatherOverlay: Phaser.GameObjects.Rectangle | null = null;
   private rainGraphics: Phaser.GameObjects.Graphics | null = null;
+  private focusGraphics: Phaser.GameObjects.Graphics | null = null;
   private lanternHalos: Phaser.GameObjects.Arc[] = [];
   private fireflies: FireflyParticle[] = [];
   private weatherCondition: WeatherType = 'SUNNY';
   private rainDrops: Array<{ x: number; y: number; len: number; speed: number }> = [];
   private selectedId: string | null = null;
+  private focusedParticipants: string[] = [];
   private followTargetId: string | null = null;
   private onSelectVillager: (id: string) => void = () => {};
   private onClickMapTile: (x: number, y: number) => void = () => {};
@@ -82,9 +84,49 @@ export class VillageScene extends Phaser.Scene {
 
   public setSelectedVillager(id: string | null): void {
     this.selectedId = id;
+    this.refreshVisualHighlights();
+  }
+
+  public setFocusedConversation(participantIds: string[]): void {
+    this.focusedParticipants = [...participantIds];
+    this.refreshVisualHighlights();
+    if (this.isReady && participantIds.length > 0) {
+      const points = this.getParticipantPositions(participantIds);
+      if (points.length > 0) {
+        const avgX = points.reduce((acc, p) => acc + p.x, 0) / points.length;
+        const avgY = points.reduce((acc, p) => acc + p.y, 0) / points.length;
+        this.cameras.main.pan(avgX, avgY, 320, 'Sine.easeInOut');
+      }
+    }
+  }
+
+  private getParticipantPositions(ids: string[]): Array<{ x: number; y: number }> {
+    const pts: Array<{ x: number; y: number }> = [];
+    for (const id of ids) {
+      if (id === 'player' && this.playerVis) {
+        pts.push({ x: this.playerVis.container.x, y: this.playerVis.container.y });
+      } else {
+        const vis = this.visuals.get(id);
+        if (vis) pts.push({ x: vis.container.x, y: vis.container.y });
+      }
+    }
+    return pts;
+  }
+
+  private refreshVisualHighlights(): void {
+    const hasFocus = this.focusedParticipants.length > 0;
     for (const [vid, vis] of this.visuals.entries()) {
-      vis.ring.setVisible(vid === id);
-      vis.bubbleBg.setStrokeStyle(vid === id ? 2 : 1, vid === id ? 0x38bdf8 : 0x64748b);
+      const isFocused = this.focusedParticipants.includes(vid);
+      const isSelected = vid === this.selectedId;
+      vis.ring.setVisible(isSelected || isFocused);
+      vis.ring.setStrokeStyle(2, isFocused ? 0xfbbf24 : 0x38bdf8);
+      vis.ring.setFillStyle(isFocused ? 0xfbbf24 : 0x38bdf8, isFocused ? 0.28 : 0.2);
+      vis.bubbleBg.setStrokeStyle(
+        isFocused || isSelected ? 2 : 1,
+        isFocused ? 0xfbbf24 : isSelected ? 0x38bdf8 : 0x64748b,
+      );
+      vis.bubbleContainer.setAlpha(hasFocus && !isFocused ? 0.28 : 1);
+      vis.container.setAlpha(hasFocus && !isFocused ? 0.65 : 1);
     }
   }
 
@@ -124,6 +166,7 @@ export class VillageScene extends Phaser.Scene {
     if (snapshot.playerAvatar) {
       this.upsertPlayerAvatar(snapshot.playerAvatar);
     }
+    this.refreshVisualHighlights();
   }
 
   public create(): void {
@@ -150,6 +193,7 @@ export class VillageScene extends Phaser.Scene {
       .setDepth(185);
 
     this.rainGraphics = this.add.graphics().setDepth(190);
+    this.focusGraphics = this.add.graphics().setDepth(178);
     for (let i = 0; i < 90; i++) {
       this.rainDrops.push({
         x: Math.random() * WORLD_WIDTH,
@@ -454,12 +498,35 @@ export class VillageScene extends Phaser.Scene {
     }
 
     if (this.followTargetId) {
-      const targetContainer =
-        this.followTargetId === 'player'
-          ? this.playerVis?.container
-          : this.visuals.get(this.followTargetId)?.container;
-      if (targetContainer) {
-        this.cameras.main.centerOn(targetContainer.x, targetContainer.y);
+      if (this.followTargetId === 'conversation' && this.focusedParticipants.length > 0) {
+        const pts = this.getParticipantPositions(this.focusedParticipants);
+        if (pts.length > 0) {
+          const avgX = pts.reduce((acc, p) => acc + p.x, 0) / pts.length;
+          const avgY = pts.reduce((acc, p) => acc + p.y, 0) / pts.length;
+          this.cameras.main.centerOn(avgX, avgY);
+        }
+      } else {
+        const targetContainer =
+          this.followTargetId === 'player'
+            ? this.playerVis?.container
+            : this.visuals.get(this.followTargetId)?.container;
+        if (targetContainer) {
+          this.cameras.main.centerOn(targetContainer.x, targetContainer.y);
+        }
+      }
+    }
+
+    if (this.focusGraphics) {
+      this.focusGraphics.clear();
+      if (this.focusedParticipants.length >= 2) {
+        const pts = this.getParticipantPositions(this.focusedParticipants);
+        if (pts.length >= 2) {
+          const [a, b] = pts;
+          this.focusGraphics.lineStyle(2.5, 0xfbbf24, 0.78);
+          this.focusGraphics.lineBetween(a.x, a.y, b.x, b.y);
+          this.focusGraphics.strokeCircle(a.x, a.y, 20);
+          this.focusGraphics.strokeCircle(b.x, b.y, 20);
+        }
       }
     }
 

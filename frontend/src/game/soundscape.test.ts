@@ -4,6 +4,7 @@ import {
   COZY_SOUNDTRACK_TRACKS,
   getZoneSoundProfile,
   pickNextRandomTrackIndex,
+  SFX_ASSET_URLS,
   VillageSoundscape,
 } from './soundscape';
 import type { ZoneId } from '../types/world';
@@ -23,25 +24,29 @@ const ALL_12_ZONES: ZoneId[] = [
   'dock',
 ];
 
-describe('VillageSoundscape v2.6 audio-visual unit tests', () => {
-  it('defines 5 distinct cozy village soundtrack tracks with valid melodies', () => {
-    expect(COZY_SOUNDTRACK_TRACKS).toHaveLength(5);
+describe('VillageSoundscape v2.12.2 real MP3 music, preloaded spatial SFX & volume mixer tests', () => {
+  it('defines the 3 real Kevin MacLeod MP3 tracks under /music/', () => {
+    expect(COZY_SOUNDTRACK_TRACKS).toHaveLength(3);
     const titles = new Set(COZY_SOUNDTRACK_TRACKS.map((t) => t.title));
-    expect(titles.size).toBe(5);
+    expect(titles).toEqual(new Set(['Celtic Impulse', 'Folk Round', 'Hidden Past']));
     for (const track of COZY_SOUNDTRACK_TRACKS) {
-      expect(track.notesHz.length).toBeGreaterThanOrEqual(8);
-      expect(track.bassHz.length).toBeGreaterThanOrEqual(4);
-      expect(track.tempoBpm).toBeGreaterThanOrEqual(60);
+      expect(track.url.startsWith('/music/')).toBe(true);
+      expect(track.url.endsWith('.mp3')).toBe(true);
     }
   });
 
-  it('maps every one of the 12 village zones to a spatial ambience profile', () => {
+  it('maps all 12 village zones & weather/festival/ui cues to preloaded /sfx/*.mp3 assets', () => {
+    expect(Object.keys(SFX_ASSET_URLS)).toHaveLength(12);
+    for (const url of Object.values(SFX_ASSET_URLS)) {
+      expect(url.startsWith('/sfx/')).toBe(true);
+      expect(url.endsWith('.mp3')).toBe(true);
+    }
     for (const z of ALL_12_ZONES) {
       const prof = getZoneSoundProfile(z);
       expect(prof.zoneId).toBe(z);
       expect(prof.label.length).toBeGreaterThan(4);
-      expect(prof.bedFilterHz).toBeGreaterThan(100);
-      expect(prof.bedGain).toBeGreaterThan(0);
+      expect(prof.sfxUrl.startsWith('/sfx/')).toBe(true);
+      expect(prof.baseGain).toBeGreaterThan(0);
     }
     expect(getZoneSoundProfile('inn').accentKind).toBe('hearth_murmur');
     expect(getZoneSoundProfile('forge').accentKind).toBe('forge_anvil');
@@ -49,14 +54,20 @@ describe('VillageSoundscape v2.6 audio-visual unit tests', () => {
     expect(getZoneSoundProfile('park').accentKind).toBe('park_birds');
   });
 
-  it('updates spatial state cleanly across zone, weather, festival, voice toggle & skipTrack', () => {
+  it('supports independent Music, SFX & Voice volume clamping, mutes, spatial updates & track skip', () => {
     const s = new VillageSoundscape();
     const initialTrack = s.getCurrentTrack().id;
     const nextTrack = s.skipTrack();
     expect(nextTrack.id).not.toBe(initialTrack);
 
+    s.setMusicVolume(0.25);
+    s.setSfxVolume(0.8);
+    s.setVoiceVolume(1.5); // Clamps to 1.0
     s.updateWorldAudio({ zone: 'inn', weather: 'RAIN', hasActiveFestival: true });
     const st = s.getAudioState();
+    expect(st.musicVolume).toBeCloseTo(0.25, 3);
+    expect(st.sfxVolume).toBeCloseTo(0.8, 3);
+    expect(st.voiceVolume).toBeCloseTo(1.0, 3);
     expect(st.currentZone).toBe('inn');
     expect(st.weather).toBe('RAIN');
     expect(st.festivalActive).toBe(true);

@@ -7,7 +7,7 @@ lifecycle_status: ACTIVE
 owner_id: team-world-sim
 owner_email: pantana@google.com
 policy_source: LOCAL_FALLBACK_DEGRADED
-as_of_timestamp: "2026-12-21T21:58:00Z"
+as_of_timestamp: "2026-12-21T22:40:00Z"
 services:
   - svc-world-sim-gateway
   - svc-world-sim-village-agent
@@ -36,7 +36,7 @@ requirements:
 
 ## 2. Verification Evidence
 - **Python Lint & Typecheck:** `ruff check backend/ agents/ evals/ tests/` (0 errors) + `mypy backend/ agents/ evals/` (0 errors across 19 source files)
-- **Python Unit + Hypothesis PBT:** `167/167` passing across 40 test suites (`tests/unit/` + `tests/property/`, including `v2.2`–`v2.12.1` bug-fix regression suites).
+- **Python Unit + Hypothesis PBT:** `169/169` passing across 40 test suites (`tests/unit/` + `tests/property/`, including `v2.2`–`v2.12.2` TTS verbatim speech, active loan pinning, sleep-hunger floor & bug-fix regression suites).
 - **Frontend TypeScript, Vitest + `fast-check` PBT & Build:** `23/23` passing (including `soundscape.test.ts` 5-track non-repeating shuffle & 12-zone spatial SFX tests) + clean `vite build`.
 - **Agent Evaluation Gate:** `evals/run_eval.py` passing (`6/6` dataset + `2/2` `v2.1` + `2/2` `v2.2` conflict/market parser safety checks).
 - **Governance Validators:** `validate_waf_saif.py --workload-type hybrid --strict` (`10/10`) and `validate_sdlc_gate.py --phase all --strict`.
@@ -61,7 +61,8 @@ requirements:
 | `2026-12-21` | `v2.10` Autonomous Cycle 9 Village Coalitions, Multi-Day Weather Fronts, Craft Mastery Tiers & `v2.9` Fixes (`feat/sim-loop-v2.10`) | Done | Verified across a full 10-day `4×`-speed playtest (`30m 07s`, `0` Cloud Run errors, **`0.00%` (`0/2,350`) `hunger==0`**, **`0` hungry-positive bugs**, **`0` Visitor mentions**, **`222` trades / `3,792g` new all-time volume record**, exact `1,025g` conservation, **`4/4` seasonal Guild Projects completed on exact 2-day cadence (Days 2, 4, 6, 8)**, **`3/3` Village Coalitions with live coordinated Town Council votes**, `80` alliance / `146` weather-front / `55` project dialogue mentions, `3/3` live `gemini-3.8-flash-tts` HTTP 200). Identified `proud` mood over-indexing (`79%`), low Grandmaster XP bar (`18`), and lead-builder wage concentration. |
 | `2026-12-21` | `v2.11` Autonomous Cycle 10 Day 5 Village Steward Election, Traveling Caravan, Fact-Check Board & `v2.10` Calibration (`feat/sim-loop-v2.11`) | Done | Verified across a full 10-day `4×`-speed playtest (`30m 13s`, `0` Cloud Run errors, **`227` trades / `3,654g`**, exact `1,025g` conservation, **unprecedented `88g–115g` wallet equalization across all 10 villagers**, balanced `62.3%` pos / `26.1%` neg / `11.7%` neu moods with `proud` cut `1,084 → 16`, realistic `38/12/5` rel tiers, `56–98` rep spread, elite `4` GM / `5` M / `1` J mastery curve, Day 5 Steward Election nail-biter (`Bram 4–3–3`), `2/2` Traveling Caravans (`48` mentions), `2` live public Fact-Check notices including NPC-to-NPC debunking, `3/3` live `gemini-3.8-flash-tts` HTTP 200). Identified `MEAL` craft XP omission & Steward policy wiring. |
 | `2026-12-21` | `v2.12` Autonomous Cycle 11 Active Steward Policy Mechanics, Day 7 Harvest Fair, Celebration Days & Cooperative Micro-Loans (`feat/sim-loop-v2.12`) | Done | Verified across a full 10-day `4×`-speed playtest (`30m 17s`, `0` Cloud Run errors, **`0.00%` starvation**, **`0` hungry-pos**, **`0` slivers**, **`230` trades / `3,984g` all-time record volume**, exact `1,025g` conservation, `63.6%/23.5%/12.9%` moods, `10/10` Celebration Days, Day 5 Steward `Priya 5–4–1`, Day 7 Harvest Fair Champions `Nora & Priya`, `2` Community Micro-Loans including live repayment, `3/3` live `gemini-3.8-flash-tts` HTTP 200). |
-| `2026-12-21` | `v2.12.1` Final Bug-Fix-Only Pass (`fix/sim-loop-v2.12-bugfixes`) | Done | Fixed `BUG-V212-01` (meal XP / mastery curve `8/20/40`), `BUG-V212-02` (`archive_stale_emergent_conflicts` never evicts `MAJOR` conflicts), and `BUG-V212-03` (loan gossip grounding). Verified `167/167` Python + `23/23` Frontend + `6/6 + 2/2 + 2/2` Evals + `10/10` WAF/SAIF strict, deployed to `nonprod`, and halted autonomous loop per user request. |
+| `2026-12-21` | `v2.12.1` Stabilization Iteration 1/2 (`fix/sim-loop-v2.12-bugfixes`) | Done | Verified across a full 10-day `4×`-speed playtest (`30m 10s`, `0` Cloud Run errors, `0` hungry-pos, `0` slivers, `0` overnight chats, `BUG-V212-01` verified `5` GM/`5` M, `BUG-V212-02` verified `3/3` MAJOR conflicts preserved, `BUG-V212-03` verified live loan gossip). |
+| `2026-12-21` | `v2.12.2` Stabilization Iteration 2/2, `BUG-TTS-01` Fix, 3 MP3 Music Tracks, 12 Spatial SFX MP3s & Audio Mixer (`fix/sim-loop-v2.12.2-stability`) | Done | Removed `"Speak aloud naturally..."` TTS prefix (`BUG-TTS-01`), pinned active loans in `WorldContextBrief` (`BUG-V2121-01`), fixed sleeping `hunger==0` edge case (`BUG-V2121-02`); wired 3 Kevin MacLeod MP3s (`/music/*.mp3`), 12 preloaded spatial SFX MP3s (`/sfx/*.mp3`), and independent `Music / SFX / Voice` volume sliders + mutes in `App.tsx`. Verified `169/169` Python + `23/23` Frontend + `6/6 + 2/2 + 2/2` Evals + `10/10` WAF/SAIF strict. |
 | `TBD` | `v1.3` WAF/SAIF Hardening Pack (OTel, `VillageAgentRuntime`, Split Evals, Terraform SLO/DLP/TTL) | Planned | Gated behind `GATE_2A_PRE_CODE` |
 
 ## 4. RCA Log (`GOV-R13`)

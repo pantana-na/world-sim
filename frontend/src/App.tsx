@@ -77,6 +77,7 @@ export function App() {
   >({});
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [audioOn, setAudioOn] = useState(false);
+  const [audioMixerOpen, setAudioMixerOpen] = useState(false);
   const [audioState, setAudioState] = useState<AudioDebugState | null>(null);
   const [followMode, setFollowMode] = useState<'none' | 'selected' | 'player' | 'conversation'>('none');
   const [actionToast, setActionToast] = useState<string | null>(null);
@@ -968,9 +969,108 @@ export function App() {
               title={`Now playing: ${audioState.currentTrackTitle} (${audioState.zoneAmbienceLabel}) — click to shuffle next song`}
               onClick={() => soundRef.current?.skipTrack()}
             >
-              🎵 {audioState.currentTrackTitle.split(' ').slice(0, 2).join(' ')} ⏭
+              🎵 {audioState.currentTrackTitle} ⏭
             </button>
           )}
+          <div className="mixer-anchor">
+            <button
+              className={audioMixerOpen ? 'btn active' : 'btn'}
+              title="Adjust Music, SFX, and Voice (TTS) volume levels"
+              aria-expanded={audioMixerOpen}
+              onClick={() => setAudioMixerOpen((prev) => !prev)}
+            >
+              🎚️ Mixer
+            </button>
+            {audioMixerOpen && (
+              <div className="audio-mixer-popover" role="dialog" aria-label="Audio Volume Mixer">
+                <div className="row-between">
+                  <strong>🎚️ Audio Levels</strong>
+                  <button
+                    type="button"
+                    className="btn-link"
+                    onClick={() => setAudioMixerOpen(false)}
+                  >
+                    Close
+                  </button>
+                </div>
+                <label className="mixer-row">
+                  <span className="row-between">
+                    <span>
+                      <input
+                        type="checkbox"
+                        checked={audioState?.musicEnabled !== false}
+                        onChange={(e) => soundRef.current?.setMusicEnabled(e.target.checked)}
+                      />{' '}
+                      🎵 Music
+                    </span>
+                    <strong>{Math.round((audioState?.musicVolume ?? 0.45) * 100)}%</strong>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Music volume"
+                    min={0}
+                    max={100}
+                    value={Math.round((audioState?.musicVolume ?? 0.45) * 100)}
+                    onChange={(e) =>
+                      soundRef.current?.setMusicVolume(Number(e.target.value) / 100)
+                    }
+                  />
+                </label>
+                <label className="mixer-row">
+                  <span className="row-between">
+                    <span>
+                      <input
+                        type="checkbox"
+                        checked={audioState?.sfxEnabled !== false}
+                        onChange={(e) => soundRef.current?.setSfxEnabled(e.target.checked)}
+                      />{' '}
+                      🌿 SFX
+                    </span>
+                    <strong>{Math.round((audioState?.sfxVolume ?? 0.65) * 100)}%</strong>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="SFX volume"
+                    min={0}
+                    max={100}
+                    value={Math.round((audioState?.sfxVolume ?? 0.65) * 100)}
+                    onChange={(e) =>
+                      soundRef.current?.setSfxVolume(Number(e.target.value) / 100)
+                    }
+                  />
+                </label>
+                <label className="mixer-row">
+                  <span className="row-between">
+                    <span>
+                      <input
+                        type="checkbox"
+                        checked={audioState?.voiceEnabled !== false}
+                        onChange={(e) => soundRef.current?.setVoiceEnabled(e.target.checked)}
+                      />{' '}
+                      🗣️ Voice
+                    </span>
+                    <strong>{Math.round((audioState?.voiceVolume ?? 0.9) * 100)}%</strong>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Voice volume"
+                    min={0}
+                    max={100}
+                    value={Math.round((audioState?.voiceVolume ?? 0.9) * 100)}
+                    onChange={(e) =>
+                      soundRef.current?.setVoiceVolume(Number(e.target.value) / 100)
+                    }
+                  />
+                </label>
+                {audioState && (
+                  <div className="muted">
+                    Track: <strong>{audioState.currentTrackTitle}</strong> ·{' '}
+                    {audioState.zoneAmbienceLabel}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
           <button className="btn danger" onClick={() => setConfirmResetOpen(true)}>
             Reset
           </button>

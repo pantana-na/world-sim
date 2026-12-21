@@ -1204,3 +1204,37 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+.mixer-anchor {
+  position: relative;
+  display: inline-flex;
+}
+
+.audio-mixer-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 60;
+  width: 248px;
+  background: rgba(15, 23, 42, 0.97);
+  border: 1px solid #38bdf8;
+  border-radius: 10px;
+  box-shadow: 0 12px 28px rgba(2, 6, 23, 0.65);
+  padding: 0.7rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  font-size: 0.78rem;
+}
+
+.mixer-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.mixer-row input[type='range'] {
+  width: 100%;
+  accent-color: #38bdf8;
+  cursor: pointer;
+}

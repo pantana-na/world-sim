@@ -16,6 +16,8 @@ data/
 .env.*
 docs/
 specs/
+/music/
+/sfx/
 terraform/.terraform/
 terraform/*.tfstate*
 ~/

@@ -590,6 +590,14 @@ sequenceDiagram
   3. **`BUG-V212-03` (Community Micro-Loan Prompt Grounding):** Appended issued and repaid community loan notes to both lender and borrower `known_gossip` so Gemini 4 villagers naturally remember and thank neighbors for zero-interest aid.
   - **Verification:** `167/167` Python Unit + Hypothesis PBT + `23/23` Frontend Vitest/`fast-check` + `6/6 + 2/2 + 2/2` Evals + `10/10` WAF/SAIF strict.
 
+### Completed Stabilization & Audio Asset Pass (`v2.12.2` — Branch `fix/sim-loop-v2.12.2-stability`)
+- **Bugs Fixed & Audio Upgrades:**
+  1. **`BUG-TTS-01` (Pure Verbatim Gemini TTS Speech):** Removed `"Speak aloud naturally in a <mood> tone (...): "` prompt prefix in `backend/world_sim/tts.py`, passing pure verbatim `safe_text` to `gemini-3.8-flash-tts` (verified via live audio transcription to eliminate spoken instruction leaks & short-phrase distortions).
+  2. **`BUG-V2121-01` (Active Loan Prompt Pinning):** Pinned `ACTIVE` `CommunityLoan` summaries directly into `WorldContextBrief.known_gossip` so active loans never roll off `known_gossip[-4:]`.
+  3. **`BUG-V2121-02` (Zero-Starvation Sleep & Eating Edge Case):** Allowed meal settlement when scheduled `EATING` at `hunger <= 25` and restored critically hungry sleepers (`< 25`) to a `30` home-kitchen snack floor.
+  4. **Real MP3 Soundtrack, 12 Preloaded Spatial SFX MP3s & Audio Mixer:** Bundled the 3 Kevin MacLeod MP3 tracks (`/music/*.mp3`, non-repeating random shuffle, Skip, TTS ducking) and 12 spatial SFX MP3s (`/sfx/*.mp3`) into `frontend/public/` + `soundscape.ts`, and added an independent **🎚️ Mixer** popover (`Music / SFX / Voice` sliders + mute toggles persisted to `localStorage`) in `App.tsx`.
+  - **Verification:** `169/169` Python Unit + Hypothesis PBT + `23/23` Frontend Vitest/`fast-check` + `6/6 + 2/2 + 2/2` Evals + `10/10` WAF/SAIF strict.
+
 ### Queued Hardening Increment (`v1.3` — Pending `GATE_2A_PRE_CODE`)
 - **Step 1 (`WAF-01`, `SAIF-EDH`):** Implement `backend/world_sim/telemetry.py` (W3C `traceparent` / `X-Cloud-Trace-Context` OTel middleware + DLP-safe `CloudJsonLogFormatter` + `X-Trace-Id` header).
   - **Unit Tests:** Verify `traceparent` extraction, JSON Cloud Logging schema, `X-Trace-Id` header, and PII scrubbing.

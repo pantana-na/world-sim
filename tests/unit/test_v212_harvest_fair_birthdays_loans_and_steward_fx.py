@@ -156,3 +156,110 @@ def test_bug_v212_02_archive_never_evicts_major_conflicts() -> None:
     emergents = [c for c in archived if c.scope == "EMERGENT"]
     assert len(majors) == 3
     assert len(emergents) == 3
+
+
+def test_bug_tts_01_pure_verbatim_text_sent_without_instruction_prefix() -> None:
+    import asyncio
+
+    from world_sim.tts import GeminiTtsService, wrap_pcm16_as_wav
+
+    captured_prompts: list[str] = []
+
+    def fake_synth(_proj: str, _loc: str, _mdl: str, _voice: str, prompt: str) -> bytes:
+        captured_prompts.append(prompt)
+        return wrap_pcm16_as_wav(b"\x00\x01" * 100)
+
+    svc = GeminiTtsService(project="test-proj", synthesize_fn=fake_synth)
+    speech = asyncio.run(
+        svc.synthesize(
+            speaker_id="player",
+            text="Good morning Clara, how is the bread baking?",
+            mood="warm",
+        )
+    )
+    assert speech.voice_name == "Orus"
+    assert len(captured_prompts) == 1
+    assert captured_prompts[0] == "Good morning Clara, how is the bread baking?"
+    assert "speak aloud" not in captured_prompts[0].lower()
+    assert "warm tone" not in captured_prompts[0].lower()
+
+
+def test_bug_v2121_01_active_loan_pinned_in_world_context_and_v2121_02_sleep_hunger_floor() -> None:
+    from world_sim.models import ActivityType, CommunityLoan
+
+    sim = VillageSimulation(repository=SqliteWorldRepository(":memory:"))
+    tariq = sim.villagers["tariq-farmer"]
+    tariq.known_gossip = [f"Unrelated village rumor {i}" for i in range(8)]
+    sim.community_loans = [
+        CommunityLoan(
+            loanId="loan-pin-1",
+            lenderId="bram-blacksmith",
+            borrowerId="tariq-farmer",
+            amountGold=20,
+            issuedDay=3,
+            status="ACTIVE",
+        )
+    ]
+    ctx = sim._build_world_context_locked(tariq, counterpart_id="player")
+    assert any("20g zero-interest community loan from Bram" in g for g in ctx.known_gossip)
+
+    # BUG-V2121-02: Entering SLEEPING at hunger=0 gets midnight-snack floor so nobody sleeps all night at 0
+    bram = sim.villagers["bram-blacksmith"]
+    bram.activity = ActivityType.SLEEPING
+    bram.needs.hunger = 0
+    sim.game_minute = 60  # 01:00 AM sleeping
+    sim.step_deterministic(ticks=1, persist=False)
+    assert bram.needs.hunger >= 25
+
+
+def test_bug_tts_01_pure_verbatim_text_sent_without_instruction_prefix() -> None:
+    import asyncio
+    from world_sim.tts import GeminiTtsService, wrap_pcm16_as_wav
+
+    captured_prompts: list[str] = []
+
+    def fake_synth(_proj: str, _loc: str, _mdl: str, _voice: str, prompt: str) -> bytes:
+        captured_prompts.append(prompt)
+        return wrap_pcm16_as_wav(b"\x00\x01" * 100)
+
+    svc = GeminiTtsService(project="test-proj", synthesize_fn=fake_synth)
+    speech = asyncio.run(
+        svc.synthesize(
+            speaker_id="player",
+            text="Good morning Clara, how is the bread baking?",
+            mood="warm",
+        )
+    )
+    assert speech.voice_name == "Orus"
+    assert len(captured_prompts) == 1
+    assert captured_prompts[0] == "Good morning Clara, how is the bread baking?"
+    assert "speak aloud" not in captured_prompts[0].lower()
+    assert "warm tone" not in captured_prompts[0].lower()
+
+
+def test_bug_v2121_01_active_loan_pinned_in_world_context_and_v2121_02_sleep_hunger_floor() -> None:
+    from world_sim.models import ActivityType, CommunityLoan
+
+    sim = VillageSimulation(repository=SqliteWorldRepository(":memory:"))
+    tariq = sim.villagers["tariq-farmer"]
+    tariq.known_gossip = [f"Unrelated village rumor {i}" for i in range(8)]
+    sim.community_loans = [
+        CommunityLoan(
+            loanId="loan-pin-1",
+            lenderId="bram-blacksmith",
+            borrowerId="tariq-farmer",
+            amountGold=20,
+            issuedDay=3,
+            status="ACTIVE",
+        )
+    ]
+    ctx = sim._build_world_context_locked(tariq, counterpart_id="player")
+    assert any("20g zero-interest community loan from Bram" in g for g in ctx.known_gossip)
+
+    # BUG-V2121-02: Entering SLEEPING at hunger=0 gets midnight-snack floor so nobody sleeps all night at 0
+    bram = sim.villagers["bram-blacksmith"]
+    bram.activity = ActivityType.SLEEPING
+    bram.needs.hunger = 0
+    sim.game_minute = 60  # 01:00 AM sleeping
+    sim.step_deterministic(ticks=1, persist=False)
+    assert bram.needs.hunger >= 25

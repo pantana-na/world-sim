@@ -282,8 +282,10 @@ class GeminiTtsService:
         if not self.project and self._synthesize_fn is _default_vertex_tts_call:
             raise TtsUnavailableError("GCP_PROJECT_ID is not configured for live Vertex AI Gemini TTS")
 
-        tone_dir = f" in a {mood_clean} tone" if mood_clean else ""
-        tts_prompt = f"Speak aloud naturally{tone_dir} ({profile.style_hint}): {safe_text}"
+        # v2.12.2 BUG-TTS-01: Pass pure verbatim safe_text (NO "Speak aloud naturally..." prefix!)
+        # Live Vertex AI transcription proved prefixes leak into spoken audio & distort short lines,
+        # while the prebuilt voice profile already supplies the character's gender-matched timbre.
+        tts_prompt = safe_text
 
         models_to_try = [self.primary_model]
         if self.fallback_model and self.fallback_model != self.primary_model:

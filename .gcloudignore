@@ -17,4 +17,6 @@ data
 !.env.example
 terraform/.terraform
 terraform/*.tfstate*
+/music
+/sfx
 ~

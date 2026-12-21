@@ -395,11 +395,26 @@ class VillageSimulation:
             if self.steward
             else None
         )
+        # v2.12.2 BUG-V2121-01: Pin any ACTIVE CommunityLoan involving this villager so it never rolls off known_gossip[-4:]
+        pinned_gossip = list(villager.known_gossip[-4:])
+        for ln in self.community_loans:
+            if ln.status != "ACTIVE":
+                continue
+            if villager.id == ln.borrower_id:
+                l_name = self.villagers[ln.lender_id].name if ln.lender_id in self.villagers else ln.lender_id
+                note = f"Active {ln.amount_gold}g zero-interest community loan from {l_name} (issued Day {ln.issued_day})"
+                if note not in pinned_gossip:
+                    pinned_gossip = [*pinned_gossip[-3:], note]
+            elif villager.id == ln.lender_id:
+                b_name = self.villagers[ln.borrower_id].name if ln.borrower_id in self.villagers else ln.borrower_id
+                note = f"Extended {ln.amount_gold}g zero-interest community loan to {b_name} (issued Day {ln.issued_day})"
+                if note not in pinned_gossip:
+                    pinned_gossip = [*pinned_gossip[-3:], note]
         return WorldContextBrief(
             weatherCondition=self.weather.condition.value,
             weatherDescription=self.weather.description,
             activeEvents=active_evts,
-            knownGossip=list(villager.known_gossip[-4:]),
+            knownGossip=pinned_gossip,
             bulletinHeadlines=bulletins,
             relationshipSummary=rel_summary,
             needsSummary=needs_summary,
@@ -1008,8 +1023,16 @@ class VillageSimulation:
                     tick_villager_needs(villager, 1)
                     maybe_apply_need_detour(villager, self.game_minute, total_minute=now_total_step)
                 # Speed-invariant meal settlement: NEVER skips a 30-45m EATING block at 4x speed!
+                # v2.12.2 BUG-V2121-02: Also settle if scheduled EATING while walking in critically hungry,
+                # and grant a home kitchen snack if entering SLEEPING critically hungry so nobody sleeps at hunger==0!
+                sched_blk = active_schedule_block(villager, self.game_minute)
+                if villager.activity == ActivityType.SLEEPING and villager.needs.hunger < 25:
+                    villager.needs.hunger = 30
                 if (
-                    villager.activity == ActivityType.EATING
+                    (
+                        villager.activity == ActivityType.EATING
+                        or (sched_blk.activity == ActivityType.EATING and villager.needs.hunger <= 25)
+                    )
                     and villager.needs.hunger < 72
                     and (now_total_step - self._last_meal_minute.get(villager.id, -1000)) >= 60
                 ):

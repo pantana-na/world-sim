@@ -744,14 +744,14 @@ def create_app(
         request: Request,
         _caller: str = Depends(resolve_authenticated_caller),
     ) -> dict[str, Any]:
-        return _resolve_sim(request).get_agent_observation().model_dump(mode="json", by_alias=True)
+        return (await _resolve_sim(request).get_agent_observation_async()).model_dump(mode="json", by_alias=True)
 
     @app.get("/api/v1/agent/history", response_model=AgentHistoryPayload, tags=["Agent API"])
     async def get_agent_history(
         request: Request,
         _caller: str = Depends(resolve_authenticated_caller),
     ) -> dict[str, Any]:
-        return _resolve_sim(request).get_agent_history().model_dump(mode="json", by_alias=True)
+        return (await _resolve_sim(request).get_agent_history_async()).model_dump(mode="json", by_alias=True)
 
     @app.get("/api/v1/agent/feedback", tags=["Agent API"])
     async def list_agent_feedback(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:

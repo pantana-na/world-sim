@@ -172,6 +172,7 @@ def pick_freshness_hook(
     bulletin_board: list[BulletinPost],
     quests: list[VillageQuest],
     turn_seed: int,
+    current_day: int | None = None,
 ) -> str:
     """Select a grounded, rotating conversation curiosity hook from live Willowbrook state."""
     hooks: list[str] = []
@@ -183,8 +184,13 @@ def pick_freshness_hook(
     for belief in villager.beliefs[-3:]:
         status = "debunked" if belief.debunked else ("verified" if belief.verified else "unverified rumor")
         hooks.append(f"Ask about or react to this {status}: '{belief.claim}' (from {friendly_entity_name(belief.source)}).")
-    if bulletin_board:
-        latest = bulletin_board[-1]
+    fresh_bulletins = (
+        [p for p in bulletin_board if (current_day - p.day) <= 2]
+        if current_day is not None
+        else list(bulletin_board)
+    )
+    if fresh_bulletins:
+        latest = fresh_bulletins[-1]
         hooks.append(f"Bring up the Town Square bulletin '{latest.title}': {latest.body[:90]}")
     open_q = [q for q in quests if q.status in ("OPEN", "ACTIVE")]
     if open_q:
@@ -197,6 +203,22 @@ def pick_freshness_hook(
     if not hooks:
         return "Share a fresh observation about your craft, the village quarter, or a neighbor's plans."
     return hooks[turn_seed % len(hooks)]
+
+
+_ENTITY_NAMES_LOWER: frozenset[str] = frozenset({"clara", "bram", "mei", "owen", "tariq", "nora"})
+_BELIEF_TOKEN_RE = re.compile(r"[a-z]{4,}")
+_BELIEF_NOISE_WORDS: frozenset[str] = frozenset(
+    {"this", "that", "with", "from", "have", "been", "were", "about", "they", "their", "just", "only", "down", "still", "very", "now"}
+)
+
+
+def _belief_topic_signature(text: str) -> tuple[frozenset[str], frozenset[str]]:
+    """Extract (named_entities, non-numeric_topic_tokens) to supersede outdated numeric updates cleanly."""
+    lowered = re.sub(r"\b\d+g?\b", " ", text.lower())
+    words = [w for w in _BELIEF_TOKEN_RE.findall(lowered) if w not in _BELIEF_NOISE_WORDS]
+    entities = frozenset(w for w in words if w in _ENTITY_NAMES_LOWER)
+    topics = frozenset(w for w in words if w not in _ENTITY_NAMES_LOWER)
+    return entities, topics
 
 
 def prune_stale_beliefs(villager: VillagerState, current_day: int, max_age_days: int = 3) -> int:
@@ -218,16 +240,27 @@ def upsert_villager_belief(
     debunked: bool,
     day: int,
 ) -> tuple[VillagerBelief, str | None]:
-    """Insert or update a structured belief; return original rumor source if a rumor was just debunked."""
+    """Insert or update a structured belief (with entity+topic superseding); return source if newly debunked."""
     norm = " ".join(claim.lower().split())
+    new_entities, new_topics = _belief_topic_signature(claim)
     debunked_source: str | None = None
     for existing in villager.beliefs:
         ex_norm = " ".join(existing.claim.lower().split())
-        overlap = (norm in ex_norm) or (ex_norm in norm) or (
+        ex_entities, ex_topics = _belief_topic_signature(existing.claim)
+        exact_overlap = (norm in ex_norm) or (ex_norm in norm) or (
             len(set(norm.split()) & set(ex_norm.split())) >= max(3, min(len(norm.split()), len(ex_norm.split())) - 1)
         )
-        if overlap:
+        topic_supersede = bool(
+            new_entities
+            and new_entities == ex_entities
+            and (
+                len(new_topics & ex_topics) >= 2
+                or ({"purse", "gold", "coin", "coins", "bulletin"} & new_topics and {"purse", "gold", "coin", "coins", "bulletin"} & ex_topics)
+            )
+        )
+        if exact_overlap or topic_supersede:
             was_debunked = existing.debunked
+            existing.claim = claim[:200]
             existing.confidence = max(0.0, min(1.0, float(confidence)))
             existing.verified = bool(verified) and not bool(debunked)
             existing.debunked = bool(debunked)
@@ -611,17 +644,67 @@ def apply_weather_shelter(villager: VillagerState, weather: WeatherState, cur_mi
 
 
 def create_scheduled_festival_event(day: int) -> WorldEvent | None:
-    """Return a scheduled recurring village festival for Day 2+ evenings."""
+    """Return varied rotating village events across days (v2.3 — no repetitive Lantern Festival every 2 days)."""
+    if day < 2:
+        return None
+    even_rotation: tuple[tuple[str, str, str, str, ZoneId, int, int], ...] = (
+        (
+            "lantern",
+            "Willowbrook Lantern Festival",
+            "Villagers gather in Town Square at dusk with warm lanterns, pastries, and stories.",
+            "FESTIVAL",
+            ZoneId.TOWN_SQUARE,
+            1080,
+            1260,
+        ),
+        (
+            "artisan-fair",
+            "Artisan Craft & Barter Fair",
+            "Blacksmiths, bakers, herbalists, and bookbinders showcase handmade wares in Town Square.",
+            "MERCHANT",
+            ZoneId.TOWN_SQUARE,
+            600,
+            840,
+        ),
+        (
+            "storytelling",
+            "Whispering Park Storytelling Night",
+            "Owen and Mei host an intimate evening of village folklore, herbal tea, and acoustic melodies.",
+            "FESTIVAL",
+            ZoneId.PARK,
+            1080,
+            1240,
+        ),
+        (
+            "cider-market",
+            "Mid-Season Harvest & Cider Market",
+            "Tariq, Clara, and Nora set up festive stalls of fresh berries, warm loaves, and spiced stew.",
+            "MERCHANT",
+            ZoneId.TOWN_SQUARE,
+            540,
+            780,
+        ),
+        (
+            "council-feast",
+            "Willowbrook Civic Council & Hearth Feast",
+            "Neighbors gather at Lantern Inn to debate village zoning, fair pricing, and shared prosperity over stew.",
+            "FESTIVAL",
+            ZoneId.INN,
+            1080,
+            1260,
+        ),
+    )
     if day % 2 == 0:
+        slug, title, desc, kind, zone, start_m, end_m = even_rotation[((day // 2) - 1) % len(even_rotation)]
         return WorldEvent(
-            eventId=f"evt-lantern-day-{day}",
-            title="Willowbrook Lantern Festival",
-            description="Villagers gather in Town Square at dusk with warm lanterns, pastries, and stories.",
-            kind="FESTIVAL",
-            zoneId=ZoneId.TOWN_SQUARE,
+            eventId=f"evt-{slug}-day-{day}",
+            title=title,
+            description=desc,
+            kind=kind,  # type: ignore[arg-type]
+            zoneId=zone,
             day=day,
-            startMinute=1080,
-            endMinute=1260,
+            startMinute=start_m,
+            endMinute=end_m,
             createdBy="village-calendar",
             active=True,
         )

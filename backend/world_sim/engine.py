@@ -48,13 +48,17 @@ from world_sim.market_and_conflicts import (
     apply_player_mediation,
     apply_stance_shift,
     archive_stale_emergent_conflicts,
+    compute_opposing_faction_friction,
+    consume_villager_daily_items,
     create_emergent_conflict,
     create_initial_conflicts,
     create_initial_market,
     decay_market_demand,
     evaluate_villager_wants,
     execute_coin_trade,
+    maybe_evaluate_organic_stance_shift,
     maybe_npc_market_trade,
+    maybe_spawn_emergent_world_conflict,
     recompute_market_prices,
     seed_villager_economy_and_wants,
     settle_villager_meal,
@@ -245,7 +249,8 @@ class VillageSimulation:
             for e in self.active_events
             if e.active or (e.day == self.day and e.end_minute > self.game_minute)
         ][-3:]
-        bulletins = [f"'{p.title}' — {p.body[:80]}" for p in self.bulletin_board[-3:]]
+        fresh_bulletins = [p for p in self.bulletin_board if (self.day - p.day) <= 2]
+        bulletins = [f"'{p.title}' — {p.body[:80]}" for p in fresh_bulletins[-3:]]
         rel_summary: str | None = None
         if counterpart_id and counterpart_id != villager.id:
             edge = self._find_relationship_edge(villager.id, counterpart_id)
@@ -289,6 +294,7 @@ class VillageSimulation:
             bulletin_board=self.bulletin_board,
             quests=self.quests,
             turn_seed=len(self._recent_dialogue) + self.day + self.game_minute,
+            current_day=self.day,
         )
         return WorldContextBrief(
             weatherCondition=self.weather.condition.value,
@@ -369,6 +375,30 @@ class VillageSimulation:
                     delta_trust=-10,
                     gossip=f"Debunked false rumor: {belief.claim[:80]}",
                 )
+            if target_id in self.villagers and target_id != villager.id:
+                rumor_prop = ConflictProposal(
+                    title="Village Rumor & Reputation Row",
+                    description=(
+                        f"{villager.name} confronted {self.villagers[target_id].name} after debunking a false rumor: "
+                        f"'{belief.claim[:90]}'."
+                    ),
+                    category="RUMOR",
+                    sideALabel="Demand Verified Facts",
+                    sideBLabel="Defend Village Talk",
+                    otherVillagerId=target_id,
+                )
+                created_rc = create_emergent_conflict(
+                    conflicts=self.conflicts,
+                    proposer_id=villager.id,
+                    proposal=rumor_prop,
+                    day=cur_day,
+                    valid_villager_ids=set(self.villagers.keys()),
+                    emergent_created_today=self._emergent_conflicts_by_day.get(cur_day, 0),
+                )
+                if created_rc is not None:
+                    self._emergent_conflicts_by_day[cur_day] = (
+                        self._emergent_conflicts_by_day.get(cur_day, 0) + 1
+                    )
 
     def _try_create_villager_event_locked(
         self,
@@ -760,6 +790,16 @@ class VillageSimulation:
                 if self._subtick_counter % 64 == 0:
                     produce_villager_work_item(villager)
                     evaluate_villager_wants(villager, self.conflicts, self.day)
+                if self._subtick_counter % 192 == 0 and villager.activity in (
+                    ActivityType.WORKING,
+                    ActivityType.REFLECTING,
+                ):
+                    consume_villager_daily_items(villager)
+                    maybe_evaluate_organic_stance_shift(
+                        villager=villager,
+                        conflicts=self.conflicts,
+                        relationships=self.relationships,
+                    )
                 if self.weather.condition in (WeatherType.RAIN, WeatherType.THUNDERSTORM):
                     apply_weather_shelter(villager, self.weather, self.game_minute)
                 if villager.current_zone == ZoneId.TOWN_SQUARE and villager.activity != ActivityType.SLEEPING:
@@ -801,6 +841,18 @@ class VillageSimulation:
 
             if self._subtick_counter % 64 == 0:
                 recompute_market_prices(self.market, self.villagers, self.weather, self.active_events)
+            if self._subtick_counter % 192 == 0:
+                spawned_em = maybe_spawn_emergent_world_conflict(
+                    villagers=self.villagers,
+                    market=self.market,
+                    conflicts=self.conflicts,
+                    day=self.day,
+                    emergent_created_today=self._emergent_conflicts_by_day.get(self.day, 0),
+                )
+                if spawned_em is not None:
+                    self._emergent_conflicts_by_day[self.day] = (
+                        self._emergent_conflicts_by_day.get(self.day, 0) + 1
+                    )
 
             now_total = self._total_minutes()
             active_convs = {
@@ -1199,16 +1251,35 @@ class VillageSimulation:
                     if outcome is not None and (outcome.affinity_delta != 0 or outcome.trust_delta != 0):
                         aff_delta = outcome.affinity_delta
                         trust_delta = outcome.trust_delta
-                    gossip_line = trade_note or f"{produced[-1].speaker_name}: {produced[-1].text[:110]}"
+                    dialogue_gossip_line = f"{produced[-1].speaker_name}: {produced[-1].text[:110]}"
+                    outcome_t_delta = outcome.tension_delta if outcome is not None else 0
+                    trading_pair = {v1_id, v2_id}
                     for i_idx in range(len(active_ids)):
                         for j_idx in range(i_idx + 1, len(active_ids)):
+                            pid_i, pid_j = active_ids[i_idx], active_ids[j_idx]
+                            is_trade_pair = trade_note is not None and {pid_i, pid_j} == trading_pair
+                            pair_aff = aff_delta
+                            pair_trust = trust_delta
+                            pair_gossip = trade_note if is_trade_pair else dialogue_gossip_line
+                            f_aff, f_trust, f_note = compute_opposing_faction_friction(
+                                v1_id=pid_i,
+                                v2_id=pid_j,
+                                conflicts=self.conflicts,
+                                tension_delta=outcome_t_delta,
+                            )
+                            if f_aff < 0:
+                                # Real opposing-faction friction overrides default small-talk warmth
+                                pair_aff = min(pair_aff, 0) + f_aff if pair_aff > 0 else pair_aff + f_aff
+                                pair_trust = min(pair_trust, 0) + f_trust if pair_trust > 0 else pair_trust + f_trust
+                                if f_note and not is_trade_pair:
+                                    pair_gossip = f_note
                             adjust_relationship(
                                 self.relationships,
-                                active_ids[i_idx],
-                                active_ids[j_idx],
-                                delta_affinity=aff_delta,
-                                delta_trust=trust_delta,
-                                gossip=gossip_line,
+                                pid_i,
+                                pid_j,
+                                delta_affinity=pair_aff,
+                                delta_trust=pair_trust,
+                                gossip=pair_gossip,
                             )
                     if outcome is not None:
                         if v1_id in self.villagers:
@@ -1845,6 +1916,15 @@ class VillageSimulation:
     def get_agent_observation(self) -> AgentObservation:
         """Build complete headless observation bundle with Manhattan distances & legal affordances."""
         snap = self.get_snapshot()
+        return self._build_agent_observation_from_snapshot(snap)
+
+    async def get_agent_observation_async(self) -> AgentObservation:
+        """Lock-safe observation read preventing concurrent rollover mutation races."""
+        async with self._lock:
+            snap = self.get_snapshot()
+        return self._build_agent_observation_from_snapshot(snap)
+
+    def _build_agent_observation_from_snapshot(self, snap: WorldSnapshot) -> AgentObservation:
         px, py = snap.player_avatar.position.x, snap.player_avatar.position.y
         distances = {
             v.id: abs(v.position.x - px) + abs(v.position.y - py)
@@ -2007,6 +2087,15 @@ class VillageSimulation:
     def get_agent_history(self) -> AgentHistoryPayload:
         """Export structured dialogue, adapted schedules, market, conflicts, beliefs & Chronicle."""
         snap = self.get_snapshot()
+        return self._build_agent_history_from_snapshot(snap)
+
+    async def get_agent_history_async(self) -> AgentHistoryPayload:
+        """Lock-safe history export preventing concurrent rollover mutation races."""
+        async with self._lock:
+            snap = self.get_snapshot()
+        return self._build_agent_history_from_snapshot(snap)
+
+    def _build_agent_history_from_snapshot(self, snap: WorldSnapshot) -> AgentHistoryPayload:
         return AgentHistoryPayload(
             worldId=snap.world_id,
             day=snap.day,

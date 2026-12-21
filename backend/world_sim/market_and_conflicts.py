@@ -8,6 +8,7 @@ from world_sim.living_world import (
     ITEM_BY_ID,
     ITEM_CATALOG,
     MAX_VILLAGER_ITEM_STOCK,
+    VILLAGER_SIGNATURE_ITEM,
     adjust_relationship,
     clamp_need,
     friendly_entity_name,
@@ -377,6 +378,11 @@ def execute_coin_trade(
     return new_buyer_gold, new_seller_gold, tx
 
 
+MAX_SECONDARY_STOCK = 3
+DISCRETIONARY_CASH_RESERVE = 35
+FOOD_ITEM_IDS: frozenset[str] = frozenset({"hearth_stew", "rosemary_sourdough", "wild_berries"})
+
+
 def maybe_npc_market_trade(
     *,
     v1: VillagerState,
@@ -387,32 +393,48 @@ def maybe_npc_market_trade(
     day: int,
     game_minute: int,
 ) -> tuple[str | None, bool]:
-    """Attempt a real money-based NPC-to-NPC purchase; returns (narrative_note, had_price_friction)."""
+    """Attempt a real money-based NPC-to-NPC purchase; returns (narrative_note, had_price_friction).
+
+    v2.3 realism rules:
+    - Sellers prioritize their signature craft item first (so Nora's Hearth Stew & Owen's Almanacs move!).
+    - Buyers cap secondary (non-signature) goods at `MAX_SECONDARY_STOCK` (3) and keep a 35g discretionary
+      cash-reserve floor (waived for food when hungry `<= 45`), preventing cash-drain hoarding spirals.
+    """
     for seller, buyer in ((v1, v2), (v2, v1)):
-        for item_id, qty in list(seller.inventory.items()):
+        sig_item = VILLAGER_SIGNATURE_ITEM.get(seller.id)
+        offered_items = sorted(
+            list(seller.inventory.items()),
+            key=lambda kv: (0 if kv[0] == sig_item else 1, -kv[1]),
+        )
+        for item_id, qty in offered_items:
             if qty < 2:
                 continue
             spec = ITEM_BY_ID.get(item_id)
             if spec is None or buyer.id not in spec.preferred_by:
                 continue
-            if buyer.inventory.get(item_id, 0) >= MAX_VILLAGER_ITEM_STOCK:
+            buyer_sig = VILLAGER_SIGNATURE_ITEM.get(buyer.id)
+            stock_cap = MAX_VILLAGER_ITEM_STOCK if item_id == buyer_sig else MAX_SECONDARY_STOCK
+            if buyer.inventory.get(item_id, 0) >= stock_cap:
                 continue
             price_entry = market.prices.get(item_id)
             unit_price = price_entry.current_price if price_entry else BASE_ITEM_PRICES.get(item_id, 10)
             base_price = price_entry.base_price if price_entry else BASE_ITEM_PRICES.get(item_id, 10)
 
-            # Realistic reservation willingness-to-pay: refuse or haggle if overpriced (>1.6x base) or short on gold!
+            # Cash-reserve discipline: protect 35g floor on discretionary goods unless hungry & buying food
+            is_urgent_food = item_id in FOOD_ITEM_IDS and buyer.needs.hunger <= 45
             if buyer.gold < unit_price:
                 note = f"{buyer.name} wanted {spec.name} from {seller.name} ({unit_price}g) but lacked coins ({buyer.gold}g)."
                 return note, True
-            if unit_price >= int(base_price * 1.6) and buyer.gold < unit_price * 3:
+            if not is_urgent_food and (buyer.gold - unit_price) < DISCRETIONARY_CASH_RESERVE:
+                continue
+            if unit_price >= int(base_price * 1.55) and buyer.gold < unit_price * 3:
                 # Walk away over high price -> raises pricing friction!
                 adjust_relationship(
                     relationships,
                     buyer.id,
                     seller.id,
-                    delta_affinity=-4,
-                    delta_trust=-2,
+                    delta_affinity=-5,
+                    delta_trust=-3,
                     gossip=f"Felt {seller.name}'s {spec.name} price ({unit_price}g) was too steep",
                 )
                 for c in conflicts:
@@ -451,6 +473,57 @@ def maybe_npc_market_trade(
     return None, False
 
 
+def consume_villager_daily_items(villager: VillagerState) -> str | None:
+    """Organically consume or use 1 carried secondary consumable/craft input so stock circulates."""
+    sig = VILLAGER_SIGNATURE_ITEM.get(villager.id)
+    # 1. Drink Chamomile Tea while reflecting/tired for real energy + inspiration boost
+    if sig != "chamomile_tea" and villager.inventory.get("chamomile_tea", 0) > 0 and (
+        villager.needs.energy <= 75 or villager.inventory["chamomile_tea"] >= 2
+    ):
+        villager.inventory["chamomile_tea"] -= 1
+        if villager.inventory["chamomile_tea"] <= 0:
+            del villager.inventory["chamomile_tea"]
+        villager.needs.energy = clamp_need(villager.needs.energy + 10)
+        villager.needs.inspiration = clamp_need(villager.needs.inspiration + 8)
+        return f"{villager.name} brewed a soothing cup of Chamomile Tea."
+
+    # 2. Craft input usage: Clara/Nora bake/simmer Wild Meadow Berries into signature goods
+    if villager.id in ("clara-baker", "nora-innkeeper") and villager.inventory.get("wild_berries", 0) > 0:
+        villager.inventory["wild_berries"] -= 1
+        if villager.inventory["wild_berries"] <= 0:
+            del villager.inventory["wild_berries"]
+        if sig and villager.inventory.get(sig, 0) < MAX_VILLAGER_ITEM_STOCK:
+            villager.inventory[sig] = villager.inventory.get(sig, 0) + 1
+        villager.needs.inspiration = clamp_need(villager.needs.inspiration + 6)
+        return f"{villager.name} used Wild Meadow Berries in fresh kitchen batches."
+
+    # 3. Hardware maintenance: Tariq/Nora install carried Forged Iron Hinges on gates/doors
+    if sig != "iron_hinges" and villager.inventory.get("iron_hinges", 0) >= 2:
+        villager.inventory["iron_hinges"] -= 1
+        if villager.inventory["iron_hinges"] <= 0:
+            del villager.inventory["iron_hinges"]
+        villager.needs.inspiration = clamp_need(villager.needs.inspiration + 8)
+        return f"{villager.name} installed Forged Iron Hinges around their shop."
+
+    # 4. Reading surplus Starlight Almanacs (>1 copy) boosts inspiration & shares/retires worn copy
+    if sig != "starlight_almanac" and villager.inventory.get("starlight_almanac", 0) >= 2:
+        villager.inventory["starlight_almanac"] -= 1
+        if villager.inventory["starlight_almanac"] <= 0:
+            del villager.inventory["starlight_almanac"]
+        villager.needs.inspiration = clamp_need(villager.needs.inspiration + 10)
+        return f"{villager.name} studied a Starlight Almanac and lent a copy to neighbors."
+
+    # 5. Snack on carried secondary food if moderately hungry
+    for food_id in ("hearth_stew", "rosemary_sourdough", "wild_berries"):
+        if food_id != sig and villager.inventory.get(food_id, 0) >= 2 and villager.needs.hunger <= 70:
+            villager.inventory[food_id] -= 1
+            if villager.inventory[food_id] <= 0:
+                del villager.inventory[food_id]
+            villager.needs.hunger = clamp_need(villager.needs.hunger + 24)
+            return f"{villager.name} enjoyed {ITEM_BY_ID[food_id].name} between shifts."
+    return None
+
+
 def settle_villager_meal(
     *,
     villager: VillagerState,
@@ -459,7 +532,41 @@ def settle_villager_meal(
     day: int,
     game_minute: int,
 ) -> str | None:
-    """When EATING at Bakery or Inn, consume own food or pay Clara/Nora in real coins for a meal."""
+    """When EATING at Bakery or Inn, buy hot evening Inn stew or bakery loaf, or eat carried stock."""
+    prefer_hot_inn_dinner = (
+        (villager.current_zone.value == "inn" or game_minute >= 1020)
+        and villager.id != "nora-innkeeper"
+    )
+    if prefer_hot_inn_dinner:
+        nora = villagers.get("nora-innkeeper")
+        if nora is not None and nora.inventory.get("hearth_stew", 0) > 0:
+            price_entry = market.prices.get("hearth_stew")
+            stew_price = price_entry.current_price if price_entry else BASE_ITEM_PRICES["hearth_stew"]
+            if villager.gold >= stew_price + 10:
+                new_b_gold, new_s_gold, _tx = execute_coin_trade(
+                    market=market,
+                    buyer_id=villager.id,
+                    buyer_gold=villager.gold,
+                    buyer_inv=villager.inventory,
+                    seller_id=nora.id,
+                    seller_gold=nora.gold,
+                    seller_inv=nora.inventory,
+                    item_id="hearth_stew",
+                    quantity=1,
+                    day=day,
+                    game_minute=game_minute,
+                    kind="MEAL",
+                    note=f"{villager.name} dined on Lantern Hearth Stew at Lantern Inn",
+                )
+                villager.gold = new_b_gold
+                nora.gold = new_s_gold
+                if villager.inventory.get("hearth_stew", 0) > 0:
+                    villager.inventory["hearth_stew"] -= 1
+                    if villager.inventory["hearth_stew"] <= 0:
+                        del villager.inventory["hearth_stew"]
+                villager.needs.hunger = clamp_need(villager.needs.hunger + 48)
+                return f"{villager.name} paid {nora.name} {stew_price}g for a hot Lantern Hearth Stew."
+
     # Option 1: eat food already carried in own inventory
     for food_id in ("hearth_stew", "rosemary_sourdough", "wild_berries"):
         if villager.inventory.get(food_id, 0) > 0:
@@ -560,9 +667,14 @@ def evaluate_villager_wants(
             want.satisfaction = clamp_need(int(100 - avg_t))
             want.status = "FRUSTRATED" if avg_t >= 65 else "ACTIVE"
 
+    # Prune satisfied EMERGENT wants cleanly so recovered villagers don't keep stale low-cash alerts
+    villager.wants = [
+        w for w in villager.wants if not (w.tier == "EMERGENT" and w.status == "SATISFIED")
+    ]
+
     # Deterministic EMERGENT trigger: low cash (< 40g) spawns urgent earning goal
     emergent_active = [w for w in villager.wants if w.tier == "EMERGENT" and w.status != "SATISFIED"]
-    has_cash_goal = any("Raise cash" in w.title for w in villager.wants)
+    has_cash_goal = any("Raise cash" in w.title and w.status != "SATISFIED" for w in villager.wants)
     if villager.gold < 40 and not has_cash_goal and len(emergent_active) < 2:
         villager.wants = [
             *villager.wants,
@@ -840,3 +952,172 @@ def apply_player_mediation(
 def ensure_player_gold(avatar: PlayerAvatarState) -> None:
     if avatar.gold < 0:
         avatar.gold = 0
+
+
+def compute_opposing_faction_friction(
+    *,
+    v1_id: str,
+    v2_id: str,
+    conflicts: list[VillageConflict],
+    tension_delta: int = 0,
+) -> tuple[int, int, str | None]:
+    """Return realistic negative (affinity_delta, trust_delta, note) when opposing-faction villagers clash."""
+    if tension_delta < 0:
+        # Speakers actively de-escalated the conflict — do not add factional drag
+        return 0, 0, None
+    worst_conflict: VillageConflict | None = None
+    for c in conflicts:
+        if c.status not in ("ACTIVE", "ESCALATING") or c.tension < 65:
+            continue
+        opposing = (v1_id in c.side_a_ids and v2_id in c.side_b_ids) or (
+            v1_id in c.side_b_ids and v2_id in c.side_a_ids
+        )
+        if opposing and (worst_conflict is None or c.tension > worst_conflict.tension):
+            worst_conflict = c
+    if worst_conflict is None:
+        return 0, 0, None
+    if worst_conflict.tension >= 75:
+        return -6, -4, f"Clashed over {worst_conflict.title} (tension {worst_conflict.tension})"
+    return -3, -2, f"Tense debate over {worst_conflict.title}"
+
+
+def maybe_spawn_emergent_world_conflict(
+    *,
+    villagers: dict[str, VillagerState],
+    market: MarketState,
+    conflicts: list[VillageConflict],
+    day: int,
+    emergent_created_today: int,
+) -> VillageConflict | None:
+    """Deterministically spawn bounded `EMERGENT` economic disputes (`<=1/day`, max 2 active) from live shocks."""
+    if emergent_created_today >= 1:
+        return None
+    active_emergent = [
+        c for c in conflicts if c.scope == "EMERGENT" and c.status in ("ACTIVE", "ESCALATING")
+    ]
+    if len(active_emergent) >= 2:
+        return None
+    existing_titles = {c.title.lower() for c in conflicts}
+    valid_ids = set(villagers.keys())
+    producer_by_item = {iid: vid for vid, iid in VILLAGER_SIGNATURE_ITEM.items()}
+
+    # Trigger A: Live market price spike >= 1.45x base pricing out a preferred buyer
+    for iid, entry in market.prices.items():
+        if entry.current_price < round(entry.base_price * 1.45):
+            continue
+        producer_id = producer_by_item.get(iid)
+        spec = ITEM_BY_ID.get(iid)
+        if not producer_id or spec is None or producer_id not in villagers:
+            continue
+        title = f"{spec.name} Price-Spike Row"
+        if title.lower() in existing_titles:
+            continue
+        pinched = [
+            villagers[vid]
+            for vid in spec.preferred_by
+            if vid in villagers and vid != producer_id and villagers[vid].gold < 65
+        ]
+        if pinched:
+            buyer = min(pinched, key=lambda x: x.gold)
+            proposal = ConflictProposal(
+                title=title,
+                description=(
+                    f"{buyer.name} challenges {villagers[producer_id].name}'s steep {entry.current_price}g price "
+                    f"for {spec.name} (up from {entry.base_price}g base)."
+                ),
+                category="PRICING",
+                sideALabel=f"Fair {spec.name} Cap",
+                sideBLabel="Market-Rate Craft",
+                otherVillagerId=producer_id,
+            )
+            return create_emergent_conflict(
+                conflicts=conflicts,
+                proposer_id=buyer.id,
+                proposal=proposal,
+                day=day,
+                valid_villager_ids=valid_ids,
+                emergent_created_today=emergent_created_today,
+            )
+
+    # Trigger B: Severe wealth-gap dispute (richest >= 165g vs poorest <= 30g)
+    if len(villagers) >= 2:
+        richest = max(villagers.values(), key=lambda x: x.gold)
+        poorest = min(villagers.values(), key=lambda x: x.gold)
+        gap_title = "Village Fair-Trade & Credit Dispute"
+        if richest.gold >= 165 and poorest.gold <= 30 and richest.id != poorest.id and gap_title.lower() not in existing_titles:
+            proposal = ConflictProposal(
+                title=gap_title,
+                description=(
+                    f"{poorest.name} ({poorest.gold}g) questions whether {richest.name}'s strong coin reserves "
+                    f"({richest.gold}g) are squeezing smaller shops out of Town Square trade."
+                ),
+                category="RESOURCE",
+                sideALabel="Fair-Trade Relief",
+                sideBLabel="Open Market Earnings",
+                otherVillagerId=richest.id,
+            )
+            return create_emergent_conflict(
+                conflicts=conflicts,
+                proposer_id=poorest.id,
+                proposal=proposal,
+                day=day,
+                valid_villager_ids=valid_ids,
+                emergent_created_today=emergent_created_today,
+            )
+    return None
+
+
+def maybe_evaluate_organic_stance_shift(
+    *,
+    villager: VillagerState,
+    conflicts: list[VillageConflict],
+    relationships: list[RelationshipEdge],
+) -> bool:
+    """Allow neutral villagers to take sides on escalating disputes (or soften stance when tension cools)."""
+    def _aff(other_id: str) -> int:
+        a, b = (villager.id, other_id) if villager.id <= other_id else (other_id, villager.id)
+        for edge in relationships:
+            if edge.source_id == a and edge.target_id == b:
+                return edge.affinity
+        return 15
+
+    for c in conflicts:
+        if c.status not in ("ACTIVE", "ESCALATING"):
+            continue
+        in_a = villager.id in c.side_a_ids
+        in_b = villager.id in c.side_b_ids
+        if not in_a and not in_b and c.tension >= 78:
+            avg_a = sum(_aff(x) for x in c.side_a_ids) / max(1, len(c.side_a_ids))
+            avg_b = sum(_aff(x) for x in c.side_b_ids) / max(1, len(c.side_b_ids))
+            # Join a side when clearly aligned by friendship (>= 20pt affinity spread) or low-cash pricing squeeze
+            if c.category == "PRICING" and villager.gold < 45 and len(c.side_b_ids) < 3:
+                return apply_stance_shift(
+                    conflicts,
+                    villager.id,
+                    StanceShift(
+                        conflictId=c.conflict_id,
+                        newSide="side_b",
+                        reason=f"Feeling squeezed at {villager.gold}g and backing fairer prices",
+                    ),
+                )
+            if avg_a - avg_b >= 20 and avg_a >= 50 and len(c.side_a_ids) < 3:
+                return apply_stance_shift(
+                    conflicts,
+                    villager.id,
+                    StanceShift(
+                        conflictId=c.conflict_id,
+                        newSide="side_a",
+                        reason=f"Stepped in to back close allies on {c.side_a_label}",
+                    ),
+                )
+            if avg_b - avg_a >= 20 and avg_b >= 50 and len(c.side_b_ids) < 3:
+                return apply_stance_shift(
+                    conflicts,
+                    villager.id,
+                    StanceShift(
+                        conflictId=c.conflict_id,
+                        newSide="side_b",
+                        reason=f"Stepped in to back close allies on {c.side_b_label}",
+                    ),
+                )
+    return False

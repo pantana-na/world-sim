@@ -7,7 +7,7 @@ lifecycle_status: ACTIVE
 owner_id: team-world-sim
 owner_email: pantana@google.com
 policy_source: LOCAL_FALLBACK_DEGRADED
-as_of_timestamp: "2026-12-21T12:12:00Z"
+as_of_timestamp: "2026-12-21T14:40:00Z"
 gate_1_proposal_id: GATE1-SPEC-20261215-WORLD-SIM-HARDENING
 services:
   - svc-world-sim-gateway
@@ -495,6 +495,17 @@ sequenceDiagram
   - **Unit Tests & Property-Based Tests (`tests/unit/test_v22_market_conflicts_and_balance.py`, `frontend/src/state/conversationThreads.test.ts`):** Test all new market & conflict API endpoints (including SAIF 403 on poisoned mediation notes, 400 on insufficient gold/stock, idempotency), plus Vitest + `fast-check` tests verifying price trend formatting, conflict tension clamping, and `npm run typecheck && npm run test && npm run build`.
 - **Step 2.2-6 (Evals, Strict WAF/SAIF Gates, Terraform Single-Writer Update & Non-Prod Deploy — `evals/`, `terraform/`, `cloudbuild.yaml`):**
   - **Implementation:** Expand `evals/run_eval.py` with `v2.2` conflict/mediation & market-note SAIF safety checks, update `terraform/environments/nonprod.tfvars` (`max_instances = 1`), apply Terraform + full local verification (`ruff`, `mypy`, `pytest`, `vitest`, `validate_waf_saif.py --strict`, `validate_sdlc_gate.py --phase all --strict`), update living docs, commit/push, and deploy to `world-sim-np-202612`.
+
+### Completed Autonomous Evolution Increment (`v2.3` — Branch `feat/sim-loop-v2.3`, Grounded in 10-Day `v2.2` Telemetry)
+- **Step 2.3-1 (Economic Equilibrium, Cash-Reserve Discipline & Stock Circulation — `market_and_conflicts.py`, `engine.py`):**
+  - **Root Causes Fixed:** Eliminated `v2.2` cash-drain hoarding spirals (Nora stacking `8× iron_hinges` at `6g`, Mei stacking `6× starlight_almanac` at `12g`) and starved Lantern Inn stew revenue (`2` NPC trades + `4` meals in 10d).
+  - **Implementation:** Added `MAX_SECONDARY_STOCK = 3` and `DISCRETIONARY_CASH_RESERVE = 35g` (waived for urgent food when `hunger <= 45`); prioritized each seller's signature craft good first in `maybe_npc_market_trade`; upgraded evening/Inn `settle_villager_meal` (`game_minute >= 1020` or `zone == inn`) to prefer hot `hearth_stew` from Nora before pocket berries; added periodic `consume_villager_daily_items` so carried tea, berries, hinges, almanacs, and snacks circulate naturally.
+- **Step 2.3-2 (Hybrid `EMERGENT` Conflicts, Opposing-Faction Friction & Organic Stance Shifts — `market_and_conflicts.py`, `engine.py`, `agents/village_agent/agent.py`):**
+  - **Root Causes Fixed:** `v2.2` produced `0` emergent conflicts, `0` stance shifts, and `0` NPC↔NPC rivalries (`min_aff = +17`) despite all 3 major conflicts hitting `84–100` tension.
+  - **Implementation:** Added `compute_opposing_faction_friction` (applying `-6/-4` affinity/trust drag on `ESCALATING` clashes and `-3/-2` on `ACTIVE >= 65` when speakers do not de-escalate); added bounded `maybe_spawn_emergent_world_conflict` (`<= 1/day`, max `2` active emergent) triggering on price spikes (`>= 1.45×` base) or severe wealth gaps (`>= 165g` vs `<= 30g`), plus neighbor rumor-debunk `RUMOR` disputes; added `maybe_evaluate_organic_stance_shift` for neutral villagers joining escalating feuds by friendship or pricing squeeze; sharpened Gemini 4 outcome prompt instructions for negative deltas, stance shifts, and emergent disputes.
+- **Step 2.3-3 (Stale Want Pruning, Group `lastGossip` Isolation, Topic-Superseding Beliefs, Event Variety & Lock-Safe Reads — `market_and_conflicts.py`, `living_world.py`, `engine.py`, `app.py`):**
+  - **Root Causes Fixed:** Pruned satisfied `EMERGENT` low-cash wants cleanly once gold recovers `>= 60g`; isolated `trade_note` gossip strictly to the `(v1, v2)` trading pair instead of stamping all `C(n, 2)` group bystanders; upgraded `upsert_villager_belief` with entity + topic superseding so numeric wallet updates replace old beliefs in place; rotated 5 distinct scheduled civic events (replacing repetitive even-day Lantern Festivals) + enforced a 2-day bulletin prompt freshness window; added lock-safe `get_agent_observation_async` & `get_agent_history_async` eliminating midnight rollover `500` races.
+  - **Unit & Property-Based Tests (`tests/unit/test_v23_evolution_realism.py`, `tests/property/test_v23_evolution_pbt.py`):** Verified `112/112` Python tests (including strict coin conservation, non-negative stock, recovered cash-want pruning, belief superseding, and emergent conflict caps), `19/19` Frontend Vitest, and `6/6 + 2/2 + 2/2` Evals.
 
 ### Queued Hardening Increment (`v1.3` — Pending `GATE_2A_PRE_CODE`)
 - **Step 1 (`WAF-01`, `SAIF-EDH`):** Implement `backend/world_sim/telemetry.py` (W3C `traceparent` / `X-Cloud-Trace-Context` OTel middleware + DLP-safe `CloudJsonLogFormatter` + `X-Trace-Id` header).

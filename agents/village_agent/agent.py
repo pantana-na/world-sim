@@ -864,9 +864,12 @@ class VillageCognitiveClient:
         system_prompt = (
             f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
             f"Intent: {CanonicalIntent.REFLECT_AND_SUMMARIZE.value}\n"
-            "Given a short conversation between two villagers, evaluate mood shifts, relationship deltas (allow negative deltas "
-            "if they argued over competing interests, prices, or rumors!), conflict tensionDelta (-20..+20), optional emergent goal updates, "
-            "optional stance shifts or newly sparked emergent conflicts, belief fact-checks, schedule changes, and optional events. "
+            "Given a short conversation between two villagers, evaluate mood shifts, relationship deltas (USE negative affinityDelta "
+            "-4..-12 and negative trustDelta -3..-8 whenever villagers clash over opposing conflict sides, steep prices, or rumors!), "
+            "conflict tensionDelta (-20..+20), optional emergent goal updates, "
+            "optional stanceShift (when a villager is persuaded, betrayed, or shifts loyalty on a conflict), "
+            "optional proposedConflict (when a concrete new dispute erupts over pricing, wealth gaps, or false rumors), "
+            "belief fact-checks, schedule changes, and optional events. "
             "Return ONLY a JSON object with keys: "
             '{"v1Mood": "<mood or null>", "v1ScheduleChange": null | {...}, '
             '"v2Mood": "<mood or null>", "v2ScheduleChange": null | {...}, '

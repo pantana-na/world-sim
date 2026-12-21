@@ -537,7 +537,18 @@ def maybe_npc_market_trade(
             if spec is None or buyer.id not in spec.preferred_by:
                 continue
             buyer_sig = VILLAGER_SIGNATURE_ITEM.get(buyer.id)
-            stock_cap = MAX_VILLAGER_ITEM_STOCK if item_id == buyer_sig else MAX_SECONDARY_STOCK
+            # v2.6: Allow Lantern Inn (Nora) to buy kitchen ingredients (berries, trout, bread) up to pantry cap 6
+            # when holding surplus cash (>= 110g) so 10-villager dinner revenue circulates back to food producers!
+            is_inn_pantry_restock = (
+                buyer.id == "nora-innkeeper"
+                and buyer.gold >= 110
+                and item_id in ("wild_berries", "river_trout", "rosemary_sourdough")
+            )
+            stock_cap = (
+                MAX_VILLAGER_ITEM_STOCK
+                if item_id == buyer_sig
+                else (6 if is_inn_pantry_restock else MAX_SECONDARY_STOCK)
+            )
             if buyer.inventory.get(item_id, 0) >= stock_cap:
                 continue
             price_entry = market.prices.get(item_id)
@@ -1088,7 +1099,7 @@ def apply_player_mediation(
                     relationships, a, b, delta_affinity=10, delta_trust=8, gossip=f"Compromise on {conflict.title}"
                 )
     elif stance == "side_a":
-        apply_conflict_tension_delta(conflict, delta=12, day=day, note=f"Visitor backed {conflict.side_a_label}: {note}")
+        apply_conflict_tension_delta(conflict, delta=12, day=day, note=f"Rowan backed {conflict.side_a_label}: {note}")
         for vid in conflict.side_a_ids:
             if vid in villagers:
                 villagers[vid].mood = "vindicated"
@@ -1098,7 +1109,7 @@ def apply_player_mediation(
                 villagers[vid].mood = "frustrated"
                 adjust_relationship(relationships, "player", vid, delta_affinity=-10, delta_trust=-6)
     else:
-        apply_conflict_tension_delta(conflict, delta=12, day=day, note=f"Visitor backed {conflict.side_b_label}: {note}")
+        apply_conflict_tension_delta(conflict, delta=12, day=day, note=f"Rowan backed {conflict.side_b_label}: {note}")
         for vid in conflict.side_b_ids:
             if vid in villagers:
                 villagers[vid].mood = "vindicated"
@@ -1165,6 +1176,13 @@ def maybe_spawn_emergent_world_conflict(
     if len(active_emergent) >= 2:
         return None
     existing_titles = {c.title.lower() for c in conflicts}
+    # v2.6 BUG-V25-02: Deduplicate active emergent conflicts by participant-pair overlap!
+    active_em_pairs: set[frozenset[str]] = set()
+    for c in active_emergent:
+        for a in c.side_a_ids:
+            for b in c.side_b_ids:
+                if a != b:
+                    active_em_pairs.add(frozenset((a, b)))
     valid_ids = set(villagers.keys())
     producer_by_item = {iid: vid for vid, iid in VILLAGER_SIGNATURE_ITEM.items()}
 
@@ -1182,7 +1200,10 @@ def maybe_spawn_emergent_world_conflict(
         pinched = [
             villagers[vid]
             for vid in spec.preferred_by
-            if vid in villagers and vid != producer_id and villagers[vid].gold < 65
+            if vid in villagers
+            and vid != producer_id
+            and villagers[vid].gold < 65
+            and frozenset((vid, producer_id)) not in active_em_pairs
         ]
         if pinched:
             buyer = min(pinched, key=lambda x: x.gold)
@@ -1211,7 +1232,13 @@ def maybe_spawn_emergent_world_conflict(
         richest = max(villagers.values(), key=lambda x: x.gold)
         poorest = min(villagers.values(), key=lambda x: x.gold)
         gap_title = "Village Fair-Trade & Credit Dispute"
-        if richest.gold >= 165 and poorest.gold <= 30 and richest.id != poorest.id and gap_title.lower() not in existing_titles:
+        if (
+            richest.gold >= 165
+            and poorest.gold <= 30
+            and richest.id != poorest.id
+            and gap_title.lower() not in existing_titles
+            and frozenset((richest.id, poorest.id)) not in active_em_pairs
+        ):
             proposal = ConflictProposal(
                 title=gap_title,
                 description=(

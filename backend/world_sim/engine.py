@@ -561,7 +561,13 @@ class VillageSimulation:
     ) -> tuple[bool, str | None]:
         """Apply validated mood shift & same-day schedule splice under self._lock; clear stale path."""
         if mood:
-            villager.mood = mood
+            # v2.6 BUG-V25-03: Never let an LLM mood hint mask severe physiological hunger or exhaustion!
+            if villager.needs.hunger <= 18:
+                villager.mood = "hungry"
+            elif villager.needs.energy <= 18:
+                villager.mood = "exhausted"
+            else:
+                villager.mood = mood
         if mutation is None:
             return False, None
 
@@ -940,11 +946,21 @@ class VillageSimulation:
                     villager.path = []
 
                 if villager.path:
-                    next_tile = villager.path.pop(0)
+                    # v2.6 BUG-V25-01: Speed-invariant walking (1 tile per game-minute across 1x, 2x, and 4x!)
+                    tile_steps = max(1, min(self.speed, 4))
+                    next_tile = villager.position
+                    for _ in range(tile_steps):
+                        if not villager.path:
+                            break
+                        next_tile = villager.path.pop(0)
                     villager.position = next_tile
                     villager.current_zone = find_zone_for_coord(next_tile)
-                    villager.activity = ActivityType.WALKING
-                    villager.activity_label = f"Walking to {ZONE_BY_ID[block.zone_id].name}"
+                    if not villager.path and villager.current_zone == block.zone_id:
+                        villager.activity = block.activity
+                        villager.activity_label = block.description
+                    else:
+                        villager.activity = ActivityType.WALKING
+                        villager.activity_label = f"Walking to {ZONE_BY_ID[block.zone_id].name}"
                 elif villager.current_zone != block.zone_id:
                     target = self._pick_zone_target_tile(block.zone_id, idx)
                     route = astar_path(villager.position, target, self.vmap.walkable)
@@ -1763,7 +1779,8 @@ class VillageSimulation:
                 delta_trust=8,
                 gossip=f"Received {item_spec.name} from the visitor!",
             )
-            v.mood = "delighted" if is_fav else "grateful"
+            if v.needs.hunger > 18 and v.needs.energy > 18:
+                v.mood = "delighted" if is_fav else "grateful"
             v.needs.social = min(100, v.needs.social + 15)
             v.needs.inspiration = min(100, v.needs.inspiration + 10)
             reaction_text = (
@@ -1840,7 +1857,8 @@ class VillageSimulation:
                 target_v.inventory[quest.required_item_id] = (
                     target_v.inventory.get(quest.required_item_id, 0) + 1
                 )
-                target_v.mood = "delighted"
+                if target_v.needs.hunger > 18 and target_v.needs.energy > 18:
+                    target_v.mood = "delighted"
                 target_v.speech_bubble = f"Thank you for completing '{quest.title}'!"[:200]
                 self._bubble_ttl[target_v.id] = 16
             edge = adjust_relationship(
@@ -1849,7 +1867,7 @@ class VillageSimulation:
                 quest.target_villager_id,
                 delta_affinity=20,
                 delta_trust=12,
-                gossip=f"Visitor completed errand: {quest.title}",
+                gossip=f"Rowan completed errand: {quest.title}",
             )
             q_copy = quest.model_copy(deep=True)
             inv_copy = dict(self.player_avatar.inventory)
@@ -2132,7 +2150,7 @@ class VillageSimulation:
                 day=self.day,
                 game_minute=self.game_minute,
                 kind="PLAYER_BUY",
-                note=clean_note or f"Visitor bought {quantity}x {ITEM_BY_ID[item_id].name}",
+                note=clean_note or f"Rowan bought {quantity}x {ITEM_BY_ID[item_id].name}",
                 unit_price_override=adj_price,
             )
             self.player_avatar.gold = new_p_gold
@@ -2206,7 +2224,7 @@ class VillageSimulation:
                 day=self.day,
                 game_minute=self.game_minute,
                 kind="PLAYER_SELL",
-                note=clean_note or f"Visitor sold {quantity}x {ITEM_BY_ID[item_id].name}",
+                note=clean_note or f"Rowan sold {quantity}x {ITEM_BY_ID[item_id].name}",
                 unit_price_override=adj_price,
                 enforce_buyer_stock_cap=True,
             )

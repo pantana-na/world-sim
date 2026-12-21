@@ -285,8 +285,8 @@ async def test_p1_rumor_debunking_villager_events_group_chat_and_core_memories(
 def test_p1_chronicle_polish_and_economy_production_trading() -> None:
     # Friendly names & dominant daytime weather & singular/plural grammar
     assert friendly_entity_name("clara-baker") == "Clara"
-    assert friendly_entity_name("sa-world-sim-agent-nonprod") == "Visitor"
-    assert friendly_entity_name("sa-bot@proj.iam.gserviceaccount.com") == "Visitor"
+    assert friendly_entity_name("sa-world-sim-agent-nonprod") == "Rowan"
+    assert friendly_entity_name("sa-bot@proj.iam.gserviceaccount.com") == "Rowan"
 
     edition = build_chronicle_edition(
         day=2,
@@ -320,7 +320,7 @@ def test_p1_chronicle_polish_and_economy_production_trading() -> None:
     assert "1 recorded exchange," in edition.summary
     assert "1 active town notice." in edition.summary
     assert any("Clara & Nora" in h for h in edition.highlights)
-    assert any("posted by Visitor" in h for h in edition.highlights)
+    assert any("posted by Rowan" in h for h in edition.highlights)
 
     # Real production & NPC-to-NPC trading
     villagers = {v.id: v for v in create_initial_villagers()}

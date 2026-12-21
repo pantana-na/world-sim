@@ -166,7 +166,7 @@ def friendly_entity_name(entity_id: str, villager_names: dict[str, str] | None =
     """Map raw villager IDs or service-account principals to warm, readable display names."""
     cleaned = entity_id.strip()
     if not cleaned:
-        return "Visitor"
+        return "Rowan"
     lookup = villager_names or DEFAULT_VILLAGER_NAMES
     if cleaned in lookup:
         return lookup[cleaned]
@@ -174,17 +174,17 @@ def friendly_entity_name(entity_id: str, villager_names: dict[str, str] | None =
         return DEFAULT_VILLAGER_NAMES[cleaned]
     lower = cleaned.lower()
     if (
-        lower == "player"
+        lower in ("player", "visitor", "rowan")
         or lower.startswith("sa-")
         or "world-sim-agent" in lower
         or "external-agent" in lower
         or "gserviceaccount" in lower
     ):
-        return "Visitor"
+        return "Rowan"
     if "@" in cleaned:
         local = cleaned.split("@", 1)[0]
         if local.startswith("sa-") or "agent" in local.lower():
-            return "Visitor"
+            return "Rowan"
         return local.replace(".", " ").replace("_", " ").title()[:40]
     return cleaned
 

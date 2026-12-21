@@ -914,19 +914,23 @@ def sync_conflict_crisis_and_consequences(
             conseqs.append(f"🏛️ Binding Policy: {c.policy_effect}")
             market_mods.append(f"🏛️ Policy: {c.policy_effect[:52]}")
         if c.player_side:
-            conseqs.append(f"🧭 Visitor stance: {c.player_side.replace('_', ' ').title()}")
+            conseqs.append(f"🧭 Rowan stance: {c.player_side.replace('_', ' ').title()}")
         c.active_consequences = conseqs[:8]
 
     # Check for Hostile (<= -35) relationships -> surface embargoes & villager-authored public warning bulletin!
+    hostile_posted_today = any(
+        p.day == day and p.post_id.startswith("post-hostile-") for p in bulletin_board
+    )
     for edge in relationships:
         if edge.affinity <= HOSTILE_AFFINITY_THRESHOLD:
             s_name = friendly_entity_name(edge.source_id)
             t_name = friendly_entity_name(edge.target_id)
             market_mods.append(f"🚫 Hostile Embargo: {s_name} ↔ {t_name} ({edge.affinity})")
-            if edge.source_id in villagers and edge.target_id != "player":
-                # v2.5: Cap to at most 1 warning bulletin per pair every 4 days (zero bulletin flood!)
+            if edge.source_id in villagers and edge.target_id != "player" and not hostile_posted_today:
+                # v2.6: Cap to at most 1 warning bulletin per pair every 4 days AND 1 village-wide per day!
                 post_id = f"post-hostile-{edge.source_id[:6]}-{edge.target_id[:6]}-w{day // 4}"
                 if not any(p.post_id == post_id for p in bulletin_board):
+                    hostile_posted_today = True
                     bulletin_board.append(
                         BulletinPost(
                             postId=post_id,
@@ -987,7 +991,7 @@ def execute_conflict_lobbying_or_town_vote(
             conflict,
             delta=14 if not flipped else 16,
             day=day,
-            note=f"Visitor lobbied for {backed_label}: {note}",
+            note=f"Rowan lobbied for {backed_label}: {note}",
         )
 
         # Flip-flopper trust penalty from the previously backed faction!

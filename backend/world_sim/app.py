@@ -15,8 +15,9 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
 
 from agents.village_agent.agent import CognitiveDegradedError, VillageCognitiveClient
 from agents.village_agent.guardrails import GuardrailBlockedError
@@ -56,6 +57,14 @@ from world_sim.security import (
     resolve_authenticated_caller,
     validate_sandbox_world_id,
 )
+from world_sim.tts import GeminiTtsService, TtsUnavailableError, list_voice_catalog
+
+
+class TtsSpeakRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+    speaker_id: str = Field(default="player", alias="speakerId", min_length=1, max_length=64)
+    text: str = Field(min_length=1, max_length=400)
+    mood: str | None = Field(default=None, max_length=32)
 
 logger = logging.getLogger("world_sim.app")
 MAX_WS_MESSAGE_BYTES = 4096
@@ -137,15 +146,18 @@ def create_app(
     simulation: VillageSimulation | None = None,
     enable_background_loop: bool = True,
     tick_interval_sec: float = 0.5,
+    tts_service: GeminiTtsService | None = None,
 ) -> FastAPI:
     sim = simulation or VillageSimulation(
         repository=_build_default_repository(),
         cognitive_client=VillageCognitiveClient(),
     )
+    tts = tts_service or GeminiTtsService()
     sandbox_worlds: OrderedDict[str, VillageSimulation] = OrderedDict()
     ws_hub = WebSocketHub()
     sse_hub = SseHub()
     rate_limiter = SlidingWindowRateLimiter(max_requests=10, window_sec=60.0)
+    tts_rate_limiter = SlidingWindowRateLimiter(max_requests=24, window_sec=60.0)
     idempotency = IdempotencyStore(ttl_sec=300.0)
 
     def _resolve_sim(request: Request) -> VillageSimulation:
@@ -250,7 +262,7 @@ def create_app(
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none';",
+            "img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' ws: wss:; frame-ancestors 'none';",
         )
         return response
 
@@ -966,6 +978,64 @@ def create_app(
             _event_gen(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/api/v1/tts/voices", tags=["Voice & Audio"])
+    async def get_tts_voices(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
+        return {
+            "model": tts.primary_model,
+            "fallbackModel": tts.fallback_model,
+            "location": tts.location,
+            "playerName": "Rowan",
+            "voices": list_voice_catalog(tts.primary_model, tts.location),
+        }
+
+    @app.post("/api/v1/tts/speak", tags=["Voice & Audio"])
+    async def synthesize_speech(
+        body: TtsSpeakRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> Response:
+        if not tts_rate_limiter.check_and_record(caller):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Voice speech rate limit exceeded (max 24 requests/minute)",
+            )
+        try:
+            speech = await tts.synthesize(
+                speaker_id=body.speaker_id,
+                text=body.text,
+                caller_email=caller,
+                mood=body.mood,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except GuardrailBlockedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
+            )
+        except TtsUnavailableError as exc:
+            logger.warning("Gemini TTS degraded for %s: %s", body.speaker_id, exc)
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={
+                    "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
+                    "as_of_timestamp": datetime.now(tz=UTC).isoformat(),
+                    "detail": "Live Gemini TTS is temporarily unavailable; please retry shortly.",
+                },
+            )
+        return Response(
+            content=speech.wav_bytes,
+            media_type="audio/wav",
+            headers={
+                "X-TTS-Speaker": speech.speaker_id,
+                "X-TTS-Name": speech.display_name,
+                "X-TTS-Gender": speech.gender,
+                "X-TTS-Voice": speech.voice_name,
+                "X-TTS-Model": speech.model,
+                "X-TTS-Cache": "HIT" if speech.cache_hit else "MISS",
+                "Cache-Control": "private, max-age=300",
+            },
         )
 
     @app.get("/api/v1/docs/agent-api", tags=["Agent API"])

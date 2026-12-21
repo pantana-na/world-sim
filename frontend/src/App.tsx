@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import Phaser from 'phaser';
-import { VillageSoundscape } from './game/soundscape';
+import { type AudioDebugState, VillageSoundscape } from './game/soundscape';
 import { VillageScene } from './game/VillageScene';
 import {
   buildConversationThreads,
@@ -77,6 +77,7 @@ export function App() {
   >({});
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [audioOn, setAudioOn] = useState(false);
+  const [audioState, setAudioState] = useState<AudioDebugState | null>(null);
   const [followMode, setFollowMode] = useState<'none' | 'selected' | 'player' | 'conversation'>('none');
   const [actionToast, setActionToast] = useState<string | null>(null);
 
@@ -105,6 +106,13 @@ export function App() {
   if (!soundRef.current) {
     soundRef.current = new VillageSoundscape();
   }
+
+  useEffect(() => {
+    soundRef.current?.bindStateListener((st) => {
+      setAudioState(st);
+      setAudioOn(st.audioEnabled);
+    });
+  }, []);
 
   const currentSpeed = state.snapshot?.speed ?? 1;
   useEffect(() => {
@@ -152,7 +160,9 @@ export function App() {
       width: Math.max(320, host.clientWidth || 1024),
       height: Math.max(240, host.clientHeight || 768),
       backgroundColor: '#020617',
-      pixelArt: true,
+      pixelArt: false,
+      antialias: true,
+      roundPixels: false,
       scale: {
         mode: Phaser.Scale.RESIZE,
         autoCenter: Phaser.Scale.CENTER_BOTH,
@@ -307,7 +317,7 @@ export function App() {
   const villagerNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const v of villagers) map.set(v.id, v.name);
-    map.set('player', 'You');
+    map.set('player', 'Rowan');
     return map;
   }, [villagers]);
 
@@ -356,7 +366,14 @@ export function App() {
       sceneRef.current.applySnapshot(state.snapshot);
     }
     if (state.snapshot?.weather) {
-      soundRef.current?.setWeather(state.snapshot.weather.condition);
+      const hasActiveFestival = (state.snapshot.activeEvents ?? []).some(
+        (e) => e.active && (e.kind === 'FESTIVAL' || e.kind === 'MERCHANT'),
+      );
+      soundRef.current?.updateWorldAudio({
+        zone: state.snapshot.playerAvatar?.currentZone ?? 'town_square',
+        weather: state.snapshot.weather.condition,
+        hasActiveFestival,
+      });
     }
   }, [state.snapshot]);
 
@@ -578,6 +595,16 @@ export function App() {
           type: 'DIALOGUE_APPENDED',
           turns: [body.turn as never, body.reply as never],
         });
+        // v2.6 Live Gemini TTS speech for Rowan <-> Villager conversation!
+        if (soundRef.current?.isVoiceEnabled()) {
+          const playerText = String((body.turn as { text?: string })?.text ?? validation.cleaned);
+          const replyText = String((body.reply as { text?: string })?.text ?? '');
+          const replyMood = targetV?.mood;
+          soundRef.current.enqueueSpeech('player', playerText, 'warm');
+          if (replyText) {
+            soundRef.current.enqueueSpeech(vid, replyText, replyMood);
+          }
+        }
         // Focus the You <-> Villager thread when chatting so the user immediately sees the conversation
         const [directTid] = canonicalThreadKey('player', vid);
         if (activeTab === 'chats' && focusedThreadId !== directTid) {
@@ -871,12 +898,39 @@ export function App() {
           </button>
           <button
             className={audioOn ? 'btn active' : 'btn'}
-            title="Toggle ambient village soundscape"
+            title={
+              audioState
+                ? `Audio: ${audioState.zoneAmbienceLabel} · Music: ${audioState.currentTrackTitle}`
+                : 'Toggle spatial sound effects & cozy village music'
+            }
             aria-pressed={audioOn}
             onClick={() => setAudioOn(soundRef.current?.toggle() ?? false)}
           >
-            {audioOn ? '🔊' : '🔇'}
+            {audioOn ? '🔊 Audio' : '🔇 Audio'}
           </button>
+          <button
+            className={audioState?.voiceEnabled !== false ? 'btn active' : 'btn'}
+            title="Toggle live Gemini TTS speaking voices for Rowan & villagers"
+            aria-pressed={audioState?.voiceEnabled !== false}
+            onClick={() =>
+              soundRef.current?.setVoiceEnabled(!(audioState?.voiceEnabled ?? true))
+            }
+          >
+            {audioState?.ttsSpeaking
+              ? '🗣️ Speaking…'
+              : audioState?.voiceEnabled !== false
+                ? '🗣️ Voice'
+                : '🗣️ Muted'}
+          </button>
+          {audioOn && audioState && (
+            <button
+              className="btn"
+              title={`Now playing: ${audioState.currentTrackTitle} (${audioState.zoneAmbienceLabel}) — click to shuffle next song`}
+              onClick={() => soundRef.current?.skipTrack()}
+            >
+              🎵 {audioState.currentTrackTitle.split(' ').slice(0, 2).join(' ')} ⏭
+            </button>
+          )}
           <button className="btn danger" onClick={() => setConfirmResetOpen(true)}>
             Reset
           </button>
@@ -982,7 +1036,10 @@ export function App() {
           <div ref={canvasHostRef} className="phaser-host" />
 
           <div className="map-hint">
-            <span>Click conversation above to spotlight • Click villager to inspect • WASD or click map to walk ⭐ You</span>
+            <span>
+              Click conversation above to spotlight • Click villager to inspect • WASD or click map to walk ⭐ Rowan
+              {audioState ? ` • 🎧 ${audioState.zoneAmbienceLabel}` : ''}
+            </span>
             <div className="hint-actions">
               <button
                 type="button"
@@ -1212,8 +1269,28 @@ export function App() {
                               }
                             >
                               <div className="bubble-meta">
-                                <span className="bubble-sender">{turn.speakerName}</span>
-                                <span className="time">{formatGameClock(turn.gameMinute)}</span>
+                                <span className="bubble-sender">
+                                  {turn.speakerId === 'player' ? 'Rowan' : turn.speakerName}
+                                </span>
+                                <span className="time">
+                                  {formatGameClock(turn.gameMinute)}
+                                  <button
+                                    type="button"
+                                    className="btn-link"
+                                    style={{ marginLeft: '6px', fontSize: '0.78rem' }}
+                                    title="Speak aloud with Gemini TTS voice"
+                                    onClick={() => {
+                                      soundRef.current?.setVoiceEnabled(true);
+                                      soundRef.current?.enqueueSpeech(
+                                        turn.speakerId,
+                                        turn.text,
+                                        speakerObj?.mood,
+                                      );
+                                    }}
+                                  >
+                                    🔊
+                                  </button>
+                                </span>
                               </div>
                               <p>{turn.text}</p>
                             </div>
@@ -1251,7 +1328,7 @@ export function App() {
                             checked={autoWalkOnChat}
                             onChange={(e) => setAutoWalkOnChat(e.target.checked)}
                           />
-                          <span>Walk ⭐ You over when chatting</span>
+                          <span>Walk ⭐ Rowan over when chatting</span>
                         </label>
                       </div>
                       <form
@@ -1334,7 +1411,7 @@ export function App() {
                         className={participantFilter === 'player' ? 'chip selected' : 'chip'}
                         onClick={() => setParticipantFilter('player')}
                       >
-                        ⭐ You
+                        ⭐ Rowan
                       </button>
                       {villagers.map((v) => (
                         <button

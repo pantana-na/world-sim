@@ -7,7 +7,7 @@ lifecycle_status: ACTIVE
 owner_id: team-world-sim
 owner_email: pantana@google.com
 policy_source: LOCAL_FALLBACK_DEGRADED
-as_of_timestamp: "2026-12-21T16:18:00Z"
+as_of_timestamp: "2026-12-21T17:06:00Z"
 services:
   - svc-world-sim-gateway
   - svc-world-sim-village-agent
@@ -35,9 +35,9 @@ requirements:
 - **CI/CD & Toolkit URL Alignment:** Updated stale `ck6hhzxnia-as.a.run.app` references in `cloudbuild.yaml` and `.env.example` to live `s67m77fo7a-as.a.run.app`.
 
 ## 2. Verification Evidence
-- **Python Lint & Typecheck:** `ruff check backend/ agents/ evals/ tests/` (0 errors) + `mypy backend/ agents/ evals/` (0 errors across 18 source files)
-- **Python Unit + Hypothesis PBT:** `128/128` passing across 26 test suites (`tests/unit/` + `tests/property/`, including `v2.2`–`v2.5` 10-villager / `40×30` map / 12-zone expansion, Conflict↔Relationship alignment, Balanced Holistic Emotion Equilibrium, storm/embargo meal resilience, civic dynamics, Town Council Votes & `4×`-speed invariance suites).
-- **Frontend TypeScript, Vitest + `fast-check` PBT & Build:** `19/19` passing + clean `vite build`.
+- **Python Lint & Typecheck:** `ruff check backend/ agents/ evals/ tests/` (0 errors) + `mypy backend/ agents/ evals/` (0 errors across 19 source files)
+- **Python Unit + Hypothesis PBT:** `135/135` passing across 28 test suites (`tests/unit/` + `tests/property/`, including `v2.2`–`v2.6` Gemini TTS 11-voice gender-matched synthesis, `4×` speed-invariant movement, 10-villager / `40×30` / 12-zone expansion, Conflict↔Relationship alignment & Balanced Holistic Emotion suites).
+- **Frontend TypeScript, Vitest + `fast-check` PBT & Build:** `23/23` passing (including `soundscape.test.ts` 5-track non-repeating shuffle & 12-zone spatial SFX tests) + clean `vite build`.
 - **Agent Evaluation Gate:** `evals/run_eval.py` passing (`6/6` dataset + `2/2` `v2.1` + `2/2` `v2.2` conflict/market parser safety checks).
 - **Governance Validators:** `validate_waf_saif.py --workload-type hybrid --strict` (`10/10`) and `validate_sdlc_gate.py --phase all --strict`.
 
@@ -53,7 +53,8 @@ requirements:
 | `2026-12-21` | `v2.2` 5 Playtest Fixes, Realistic Needs/Wants, 2-Tier Conflicts, Money Market & Decluttered UI (`Option 1`) | Done | Verified across a full 10-day `1×` live playtest (`341` turns, `0` degraded, `0.6%` `"tomorrow"` rate down from `45.2%`, `0` schedule slivers, `0` recursive core memories, `69.4%` sunny/breezy, `139` coin trades / `2,047g` volume, exact `665g` coin conservation, `3/3` MAJOR conflicts `ESCALATING`, first `Rival` edge `Bram -> Player: -28`). |
 | `2026-12-21` | `v2.3` Autonomous Cycle 2 Realism & Bug-Fix Pack (`feat/sim-loop-v2.3`) | Done | Verified across a full 10-day `4×`-speed playtest (`29m 54s`, `0` Cloud Run errors, `324` turns, `93` trades / `1,481g`, exact `665g` conservation, all 6 wallets balanced `63g–136g`, Nora `98g` with `24` stew sales, `2` emergent conflicts, `4` organic stance shifts, `4` Rivals including `3` NPC↔NPC, `0` mismatched gossip, `5` rotating events). Identified `4×` meal-skipping (`32.2%` `hunger=0`) & `18` overnight chats. |
 | `2026-12-21` | `v2.4` Autonomous Cycle 3 Civic Dynamics, Dynamic Reset, Holistic Emotion/Behavior, `OPEN_CONFLICT`, Town Council Votes & `4×` Invariance (`feat/sim-loop-v2.4`) | Done | Verified across a full 10-day `4×`-speed playtest (`30m 00s`, `0` Cloud Run errors, `0` overnight chats, `0` hungry-yet-positive mood bugs, `4×` `hunger==0` cut `32.2% → 8.1%`, `12` paid meals, `3` dynamic MAJOR + `3` EMERGENT conflicts, `3` `OPEN_CONFLICT` crises, `5` Town Council resolutions, live `400 Embargoed` & Chamomile Tea recovery, exact `665g` conservation). Identified emotion compounding spiral, `37` daily Hostile bulletins, and opposing-side starting Friends. |
-| `2026-12-21` | `v2.5` Autonomous Cycle 4 10-Villager / 12-Zone / `40×30` Expansion, Conflict↔Relationship Coherence & Balanced Emotion Equilibrium (`feat/sim-loop-v2.5`) | Done | Expanded Willowbrook to 10 villagers (+Darius, Elena, Mateo, Priya), `40×30` map, 12 walkable zones (+Timber Mill, Loom House, Clay Kiln, Willow Creek Dock), 10 circular-demand goods, 3 concurrent conversations & 10-villager dynamic reset arcs; added startup/ongoing Conflict↔Relationship alignment (`opposing <= 20`, `ESCALATING < 30`, `OPEN_CONFLICT <= -2`), 4-day Hostile bulletin cap, post-vote embargo cooling & 2-day resolved vote prompt memory; replaced compounding negative emotion math with Mean-Reverting Target-Valence Equilibrium; preserved `EATING` blocks in storms + home-kitchen fallback. Verified `128/128` Python + `19/19` Frontend + `6/6 + 2/2 + 2/2` Evals + `10/10` WAF/SAIF strict. |
+| `2026-12-21` | `v2.5` Autonomous Cycle 4 10-Villager / 12-Zone / `40×30` Expansion, Conflict↔Relationship Coherence & Balanced Emotion Equilibrium (`feat/sim-loop-v2.5`) | Done | Verified across a full 10-day `4×`-speed playtest (`30m 09s`, `0` Cloud Run errors, `0` overnight chats, `0` slivers, exact `1,025g` conservation, `322` turns, `66` trades / `1,036g` across all 10 goods, `10/10` villagers with `9` core memories, `3/3` dynamic MAJOR conflicts resolved by 10-villager Town Council Votes). Identified P0 `4×` tile-walking speed bug causing `99.3%` of East-side `hunger==0` obs, duplicate emergent pairs, Inn revenue sink, and daily hostile bulletin volume. |
+| `2026-12-21` | `v2.6` Autonomous Cycle 5 Audio-Visual Overhaul, Live Gemini TTS (`gemini-3.8-flash-tts`), Rowan Rename & `v2.5` Fixes (`feat/sim-loop-v2.6`) | Done | Fixed `4×` speed-invariant walking (`1` tile/game-min), emergent conflict pair deduplication, hungry mood guard, Lantern Inn ingredient circulation, and 1/day hostile bulletin cap; renamed player to **Rowan**; shipped live Vertex AI `gemini-3.8-flash-tts` (`POST /api/v1/tts/speak` + `GET /api/v1/tts/voices`, 11 live-verified gender-matched voices including Rowan=`Orus` male); upgraded frontend to HiDPI `2×` sprites & animations, ultra-readable `resolution: 2` speech bubbles, 12-zone spatial SFX, and 5-track random-shuffle cozy soundtrack. Verified `135/135` Python + `23/23` Frontend + `6/6 + 2/2 + 2/2` Evals + `10/10` WAF/SAIF strict. |
 | `TBD` | `v1.3` WAF/SAIF Hardening Pack (OTel, `VillageAgentRuntime`, Split Evals, Terraform SLO/DLP/TTL) | Planned | Gated behind `GATE_2A_PRE_CODE` |
 
 ## 4. RCA Log (`GOV-R13`)

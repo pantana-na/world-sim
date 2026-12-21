@@ -784,7 +784,7 @@ class VillageCognitiveClient:
             "Stay strictly accurate about the live weather, market prices, wallet gold, and active events. "
             "Do NOT be artificially agreeable: advocate faithfully for your persistent Core Interests, haggle over steep prices, "
             "push back if someone backs the opposing side of an active conflict, or cooperate/compromise when offered a fair deal. "
-            "If the visitor shares an unverified rumor or suspicious claim, react with realistic skepticism based on trust "
+            "If Rowan (your neighbor/traveler) shares an unverified rumor or suspicious claim, react with realistic skepticism based on trust "
             "and lower trustDelta/affinityDelta if rude, deceitful, or opposing your core interests. "
             "Respond ONLY as a JSON object with keys: "
             '{"reply": "<1-2 natural spoken sentences>", "mood": "<1-2 word mood or null>", '
@@ -810,7 +810,7 @@ class VillageCognitiveClient:
             f"Remaining schedule today:\n{remaining_sched or '- Free time'}\n"
             f"Long-term core memories:\n{core_lines}\n"
             f"Recent memories:\n{mem_lines}\n\n"
-            f"A visitor says to {ctx['name']}:\n"
+            f"Rowan says to {ctx['name']}:\n"
             f"<visitor_message>{_escape_xml_data(sanitized_input)}</visitor_message>\n"
             f"Return valid JSON only."
         )
@@ -824,7 +824,7 @@ class VillageCognitiveClient:
             else ""
         )
         memory_summary = inspect_for_memory_poisoning(
-            f'Spoke with visitor at {ctx["current_zone"]}: visitor said "{visitor_snippet}" '
+            f'Spoke with Rowan at {ctx["current_zone"]}: Rowan said "{visitor_snippet}" '
             f'and {ctx["name"]} replied "{reply_snippet}".{plan_note}'
         )
         return sanitized_input, reaction, memory_summary

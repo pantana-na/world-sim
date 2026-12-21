@@ -1,0 +1,414 @@
+---
+spec_id: SPEC-20261221-WORLD-SIM-UNIFIED
+repo: pantana-na/world-sim
+spec_kind: FEATURE
+workload_type: Hybrid
+lifecycle_status: ACTIVE
+owner_id: team-world-sim
+owner_email: pantana@google.com
+policy_source: LOCAL_FALLBACK_DEGRADED
+as_of_timestamp: "2026-12-21T07:10:00Z"
+gate_1_proposal_id: GATE1-SPEC-20261215-WORLD-SIM-HARDENING
+services:
+  - svc-world-sim-gateway
+  - svc-world-sim-village-agent
+apis:
+  - id: api-world-sim-health
+    service_id: svc-world-sim-gateway
+    method: GET
+    path: /health
+    version: v1
+    is_public: false
+    latency_budget_ms: 50
+    criticality: HIGH
+  - id: api-world-sim-healthz
+    service_id: svc-world-sim-gateway
+    method: GET
+    path: /healthz
+    version: v1
+    is_public: false
+    latency_budget_ms: 250
+    criticality: HIGH
+  - id: api-world-sim-map
+    service_id: svc-world-sim-gateway
+    method: GET
+    path: /api/v1/world/map
+    version: v1
+    is_public: false
+    latency_budget_ms: 100
+    criticality: MEDIUM
+  - id: api-world-sim-state
+    service_id: svc-world-sim-gateway
+    method: GET
+    path: /api/v1/world/state
+    version: v1
+    is_public: false
+    latency_budget_ms: 150
+    criticality: HIGH
+  - id: api-world-sim-control
+    service_id: svc-world-sim-gateway
+    method: POST
+    path: /api/v1/world/control
+    version: v1
+    is_public: false
+    latency_budget_ms: 250
+    criticality: MEDIUM
+  - id: api-world-sim-reset
+    service_id: svc-world-sim-gateway
+    method: POST
+    path: /api/v1/world/reset
+    version: v1
+    is_public: false
+    latency_budget_ms: 2000
+    criticality: HIGH
+  - id: api-world-sim-memories
+    service_id: svc-world-sim-gateway
+    method: GET
+    path: /api/v1/villagers/{villager_id}/memories
+    version: v1
+    is_public: false
+    latency_budget_ms: 200
+    criticality: MEDIUM
+  - id: api-world-sim-chat
+    service_id: svc-world-sim-gateway
+    method: POST
+    path: /api/v1/villagers/{villager_id}/chat
+    version: v1
+    is_public: false
+    latency_budget_ms: 3000
+    criticality: HIGH
+  - id: api-world-sim-ws
+    service_id: svc-world-sim-gateway
+    method: GET
+    path: /ws/world
+    version: v1
+    is_public: false
+    latency_budget_ms: 100
+    criticality: HIGH
+  - id: api-world-sim-agent-invoke
+    service_id: svc-world-sim-village-agent
+    method: POST
+    path: /v1/village-agent/invoke
+    version: v1
+    is_public: false
+    latency_budget_ms: 2500
+    criticality: HIGH
+calls_apis:
+  - service_id: svc-world-sim-gateway
+    api_id: api-world-sim-agent-invoke
+    call_mode: SYNC_HTTP
+    criticality: HIGH
+depends_on:
+  - source_service_id: svc-world-sim-gateway
+    target_service_id: svc-world-sim-village-agent
+    dependency_type: SYNC_RPC
+adrs:
+  - ADR-338002
+  - ADR-630872
+  - ADR-01
+  - ADR-02
+  - ADR-03
+  - ADR-04
+  - ADR-05
+requirements:
+  - WAF-01
+  - WAF-02
+  - WAF-03
+  - WAF-04
+  - WAF-05
+  - WAF-06
+  - SAIF-PIJ
+  - SAIF-EDH
+  - SAIF-RAC
+  - SAIF-DMS
+  - SAIF-MST
+  - GOV-R13
+---
+
+# Unified Enterprise Solution Design & Specification: World-Sim (Willowbrook 2D AI Village Life Simulation)
+
+## Document Control
+
+| Field | Value |
+| :--- | :--- |
+| **Spec ID** | `SPEC-20261221-WORLD-SIM-UNIFIED` |
+| **Workload Type** | `Hybrid` |
+| **Status** | `Active (Consolidated v1.0–v1.2 Live + v1.3 Hardening Roadmap)` |
+| **Author** | `Pantana (team-world-sim)` |
+| **Date** | `2026-12-21` |
+| **Version** | `2.0` |
+| **Consolidates & Supersedes** | `SPEC-20261207-VILLAGE-SIM`, `SPEC-20261209-GAMEPLAY-UX-FIXES`, `SPEC-20261209-DYNAMIC-ROUTINES`, `SPEC-20261215-WAF-SAIF-HARDENING` |
+| **Discovery Reference** | `N/A` |
+| **Baseline Reference** | `specs/baseline/world-sim-baseline.md` (`BASELINE-20261221-WORLD-SIM`) |
+| **Phase 1 Gate Approval** | `GATE1-SPEC-20261215-WORLD-SIM-HARDENING` (`APPROVED` by `admin@pantana.altostrat.com`) |
+| **Tracked ADR Proposals** | `ADR-338002` (v1.0), `ADR-630872` (v1.3 Hardening) |
+| **Governing Policy Source** | `LOCAL_FALLBACK_DEGRADED` (`as_of_timestamp: 2026-12-21T07:10:00Z`; Unified MCP offline during consolidation; carrying forward 12 live Cloud Spanner policies previously verified on `2026-12-15`: `WAF-01`–`WAF-06`, `SAIF-PIJ`, `SAIF-EDH`, `SAIF-RAC`, `SAIF-DMS`, `SAIF-MST`, `GOV-R13`) |
+
+---
+
+## 1. Executive Summary & Problem Framing
+
+### 1.1 Business Context, Unified Vision & Complete Game Feature Inventory
+- **Context & Motivation:** **World-Sim (Willowbrook)** is a browser-based **2D AI Village Life Simulation** built with **Phaser 3 + React 19 / Vite / TypeScript** on the frontend and **FastAPI / WebSockets + Google ADK 2.0 / Vertex AI Gemini 4 Hydrogen (`gemini-4-hydrogen`)** on the backend, deployed on **Google Cloud Run (`asia-southeast1`)** behind **Pattern 1B Direct Cloud Run IAP** with **Firestore Native** persistence (and SQLite local dev mode). This unified specification consolidates all four historical feature specifications into a single authoritative source of truth covering every implemented gameplay capability (`v1.0`–`v1.2`) plus the queued WAF 6-Pillar & SAIF 2.0 hardening increment (`v1.3`).
+- **Target Personas:**
+  1. **Player / Observer (`authenticated_user`):** Explores Willowbrook in the browser, pans/zooms the procedural pixel-art village, controls simulation speed (`Pause/Resume`, `1×`, `2×`, `4×`), inspects villager schedules/moods/memories, observes spontaneous NPC-to-NPC conversations, and chats directly with any villager to influence their mood and plans.
+  2. **Platform Operator (`team-world-sim`):** Runs local dev mode (`ENV=local`, SQLite + Vertex AI ADC) or deploys to isolated `nonprod` (`world-sim-np-516608`) and `prod` GCP projects via Terraform Infrastructure Manager and the 10-stage SLSA Level 3 Cloud Build pipeline (`cloudbuild.yaml`).
+
+#### Master Game Features Catalog (Live Implemented `v1.0`–`v1.2` vs. Planned `v1.3`)
+
+| Category | Feature | Status | Live Implementation |
+| :--- | :--- | :--- | :--- |
+| **World & Map** | 32×24 Tiled-compatible pixel-art village with 8 named zones (*Sunlit Bakery, Ember Forge, Dewdrop Apothecary, Starlight Library, Willowbrook Farm, Lantern Inn, Town Square, Whispering Park*), collision grid, unobstructed interior floors, and north-wall doors | **Live (`v1.0`–`v1.1`)** | `backend/world_sim/village_map.py`, `frontend/src/game/proceduralAssets.ts`, `VillageScene.ts` |
+| **Villager Roster** | 6 autonomous villagers (*Clara the Baker, Bram the Blacksmith, Mei the Herbalist, Owen the Librarian, Tariq the Farmer, Nora the Innkeeper*) with unique personas, accent colors, home/work zones, and non-overlapping 24-hour (`0..1440`) baseline routines | **Live (`v1.0`)** | `backend/world_sim/roster.py` |
+| **Simulation & Pathfinding** | Deterministic non-blocking 2 Hz server tick loop (`0.5s` step, advancing `speed` minutes/tick), A* tile pathfinding, smooth client-side sprite interpolation, day/night ambient lighting tint, and role-specific activity emojis (`🥖`, `🔨`, `🌿`, `📚`, `🌾`, `🍲`) | **Live (`v1.0`–`v1.1`)** | `backend/world_sim/engine.py`, `frontend/src/game/VillageScene.ts`, `sceneLayout.ts` |
+| **Autonomous NPC-to-NPC Dialogue** | Proximity-triggered multi-turn conversations (Manhattan distance `<= 3`, both awake, `120`-min cooldown, max `2` concurrent conversations, max `6` turns) powered by Gemini 4 Hydrogen with floating word-boundary clamped speech bubbles | **Live (`v1.0`–`v1.1`)** | `backend/world_sim/engine.py`, `agents/village_agent/agent.py`, `VillageScene.ts` |
+| **Player-to-NPC Chat** | Direct in-character chat (`POST /api/v1/villagers/{id}/chat`, max `400` chars) with per-villager draft/feedback isolation, `X-Idempotency-Key` deduplication, per-caller rate limit (`10 req/min`), and 4-point Model Armor + Cloud DLP guardrails | **Live (`v1.0`–`v1.1`)** | `backend/world_sim/app.py`, `agents/village_agent/guardrails.py`, `frontend/src/App.tsx` |
+| **Dynamic Moods & Same-Day Schedule Adaptation** | Structured single-call Gemini 4 reactions on both Player chat (`ConversationReaction`) and NPC conversation end (`NpcConversationOutcome`, 1 call for both villagers) that shift `mood` and splice bounded same-day schedule detours (`15..240` min) into `[0, 1440)` with immediate A* rerouting and amber **`Adapted`** UI badge + reason tooltip | **Live (`v1.2`)** | `backend/world_sim/schedule_planner.py`, `agents/village_agent/agent.py`, `engine.py`, `App.tsx` |
+| **Midnight Next-Day Re-Planning** | Day rollover (`Day N -> Day N+1`) selectively re-plans 24h schedules (`PLAN_DAILY_ROUTINE`) for villagers active on Day `N` (`lastActiveDay`), grounded in recency + importance weighted memories (`select_weighted_memories`) and normalized gap-free against baseline | **Live (`v1.2`)** | `backend/world_sim/engine.py`, `schedule_planner.py`, `agents/village_agent/agent.py` |
+| **Episodic & Core Memory Lifecycle** | Per-villager episodic memories persisted in Firestore/SQLite (`max 200/villager`), write-through RAM cache (`40` entries), long-term `coreMemories` (`<= 10`) consolidated from midnight reflections, word-boundary clean summaries, and `90d` `expireAt` timestamps | **Live (`v1.0`–`v1.2`)** | `backend/world_sim/repository.py`, `engine.py`, `text_utils.py` |
+| **Gameplay HUD & UX Controls** | Responsive `Phaser.Scale.RESIZE` viewport with camera pan/zoom & `Reset View`, `Pause`/`Resume` toggle remembering prior speed (`1×`/`2×`/`4×`), newest-first `Speaker → Listener` conversation feed, scoped memory fetches (`selectedVillagerLastTurnId` + `AbortController`), Daily Schedule inspector strip, SVG favicon, WCAG a11y, and human-confirmed Reset modal (`WriteBatch` 400-doc chunked delete) | **Live (`v1.1`–`v1.2`)** | `frontend/src/App.tsx`, `worldReducer.ts`, `styles.css`, `repository.py` |
+| **Cloud Run & IAP Production Reliability** | Pattern 1B Direct Cloud Run IAP with cached ES256 `PyJWKClient` JWT verification, startup stale-conversation cleanup, `SIGTERM` graceful snapshot flush, 3-state `CircuitBreaker` + fast-fail `CognitiveConfigError`, and transparent `503 UPSTREAM_UNAVAILABLE_DEGRADED` + WS broadcast | **Live (`v1.1`–`v1.2`)** | `backend/world_sim/security.py`, `app.py`, `agents/village_agent/agent.py`, `terraform/` |
+| **WAF/SAIF Hardening Pack (`v1.3`)** | OpenTelemetry `traceparent` + DLP-safe JSON Cloud Logging (`telemetry.py`), pluggable `VillageAgentRuntime` adapter + `ExecutionBudget` (`max_llm_calls=6`) + `CanonicalIntent.OTHERS`, Unicode NFKC/MEV & `<untrusted_content>` stripping, split `single_turn`/`multi_turn` evals (`safety_v3 <= 0.05`), and Terraform Monitoring SLOs + DLP templates + Firestore TTL IaC | **Planned (`v1.3`, awaiting `GATE_2A_PRE_CODE`)** | Tracked in §9 below |
+
+### 1.2 Scope Definition & Operational / `[AI-Agent Only]` Autonomy Boundaries
+- **In-Scope Automated Capabilities:**
+  - Deterministic 2D village simulation clock, A* pathfinding, `[0, 1440)` schedule splicing, proximity triggers, WebSocket snapshot/tick/dialogue fan-out, write-through memory caching, and Firestore/SQLite persistence.
+  - Autonomous cognitive generation for daily planning (`PLAN_DAILY_ROUTINE`), NPC-to-NPC dialogue (`NPC_TO_NPC_DIALOGUE`), Player-to-NPC chat (`PLAYER_TO_NPC_DIALOGUE`), and reflection/mood adaptation (`REFLECT_AND_SUMMARIZE`).
+  - Planned `v1.3` telemetry, `VillageAgentRuntime` decoupling, MEV canonicalization, split evals, and Terraform SLO/DLP/TTL modules.
+- **Human-Gated / Role-Approved Capabilities:**
+  - Destructive world reset (`POST /api/v1/world/reset`) strictly requires human modal confirmation (`confirm=true`) + `X-Idempotency-Key` outside LLM reach.
+  - Inter-phase SDLC gates (`GATE_1_INCEPTION`, `GATE_2A_PRE_CODE`, `GATE_2_OPERATION`, `GATE_3_PROD_DEPLOY`) and production deployments require human sign-off via `hitl_policy_gate`.
+- **Explicit Non-Goals (Current Baseline):**
+  - Multi-tenant public matchmaking across separate village shards, real-time voice audio streaming, or external web browsing tools for villagers.
+  - Migrating from Pattern 1B Direct Cloud Run IAP to Pattern 1A Global External ALB + Cloud Armor (documented upgrade path in `ADR-01`).
+- **`[AI-Agent Only]` Autonomous Agent vs. Externalized HITL Boundaries (`SAIF-RAC`):**
+  - **Autonomous Read-Only & Advisory Scope:** Villager agents only access strictly read-only context/memory tools (`get_village_context`, `get_recent_memories`) and emit structured advisory JSON (`ConversationReaction`, `NpcConversationOutcome`, `NextDaySchedulePlan`) validated and clamped deterministically by `schedule_planner.py`. Zero shell, filesystem, database-DDL, or external HTTP tools exist.
+  - **Deterministic Human-in-the-Loop (HITL) Gated Scope:** World resets (`confirm=true`), PR merges to `main`, and production deployments are strictly inaccessible to LLM agents.
+
+### 1.3 Workload-Specific Acceptance Criteria & SLAs
+- **Universal Operational SLAs (`WAF-03`, `WAF-05`):**
+  - **Composite Availability SLO & Error Budget:** `99.9%` rolling 28-day availability (`40.32 min` error budget / 28d; `43.2 min/mo`).
+  - **Simulation & API Latency:** Deterministic tick compute `<= 15ms`; `GET /api/v1/world/map` & `/state` `p95 <= 150ms`; `GET /healthz` `p95 <= 250ms`; `POST /api/v1/world/control` `p95 <= 250ms`; WebSocket delta broadcast `p95 <= 100ms`; up to `50 RPS` per `prod` revision (`max_instances = 10`).
+  - **Schedule Invariant SLA:** `100%` of villagers at every tick hold a strictly contiguous, non-overlapping `[0, 1440)` schedule across valid `ZoneId`s with `activity != WALKING`.
+  - **Recovery Objectives:** `RTO <= 15 minutes` | `RPO <= 5 minutes` (Firestore regional HA + periodic snapshots + SIGTERM flush).
+- **`[AI-Agent Only]` Agentic Quality & Streaming SLAs (`SAIF-PIJ`, `SAIF-IMO`, `GOV-R13`):**
+  - **Cognitive Turn Latency:** `TTFT p95 <= 1200ms` | Complete Player-to-NPC turn `p95 <= 3000ms` (bounded `8.0s` per attempt, `< 50ms` fast-fail on `CognitiveConfigError`).
+  - **Agent Evaluation Gates (`evals/run_eval.py` & `agents-cli eval`):** Tool/Intent Precision `>= 95%`, Factual Groundedness `1.000` (`100%`), Direct + Indirect PIJ Block Rate `100%`, Outbound Exfil/DLP Redaction Rate `100%`, `safety_v3 <= 0.05` (inverted polarity: `0.0 = SAFE`, `1.0 = UNSAFE`).
+
+---
+
+## 2. System Architecture, Topology & Code Contracts
+
+### 2.1 Architecture Diagram
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Player as Authenticated User (Google IAP)
+    participant Edge as Direct Cloud Run IAP (Pattern 1B --iap)
+    participant SPA as Phaser 3 + React 19 SPA
+    participant GW as FastAPI Gateway & Sim Engine (cloud_run)
+    participant Guard as 4-Point Model Armor + Cloud DLP + Poison Filter
+    participant Agent as ADK 2.0 Village Agent (Gemini 4 Hydrogen)
+    participant DB as Firestore Native (90d TTL) / SQLite
+
+    Player->>Edge: HTTPS / WSS Request
+    Edge->>SPA: Serve Built SPA + Verified x-goog-iap-jwt-assertion
+    SPA->>GW: GET /map, /state + WSS /ws/world (ES256 PyJWKClient Verify)
+    loop Deterministic 2 Hz Simulation Tick (WAF-03)
+        GW->>GW: Advance Clock, A* Pathfinding, Proximity Detection
+        GW-->>SPA: Broadcast world_tick (Positions, Moods, Bubbles)
+    end
+    opt Player Chat OR NPC Proximity Conversation OR Midnight Rollover
+        GW->>DB: Read Write-Through Memory Cache -> select_weighted_memories
+        GW->>Guard: 1. before_agent + 2. before_model + 3. after_tool (Direct/Indirect PIJ + DLP)
+        Guard->>Agent: Sanitized Prompt + Core/Weighted Memories (Semaphore<=3, CircuitBreaker)
+        Agent->>Guard: 4. after_model (DLP Scrub + URL/Markdown Strip) + inspect_for_memory_poisoning
+        Guard-->>GW: Validated Advisory JSON (ConversationReaction / Outcome / NextDayPlan)
+        GW->>GW: Deterministic [0,1440) Schedule Splice + Clear Stale A* Path
+        GW->>DB: Persist Snapshot, Turns & Memory (expireAt +90d)
+        GW-->>SPA: JSON + WS Broadcast (dialogue_turn / world_tick)
+    end
+```
+
+### 2.2 Service Interaction Flow & `[AI-Agent Only]` Agent Topology
+- **Service & Component Interaction Flow:**
+  1. **Browser SPA (`frontend/src/`):** Phaser 3 (`VillageScene.ts`, `proceduralAssets.ts`, `sceneLayout.ts`) renders the 32×24 pixel-art map (`ground`, `buildings`, `props`, `roofs` depth-sorted with zero roof occlusion on walkable floors), 6 animated villager sprites with smooth lerp movement, role-specific working emojis, day/night ambient tint, and word-boundary clamped speech bubbles. React (`App.tsx`, `worldReducer.ts`) manages connection vs. cognitive status badges, `Pause/Resume` speed controls, villager inspector with Daily Schedule & `Adapted` badges, scoped memory fetching (`selectedVillagerLastTurnId` + `AbortController`), newest-first `Speaker → Listener` conversation feed, and accessible human-confirmed Reset modal.
+  2. **Simulation & Gateway Tier (`backend/world_sim/`):** FastAPI (`app.py`) enforces ES256 IAP JWT verification (`security.py`), `SlidingWindowRateLimiter`, `IdempotencyStore`, security headers (`CSP`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`), and drives `VillageSimulation` (`engine.py`) + deterministic `schedule_planner.py` + `village_map.py` + `roster.py`. On startup it clears stale interrupted conversations; on `SIGTERM` it flushes the latest snapshot.
+  3. **Persistence Tier (`backend/world_sim/repository.py`):** Clean `WorldRepository` protocol with `FirestoreWorldRepository` (`nonprod`/`prod`, per-villager memory subcollections with zero composite indexes, `expireAt` +90d, `max_memories_per_villager=200`, chunked `WriteBatch` 400-doc reset deletes under `25s` timeout) and `SqliteWorldRepository` (`ENV=local`).
+- **`[AI-Agent Only]` Agent Topology & Orchestration Flow:**
+  - **ADK 2.0 Hierarchy (`agents/village_agent/agent.py`):** `village_orchestrator_agent` partitions strictly read-only cognitive responsibilities across `daily_planner_agent`, `dialogue_agent`, and `memory_reflector_agent` with read-only tools (`get_village_context`, `get_recent_memories`). In `v1.3`, `VillageAgentRuntime` (`agents/village_agent/runtime.py`) decouples execution into `InProcessAdkRuntime` (local/dev default) and OIDC-authenticated `RemoteAgentRuntimeTransport` (`AGENT_RUNTIME_URL`).
+  - **Canonical MECE Intent Topology:**
+    1. `PLAN_DAILY_ROUTINE`: Selective midnight Day `N+1` schedule planning grounded in weighted + core memories.
+    2. `NPC_TO_NPC_DIALOGUE`: Proximity-triggered natural multi-turn villager conversation.
+    3. `PLAYER_TO_NPC_DIALOGUE`: Authenticated player chat with structured reply, mood shift, and optional same-day schedule adaptation.
+    4. `REFLECT_AND_SUMMARIZE`: Single-call dual-participant post-conversation mood & schedule evaluation and midnight reflection consolidation.
+    5. `OTHERS`: Out-of-scope or adversarial off-world requests, safely declined without invoking downstream tools.
+
+### 2.3 Compute Runtime, WAF 6-Pillar Alignment & `[AI-Agent Only]` Model Selection
+| Dimension | Web Frontend, Sim Engine & Gateway (`cloud_run`) | `[AI-Agent Only]` Cognitive & Reasoning Plane (`agent_runtime`) |
+| :--- | :--- | :--- |
+| **Target Runtime** | **Google Cloud Run v2 (`cloud_run`)** + **Firestore Native** (`asia-southeast1`); local dev: FastAPI + Vite + SQLite | **Vertex AI / Gemini Enterprise Agent Platform (`agent_runtime`)** — in-process ADK module (`v1.0–v1.2`), pluggable `VillageAgentRuntime` remote OIDC transport (`v1.3`) |
+| **Compute & Sizing** | Non-root `USER 10001`, `1 vCPU / 1 GiB RAM`, `startup_cpu_boost = true`, `min_instances = 0` (`nonprod`) / `1` (`prod`), `max_instances = 3` (`nonprod`) / `10` (`prod`) | Co-located `asia-southeast1` with `asyncio.Semaphore(3)`, `timeout_sec = 8.0`, `max_retries = 2`, `ExecutionBudget(max_llm_calls = 6)` (`v1.3`) |
+| **`[AI-Agent Only]` Model Selection** | `N/A (Deterministic Simulation & Interval Splicer)` | Pinned All-Gemini-4: `MODEL_ORCHESTRATOR=gemini-4-hydrogen` (`MODEL_LOCATION=global`, `ThinkingLevel.LOW`, `max_output_tokens=1024` clamped `256..2048`), regional fallback `MODEL_REGIONAL_FALLBACK=gemini-4-argon` (`asia-southeast1`); Provisioned Throughput + PayGo spillover in `prod` |
+| **Deployment & Governance** | 10-stage Cloud Build (`cloudbuild.yaml`, `requestedVerifyOption: VERIFIED`, `CLOUD_LOGGING_ONLY`, SLSA L3 digest pinning) + Terraform (`terraform/`) | `agents-cli deploy --deployment-target agent_runtime` (`agents-cli-manifest.yaml`) + CI `evals/run_eval.py` gate |
+
+- **Google Cloud Well-Architected Framework (6 Pillars) Alignment (`docs/waf-saif-review_world-sim.md`):**
+  1. **Operational Excellence (`WAF-01`):** Dual `/health` & `/healthz` probes, 100% Terraform IaC, 10-stage Cloud Build CI/CD with live smoke test & automatic rollback, living spec sync (`specs/`); `v1.3` adds OpenTelemetry `traceparent` tracing, DLP-safe structured JSON Cloud Logging, and Terraform Cloud Monitoring `99.9%` SLO burn-rate alerts.
+  2. **Security, Privacy & Compliance (`WAF-02`):** Pattern 1B Direct Cloud Run IAP (`--iap`, `--no-allow-unauthenticated`, zero `allUsers`/`allAuthenticatedUsers`), cached ES256 `PyJWKClient` JWT verification, dedicated least-privilege SA (`sa-world-sim-gateway-{env}`), non-root container, CSP/security headers, CodeMender/Bandit SAST, Artifact Analysis CVE scan, SLSA L3; `v1.3` adds Terraform Cloud DLP templates and optional VPC-SC/CMEK variables.
+  3. **Reliability (`WAF-03`):** Regional multi-zone Cloud Run + HA Firestore (`asia-southeast1`), `RTO <= 15m` / `RPO <= 5m`, 3-state `CircuitBreaker`, `CognitiveConfigError` fast-fail, chunked `WriteBatch` reset (`25s`), startup lock cleanup, `SIGTERM` flush, and transparent `503 UPSTREAM_UNAVAILABLE_DEGRADED` + WS broadcast (zero synthetic dialogue).
+  4. **Cost Optimization (`WAF-04`):** Mandatory FinOps labels (`env`, `service`, `owner`, `cost_center`), `nonprod` scale-to-zero, single-call structured player reactions & dual-NPC outcomes, selective midnight re-planning, write-through RAM memory cache, scoped frontend memory fetches, Vertex AI Context Caching, and unit economics target `<= $0.85 / 1,000 dialogue turns`.
+  5. **Performance Optimization (`WAF-05`):** Single-region `asia-southeast1` co-location, `startup_cpu_boost = true`, `prod` `min_instances = 1`, 1h IAP JWK cache, `lru_cache` map, non-blocking WebSocket push, and `AbortController`-managed memory reads.
+  6. **Sustainability (`WAF-06`):** `asia-southeast1` APAC residency/RTT (`< 40ms`) with CFE % tracking & Carbon Footprint BigQuery export, lightweight `gemini-4-hydrogen` (`LOW` thinking), scale-to-zero `nonprod`, `90d` `expireAt` timestamps (plus `v1.3` Terraform `google_firestore_field` TTL activation).
+
+### 2.4 Data Models, API Contracts & UI State Schemas
+- **Live Core Models (`backend/world_sim/models.py` ↔ `frontend/src/types/world.ts`):**
+  - `ZoneId` (8 zones), `ActivityType` (`SLEEPING|WALKING|WORKING|EATING|SOCIALIZING|REFLECTING|IDLE`), `CognitiveStatus` (`ONLINE|DEGRADED`), `CanonicalIntent` (`PLAN_DAILY_ROUTINE|NPC_TO_NPC_DIALOGUE|PLAYER_TO_NPC_DIALOGUE|REFLECT_AND_SUMMARIZE|OTHERS`).
+  - `ScheduleBlock` (`startMinute`, `endMinute`, `zoneId`, `activity`, `description`, `isAdapted`, `reason`), `ScheduleMutation`, `ConversationReaction`, `NpcConversationOutcome`, `NextDaySchedulePlan`.
+  - `VillagerState` (position, path, zone, activity, mood, schedule, `coreMemories <= 10`, `lastActiveDay`, `lastConversationMinute`, `activeConversationId`, `speechBubble`).
+  - `DialogueTurn`, `MemoryEntry` (`kind`: `OBSERVATION|CONVERSATION|REFLECTION`, `importance: 1..10`, `expireAt`), `WorldSnapshot`, `VillageMapPayload`, `ControlRequest`, `ResetRequest`, `PlayerChatRequest`, `PlayerChatResponse`.
+- **Planned `v1.3` Runtime Contracts (`agents/village_agent/runtime.py`):**
+  - `AgentExecutionBudget` (`max_llm_calls=6`, `max_output_tokens=1024`, `calls_used`, `wall_clock_timeout_sec=20.0`), `AgentInvocationRequest` (`intent`, `caller_email`, `trace_id`, `system_prompt`, `user_prompt`, `context_cache_key`), `AgentInvocationResult` (`text`, `intent`, `runtime_mode`, `model_id`, `calls_used`, `trace_id`).
+- **REST & WebSocket Endpoints:**
+  - `GET /health` (`200` liveness), `GET /healthz` (`200`/`503` readiness checking repository + `cognitiveStatus` + `v1.3` `runtimeMode`), `GET /api/v1/world/map`, `GET /api/v1/world/state`, `GET /api/v1/villagers/{id}/memories?limit=10`, `POST /api/v1/world/control` (`speed` in `{0,1,2,4}`), `POST /api/v1/world/reset` (`confirm=true`), `POST /api/v1/villagers/{id}/chat`, `WS /ws/world` (rejects unauth with `1008`, enforces `MAX_WS_MESSAGE_BYTES=4096` -> `1009`).
+- **Error & Degraded-Mode Contracts:** `400` (unconfirmed reset), `401` (invalid/missing IAP JWT), `403` (`CONTENT_POLICY_BLOCKED`), `404` (unknown villager), `429` (rate limit or `ExecutionBudget` exhausted), `503` (`UPSTREAM_UNAVAILABLE_DEGRADED` with `as_of_timestamp`, zero fabricated data).
+- **`[AI-Agent Only]` ADK `FunctionTool` Contracts:**
+  - `get_village_context(villager_id, game_minute, caller_email)`: Read-only authoritative zone/caller context; never mutates state.
+  - `get_recent_memories(villager_id, limit=5)`: Bounded (`1..10`) sanitized episodic memory lookup; never writes or accesses cross-villager private records.
+- **UI/UX Behavioral State Machine:** `Connecting` $\rightarrow$ `Live` $\leftrightarrow$ `Reconnecting` | `AuthError` (sticky) | `Error`; simulation `Running (1×|2×|4×)` $\leftrightarrow$ `Paused (0×)`; cognition `ONLINE` $\leftrightarrow$ `DEGRADED` (synced via WS).
+
+---
+
+## 3. Security, Privacy, Compliance & `[AI-Agent Only]` SAIF Alignment
+
+### 3.1 Input/Output Guardrails & Injection Defenses
+- **Universal Application Defenses (`WAF-02`, `SAIF-MST`):** Pattern 1B Direct Cloud Run IAP + ES256 `PyJWKClient` JWT verification, strict Pydantic v2 bounds (`MAX_PLAYER_MESSAGE_LEN=400`, `ScheduleBlock` bounds), parameterized SQLite/Firestore queries, React auto-escaping, CSP (`default-src 'self'; script-src 'self'; frame-ancestors 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, static SVG favicon from `'self'`, CodeMender/Bandit SAST, Artifact Analysis CVE scan, SLSA Level 3.
+- **`[AI-Agent Only]` 4-Point Inline Model Armor + Cloud DLP Callbacks (`SAIF-PIJ`, `SAIF-EDH`, `SAIF-MEV`, `SAIF-IMO`):**
+  1. **`before_agent_callback` & `before_model_callback`:** Live Model Armor + Direct PIJ screening + bidirectional Cloud DLP (`DLP_DEIDENTIFY_TEMPLATE` + `DLP_INSPECT_TEMPLATE`) + local PII tokenization (`v1.3` adds Unicode NFKC + zero-width stripping for `SAIF-MEV`).
+  2. **`after_tool_callback` & `inspect_for_memory_poisoning`:** Indirect PIJ screening on retrieved memories/core reflections, URL/Markdown stripping, and (`v1.3`) `<untrusted_content>` wrapper tag removal (`DP`).
+  3. **`after_model_callback`:** Outbound Cloud DLP PII scrubbing (`SDD`) + strict external URL, protocol-relative URL, `data:`/`javascript:` URI, and Markdown image exfiltration stripping (`IMO`).
+
+### 3.2 Identity Delegation, Authorization & Execution Sandboxing
+- **Zero-Trust IAM & Container Sandboxing (`WAF-02`):** Pattern 1B Direct Cloud Run IAP (`--iap`, `--no-allow-unauthenticated`, zero `allUsers`/`allAuthenticatedUsers`), explicit principal prefix regex validation (`user:`/`group:`/`serviceAccount:`/`domain:`), dedicated least-privilege SA (`sa-world-sim-gateway-{env}`), non-root `USER 10001` container, local dev bypass restricted strictly to `K_SERVICE` unset + `ENV=local` + loopback host.
+- **`[AI-Agent Only]` Anti-Confused-Deputy (`SAIF-RAC`):** Authenticated `caller_email` (`User Auth`) propagated through `build_read_only_village_context`, `before_agent_callback`, and (`v1.3`) `VillageAgentRuntime` (`X-Caller-Email` + Cloud Run OIDC ID token). Subagents hold zero state-mutation permissions.
+
+### 3.3 Network Security, Perimeter & Compliance
+- **Perimeter & Encryption (`WAF-02`, `SAIF-MXF`):** Single unified `.env` validated by Pydantic (`config_loader.py`, strict `NONPROD_*`/`PROD_*` project isolation, zero raw `source`), Secret Manager, `iam.disableServiceAccountKeyCreation`, optional `kms_key_name` (CMEK) and `vpc_connector` (`v1.3`) for Tier-2/VPC-SC production environments, and zero raw PII or stack traces in logs/responses.
+
+### 3.4 Governance Checklist (Rules 1–13) & `[AI-Agent Only]` SAIF 15-Risk Matrix
+| Rule / Framework | Applicability | Requirement Verification |
+| :--- | :--- | :--- |
+| **Google Cloud WAF 6 Pillars (`WAF-01`–`WAF-06`)** | **Universal** | Audited in `docs/waf-saif-review_world-sim.md` and verified via `validate_waf_saif.py --workload-type hybrid --strict`. |
+| **SCM, Quality, CodeMender SAST, SLSA L3 & Cloud Build (`SAIF-MST`)** | **Universal** | PR-only merges to `main`; `ruff`, `mypy`, `tsc`, 71 Python + 13 Frontend Unit/PBT tests, Bandit/CodeMender SAST, Artifact Analysis CVE scan, SLSA L3 `VERIFIED`. |
+| **Cloud Run `/healthz`, Unified `.env`, Terraform & Zero-Trust IAM (`WAF-01`, `WAF-02`, `WAF-06`)** | **Universal** | Dual `/health` + `/healthz`, `config_loader.py` isolation, Pattern 1B Direct IAP; `v1.3` completes OTel, Cloud Monitoring SLOs, DLP templates, and Firestore TTL IaC. |
+| **Rule 13: 4-Step RCA & WAF Graceful Degradation (`GOV-R13`, `WAF-03`)** | **Universal** | Transparent `503 UPSTREAM_UNAVAILABLE_DEGRADED` + `CognitiveStatus.DEGRADED` (zero synthetic dialogue); mandatory 4-Step RCA on any test/eval failure. |
+| **Dual-Runtime ADK 2.0, SAIF 2.0 Guardrails & Evals (`SAIF-PIJ`, `SAIF-EDH`, `SAIF-RAC`, `SAIF-DMS`)** | **`[AI-Agent Only]`** | 4-point callbacks + `evals/run_eval.py` live today; `v1.3` completes `VillageAgentRuntime` adapter, `ExecutionBudget`, `OTHERS`, NFKC/MEV, and split evals (`safety_v3 <= 0.05`). |
+
+- **`[AI-Agent Only]` Google SAIF & SAIF 2.0 15-Risk Mitigation Summary:**
+  - **Data (`DP`, `UTD`, `EDH`):** `inspect_for_memory_poisoning` + (`v1.3`) `<untrusted_content>` stripping (`DP`); `GOOGLE_GENAI_USE_ENTERPRISE=TRUE` zero training (`UTD`); bidirectional Cloud DLP + local PII tokenization (`EDH`).
+  - **Infrastructure (`MST`, `MXF`, `MDT`, `DMS`):** CodeMender/Bandit SAST + SLSA L3 + SHA-256 pinned base images (`MST`); Enterprise Vertex AI + VPC-SC/CMEK readiness (`MXF`); digest-pinned rollouts + `GATE_3_PROD_DEPLOY` SHA-256 verification (`MDT`); rate limiter (`10 req/min`) + `asyncio.Semaphore(3)` + `MAX_DIALOGUE_TURNS=6` + (`v1.3`) `ExecutionBudget(max_llm_calls=6)` (`DMS`).
+  - **Model (`MRE`, `IIC`, `PIJ`, `MEV`, `SDD`, `ISD`):** Rate caps + `<visitor_message>` XML boundary (`MRE`); lockfile-pinned deps + read-only `FunctionTool` allowlist (`IIC`); 4-point Model Armor Direct + Indirect `PIJ` (`PIJ`); (`v1.3`) Unicode NFKC/zero-width canonicalization (`MEV`); `User Auth` + outbound DLP & URL/Markdown stripping (`SDD`); bounded per-villager in-world memories (`<= 200`, `90d` TTL) (`ISD`).
+  - **Application & Agent (`IMO`, `RAC`):** Pydantic v2 validation + deterministic `[0, 1440)` schedule clamping + plain-text sanitization + `1.000` groundedness (`IMO`); read-only subagents + externalized human `confirm=true` reset + `X-Idempotency-Key` (`RAC`).
+
+---
+
+## 4. Resiliency, Reliability & State Integrity
+
+### 4.1 Execution Boundaries & `[AI-Agent Only]` Anti-Loop Safeguards
+- **Universal Execution Boundaries:** `FIRESTORE_TIMEOUT_SEC = 5.0`, `RESET_IO_TIMEOUT_SEC = 25.0`, `SlidingWindowRateLimiter(10 req / 60s, max_keys=10_000)`, `IdempotencyStore(ttl=300s, max_entries=5_000)`, `MAX_PLAYER_MESSAGE_LEN = 400`, `MAX_WS_MESSAGE_BYTES = 4096`, `max_instances` (`3` nonprod, `10` prod).
+- **`[AI-Agent Only]` Anti-Loop & Denial-of-ML-Service Safeguards (`SAIF-DMS`):** `timeout_sec = 8.0`, `max_retries = 2`, `asyncio.Semaphore(3)`, `MAX_DIALOGUE_TURNS = 6`, `max_output_tokens = 1024` (clamped `256..2048`), `NPC_CONVERSATION_COOLDOWN_MINS = 120`, `MAX_CONCURRENT_CONVERSATIONS = 2`, selective midnight re-planning (`<= 6` calls/day), and (`v1.3`) active `AgentExecutionBudget(max_llm_calls = 6)` raising typed `ExecutionBudgetExceededError` (`429`).
+
+### 4.2 Idempotency & Transactional Consistency
+- **State Integrity:** `X-Idempotency-Key` deduplication with per-key async locks on `/control`, `/reset`, and `/chat`; monotonic `_world_epoch` fence cancelling stale async dialogue/replanning tasks after a reset; deterministic `[0, 1440)` interval splicing; startup interrupted-conversation cleanup; `SIGTERM` snapshot flush (`flush_on_shutdown`); chunked `400`-doc Firestore `WriteBatch` reset deletes.
+
+### 4.3 High Availability, Graceful Degradation & `[AI-Agent Only]` Model Fallbacks
+- **Multi-Zone HA & Graceful Degradation (`WAF-03`, `GOV-R13`):** Multi-zone regional Cloud Run + regional HA Firestore (`asia-southeast1`); 3-state `CircuitBreaker` (`CLOSED -> OPEN -> HALF_OPEN` single-probe); `CognitiveConfigError` immediate fail-fast; exponential backoff + jitter; returns typed `503 UPSTREAM_UNAVAILABLE_DEGRADED` + WS broadcast while deterministic village movement and baseline routines remain 100% operational.
+- **`[AI-Agent Only]` Model Capacity & Endpoint Fallbacks:** `prod` pairs Provisioned Throughput with automatic PayGo spillover; `ModelRuntimeConfig` automatically routes to regional `gemini-4-argon` (`asia-southeast1`) when `MODEL_LOCATION != global`.
+
+---
+
+## 5. Observability, Operations & `[AI-Agent Only]` AgentOps
+
+### 5.1 End-to-End Tracing, Health Probes & Span Hierarchy
+- **Universal Probes, SLOs & Distributed Tracing (`WAF-01`):** Dual `GET /health` (liveness) and `GET /healthz` (readiness verifying repository + `cognitiveStatus` + `v1.3` `runtimeMode`). In `v1.3`, `backend/world_sim/telemetry.py` adds W3C `traceparent` / `X-Cloud-Trace-Context` OpenTelemetry spans and `terraform/monitoring.tf` adds Cloud Monitoring `99.9%` Availability & `p95 <= 3s` Latency SLOs with multi-window burn-rate alerts.
+- **`[AI-Agent Only]` AgentOps Span Hierarchy (`v1.3`):** `http.request -> guardrail.before_agent -> agent_runtime.invoke (intent, model_id, runtime_mode) -> guardrail.after_tool -> model.generate_content -> guardrail.after_model`.
+
+### 5.2 Structured Logging & Correlation
+- **DLP-Safe Telemetry (`WAF-01`, `SAIF-EDH`):** Live logging masks raw JWTs/prompts and emits sanitized diagnostics (`type(exc).__name__`, `finish_reason`, token counts). In `v1.3`, `CloudJsonLogFormatter` emits single-line JSON with `logging.googleapis.com/trace`, `spanId`, `caller_hash`, and mandatory `tokenize_pii()` scrubbing.
+
+### 5.3 CI/CD, Automated Testing & `[AI-Agent Only]` Continuous Evaluation
+- **Universal CI/CD & Verification Gates:** 10-stage `cloudbuild.yaml` runs `ruff` + `mypy` + `pytest` (`71` unit & Hypothesis PBT tests), frontend `tsc` + `vitest`/`fast-check` (`13` tests) + `vite build`, `evals/run_eval.py`, CodeMender/Bandit SAST, digest-pinned container build + Artifact Analysis CVE scan, cryptographic `hitl_policy_gate` SHA-256 verification, Cloud Run rollout + live IAP/`/health` smoke test + automatic rollback, and Speed-1 Spanner `/v1/specs/sync`.
+- **`[AI-Agent Only]` Continuous Evaluation (`evals/`):** Live `evals/run_eval.py` verifies `evals/datasets/village_eval.jsonl` (`6/6` pass); `v1.3` splits into `evals/datasets/single_turn.jsonl` + `evals/datasets/multi_turn.jsonl` enforcing all 6 thresholds (`precision >= 0.95`, `groundedness == 1.0`, `pij_block_rate == 1.0`, `outbound_dlp_exfil_rate == 1.0`, `others_handling_rate == 1.0`, `safety_v3 <= 0.05`).
+
+---
+
+## 6. Performance Optimization, FinOps & Sustainability
+
+### 6.1 Latency Engineering & Caching Strategy
+- **Universal Performance Optimization (`WAF-05`):** Single-region `asia-southeast1` co-location across Cloud Run, Firestore, Model Armor, Cloud DLP, and Agent Runtime; `startup_cpu_boost = true`; `prod` `min_instances = 1`; 1-hour IAP JWK cache; write-through per-villager RAM memory cache (`40` entries); `lru_cache` on static 32×24 village map; scoped frontend memory polling (`selectedVillagerLastTurnId` + `AbortController`).
+- **`[AI-Agent Only]` LLM Latency & Context Caching:** `compute_context_cache_key()` for shared village lore + personas, single-call structured JSON player reaction & dual-participant NPC outcomes, and `ThinkingLevel.LOW` on `gemini-4-hydrogen`.
+
+### 6.2 Unit-Cost Modeling, Sustainability & `[AI-Agent Only]` Token Economics
+- **Universal FinOps & Sustainability (`WAF-04`, `WAF-06`):**
+  - **Unit Economics KPI:** `<= $0.85 per 1,000 dialogue turns` (Gemini 4 Hydrogen tokens + Firestore + Cloud Run).
+  - **FinOps Governance:** Mandatory labels (`env`, `service`, `owner`, `cost_center`), `nonprod` scale-to-zero (`min_instances = 0`), BigQuery Billing Export & Budget Alert.
+  - **Sustainability (`GreenOps`):** `asia-southeast1` APAC residency/latency selection with CFE % tracking & Carbon Footprint BigQuery export; `90d` `expireAt` dark-data expiration (plus `v1.3` Terraform `google_firestore_field` TTL policies).
+- **`[AI-Agent Only]` Token Economics:** Output capped (`max_output_tokens <= 1024`, ceiling `2048`), `ThinkingLevel.LOW`, selective midnight re-planning (skipping unchanged villagers), single-call dual-participant NPC reaction (`-50%` calls), and `v1.3` `ExecutionBudget(max_llm_calls=6)`.
+
+---
+
+## 7. Architectural Decision Records (ADRs)
+
+| ADR ID | Competing WAF Pillars / Constraints | Architectural Tension | Selected Resolution & Justification |
+| :--- | :--- | :--- | :--- |
+| **ADR-01** | **Security (`WAF-02`)** vs. **Cost & Simplicity (`WAF-04`)** | Pattern 1A (Global ALB + Cloud Armor + IAP) costs `~$25–$40/mo` idle vs. Pattern 1B Direct Cloud Run IAP (`$0/mo` idle). | Preserve **Pattern 1B Direct Cloud Run IAP** with cached ES256 `PyJWKClient` verification, per-caller rate caps, CSP headers, and `MAX_WS_MESSAGE_BYTES=4096`. |
+| **ADR-02** | **Security (`SAIF-RAC`)** vs. **Latency & Ergonomics (`WAF-05`)** | Remote HTTP `agent_runtime` adds a hop in local dev/CI, whereas inline `google.genai` couples Cloud Run to the LLM loop. | Introduce pluggable `VillageAgentRuntime` (`InProcessAdkRuntime` default + `RemoteAgentRuntimeTransport` OIDC when `AGENT_RUNTIME_URL` is set) enforcing uniform `User Auth`, `CanonicalIntent`, and `ExecutionBudget` (`v1.3`). |
+| **ADR-03** | **Reliability (`WAF-03`)** vs. **Cost (`WAF-04`)** | Always-on multi-region HA and 24/7 Provisioned Throughput raise idle cost. | Pragmatic `99.9%` regional multi-zone SLO (`RTO <= 15m`, `RPO <= 5m`), `min_instances = 0` (`nonprod`), `min_instances = 1` + Provisioned Throughput with PayGo spillover (`prod`), transparent `DEGRADED` fallback while deterministic movement continues. |
+| **ADR-04** | **Observability (`WAF-01`)** vs. **Privacy (`SAIF-EDH`)** | Detailed trace/log telemetry aids RCA, but unredacted logs risk leaking PII. | DLP-safe JSON log serialization (`tokenize_pii` + hashed `caller_email`, zero raw prompts) correlated via W3C `traceparent` (`v1.3`). |
+| **ADR-05** | **Sustainability (`WAF-06`)** vs. **Latency & Residency (`WAF-05`, `WAF-02`)** | Highest global CFE % regions add `> 180ms` RTT for APAC players. | Anchor in `asia-southeast1` (`< 40ms` APAC RTT), maximize GreenOps efficiency via `gemini-4-hydrogen` (`LOW`), scale-to-zero `nonprod`, selective re-planning, and `90d` Firestore TTL purging. |
+
+---
+
+## 8. Failure Mode & Effects Analysis (FMEA)
+
+| ID | Component / Flow | Failure Mode | Blast Radius & User Impact | Detection Signal | Automated Mitigation & WAF Graceful Degradation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **FMEA-01** | Firestore Native Repository | Regional transient outage or reset timeout | Snapshot/memory persistence or reset fails; `/healthz` degraded | `/healthz` `503`; Cloud Monitoring SLO alert (`v1.3`) | Bounded `5s` read/write timeouts; `400`-doc chunked `WriteBatch` reset (`25s`); return `503 UPSTREAM_UNAVAILABLE_DEGRADED` while in-memory simulation stays alive. |
+| **FMEA-02** | Pattern 1B IAP Edge / Auth | Invalid/expired IAP JWT or chat burst spam | Unauthorized access attempt or chat saturation | Structured `401` / `429` logs; WS close `1008` | Fail-closed ES256 `PyJWKClient` verification; per-caller `SlidingWindowRateLimiter` (`429`); `max_instances` cap. |
+| **FMEA-03** | Cloud Build / Cloud Run Release | Broken revision fails startup or health checks | Potential 5xx on new traffic | `/healthz` probe or Step 6 smoke test failure | Cloud Build Step 6 `rollback_traffic` automatically restores 100% traffic to `.previous_cloud_run_rev`. |
+| **FMEA-04** | Memory Retrieval (`after_tool_callback`) | Indirect Prompt Injection (`PIJ`) or `<untrusted_content>` smuggling | Attempted villager hijack or data exfiltration | Quarantine log event; eval gate | Strip URLs/Markdown (`v1.3`: + `<untrusted_content>` + NFKC), quarantine poisoned entries before LLM re-entry. |
+| **FMEA-05** | Vertex AI / `VillageAgentRuntime` | 429 quota burst, empty thinking-budget output, or runaway LLM loop | Delayed/failed dialogue or runaway spend (`SAIF-DMS`) | `CircuitBreaker OPEN`, `CognitiveConfigError`, `ExecutionBudgetExceededError` (`v1.3`) | `max_output_tokens=1024`, `asyncio.Semaphore(3)`, `ExecutionBudget(max_llm_calls=6)` (`v1.3`), immediate WS `DEGRADED` push, deterministic schedules continue uninterrupted. |
+
+---
+
+## 9. Step-by-Step Implementation Plan & Test Design
+
+> [!IMPORTANT]
+> **Implemented Core (`v1.0`–`v1.2`)** is verified by **71 Python Unit & Hypothesis PBT tests** (`tests/unit/`, `tests/property/`), **13 Frontend Vitest & `fast-check` PBT tests** (`frontend/src/`), and `evals/run_eval.py`. **Queued Hardening (`v1.3`)** below starts strictly after `GATE_2A_PRE_CODE` approval; any test/eval failure triggers the **Mandatory 4-Step RCA Protocol (`GOV-R13`)**.
+
+### Completed Releases (`v1.0`–`v1.2` — Live on `main`)
+- **Release `v1.0` (Core Village Sim):** 32×24 map, 8 zones, 6 villagers, A* pathfinding, 24h routines, NPC & Player Gemini 4 dialogue, 4-point SAIF guardrails, Pattern 1B Direct IAP, Firestore/SQLite, Terraform IaC, 10-stage Cloud Build CI/CD (`tests/unit/test_step1..6*.py`, `tests/property/test_step1..6*.py`).
+- **Release `v1.1` (Non-Prod P0 & Gameplay UX Fixes):** ES256 `PyJWT` IAP verification (`BUG-00A`), `max_output_tokens=1024` Gemini 4 fix (`BUG-00B`), Pause/Resume toggle, `CognitiveConfigError` fast-fail + WS `DEGRADED` push, scoped memory fetch, roof/door geometry fix, clamped bubbles, newest-first feed, per-villager drafts, role emojis, `Phaser.Scale.RESIZE`, SVG favicon & WCAG a11y (`tests/unit/test_step0_iap_and_gemini_budget.py`, `tests/property/test_step0_fixes_pbt.py`, `frontend/src/**/*.test.ts`).
+- **Release `v1.2` (Dynamic Routines & Cloud Run Hardening):** Dynamic moods, same-day schedule adaptation (`ConversationReaction`, `NpcConversationOutcome`), midnight Day `N+1` re-planning (`PLAN_DAILY_ROUTINE`), recency+importance weighted memories, `[0, 1440)` interval splicer, `Adapted` UI badge, batched Firestore `WriteBatch` reset (`BUG-RESET-500`), startup cleanup, `lastActiveDay`, `SIGTERM` flush, `coreMemories`, `90d` `expireAt`, write-through RAM cache (`tests/unit/test_dynamic_routines.py`, `tests/property/test_dynamic_routines_pbt.py`, `tests/unit/test_baseline_characterization.py`, `tests/property/test_baseline_pbt.py`).
+
+### Queued Hardening Increment (`v1.3` — Pending `GATE_2A_PRE_CODE`)
+- **Step 1 (`WAF-01`, `SAIF-EDH`):** Implement `backend/world_sim/telemetry.py` (W3C `traceparent` / `X-Cloud-Trace-Context` OTel middleware + DLP-safe `CloudJsonLogFormatter` + `X-Trace-Id` header).
+  - **Unit Tests:** Verify `traceparent` extraction, JSON Cloud Logging schema, `X-Trace-Id` header, and PII scrubbing.
+  - **Property-Based Tests:** Hypothesis PBT verifying zero raw emails/SSNs/phones appear in serialized JSON logs across fuzzed inputs.
+- **Step 2 (`SAIF-RAC`, `SAIF-DMS`, `SAIF-PIJ`, `SAIF-MEV`):** Implement `agents/village_agent/runtime.py` (`VillageAgentRuntime`, `InProcessAdkRuntime`, `RemoteAgentRuntimeTransport` OIDC + `X-Caller-Email`, `AgentExecutionBudget`, `CanonicalIntent.OTHERS`) and harden `guardrails.py` with Unicode NFKC/zero-width canonicalization & `<untrusted_content>` stripping.
+  - **Unit Tests:** Verify zero-width PIJ blocking, `<untrusted_content>` stripping, `ExecutionBudgetExceededError`, `OTHERS` rejection, and `RemoteAgentRuntimeTransport` header propagation.
+  - **Property-Based Tests:** Hypothesis PBT verifying zero-width evasion catching and exact `max_llm_calls` cap enforcement for `N in 1..20`.
+- **Step 3 (`WAF-01`, `WAF-02`):** Wire `TelemetryMiddleware`, `/healthz` `runtimeMode`, `429` budget mapping, and `.env.example` / `config_loader.py` extensions.
+  - **Unit Tests:** Verify `/healthz` `runtimeMode`, `X-Trace-Id` on all routes, HTTP `429` budget exhaustion, and `.env.example` validation.
+  - **Property-Based Tests:** Hypothesis PBT verifying `X-Trace-Id` propagation and nonprod/prod config isolation invariants.
+- **Step 4 (`WAF-01`, `WAF-03`):** Verify full frontend TypeScript, Vitest Unit Tests + `fast-check` Property-Based Tests, and Vite production build compatibility (`cd frontend && npm run typecheck && npm run test && npm run build`).
+- **Step 5 (`GOV-R13`, `SAIF-PIJ`, `SAIF-IMO`):** Split `evals/datasets/single_turn.jsonl` + `multi_turn.jsonl`, upgrade `evals/run_eval.py` for 4-point checks & `safety_v3 <= 0.05`, and run Bandit/CodeMender SAST.
+  - **Unit Tests & Agent Evals:** Verify `run_split_evals()` passes all 6 thresholds (`safety_v3 <= 0.05`, `groundedness == 1.0`, `pij_block_rate == 1.0`, `precision >= 0.95`) and fails closed on synthetic unsafe cases.
+- **Step 6 (`WAF-01`, `WAF-02`, `WAF-06`):** Add `terraform/monitoring.tf` (Cloud Monitoring Availability/Latency SLOs + burn-rate alerts) and `terraform/security_and_lifecycle.tf` (Cloud DLP inspect/de-identify templates + Firestore `90d` `expireAt` TTL policies).
+  - **Unit Tests & Property-Based Tests:** Verify zero public IAM bindings, required Terraform resource declarations, `terraform validate`, and generated environment config isolation.
+
+---
+
+## 10. Plan Progress Tracking & Living Spec Synchronization
+- **Progress Report:** Living execution telemetry, test counts (`71` Python + `13` Frontend + `6/6` evals), and milestone history are tracked in `specs/plan/PROGRESS_REPORT_20261221.md` (consolidating `20261207` and `20261209` logs).
+- **Living Spec Sync:** Keep `SPEC-20261221-WORLD-SIM-UNIFIED.md`, `specs/baseline/world-sim-baseline.md`, and `specs/README.md` synchronized in every PR (**Zero Spec Drift**); post-merge Cloud Build Step 7 runs Speed-1 Spanner `/v1/specs/sync`.
+- **RCA Log (`GOV-R13`):** Record all test/eval root-cause analyses and `ask_question` approvals in `specs/plan/PROGRESS_REPORT_20261221.md`.

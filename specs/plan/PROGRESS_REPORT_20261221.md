@@ -47,7 +47,8 @@ requirements:
 | `2026-12-07` | `v1.0` Core 2D Village Sim (`PR #1`, `#2`, `#3`) | Done | Phaser 3 + FastAPI/WS + Gemini 4 + IAP + 10-stage Cloud Build |
 | `2026-12-09` | `v1.1` Non-Prod P0 & Gameplay UX Fixes (`PR #4`) | Done | ES256 `PyJWT` IAP, `max_output_tokens=1024`, UX/map/bubble fixes |
 | `2026-12-09` | `v1.2` Dynamic Routines & Cloud Run Hardening (`PR #5`) | Done | Dynamic moods, same-day & next-day re-planning, batched reset, cold-start/memory lifecycle |
-| `2026-12-21` | Unified Spec Consolidation, Re-Baseline & Non-Prod Deploy | In Progress | Consolidated 4 specs into 1, re-baselined app + game feature catalog, restored all tests, updated CI URLs, deploying non-prod |
+| `2026-12-21` | Unified Spec Consolidation, Re-Baseline & Non-Prod Deploy | Done | Consolidated 4 specs into 1, re-baselined app + game feature catalog, restored 71 Python + 13 Frontend tests, bootstrapped `world-sim-np-202612`, applied Terraform IAP, and deployed digest-pinned `world-sim-gateway-nonprod-00002-mlg` (`https://world-sim-gateway-nonprod-xgj5z7s6ha-as.a.run.app`, 9/10 Cloud Build stages green; Step 9 external Spanner middleware `404` while MCP service offline) |
+| `2026-12-21` | `v2.0` Living Willowbrook (Features 1–6) & Full Agent-Playable UI-as-API (Feature 7) | Done | Implemented all 7 features (`living_world.py`, `models.py`, `engine.py`, `app.py`, `soundscape.ts`, `VillageScene.ts`, `App.tsx`, `docs/AGENT_PLAYABLE_API.md`), verified 80/80 Python Unit/PBT + 13/13 Frontend + 6/6 Evals + 10/10 WAF/SAIF strict compliance |
 | `TBD` | `v1.3` WAF/SAIF Hardening Pack (OTel, `VillageAgentRuntime`, Split Evals, Terraform SLO/DLP/TTL) | Planned | Gated behind `GATE_2A_PRE_CODE` |
 
 ## 4. RCA Log (`GOV-R13`)

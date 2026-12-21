@@ -1,10 +1,10 @@
-"""Core Pydantic v2 domain models matching SPEC-20261207-VILLAGE-SIM §2.4."""
+"""Core Pydantic v2 domain models for World-Sim (Unified v1.0–v2.0 Living Willowbrook & Agent API)."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -46,6 +46,14 @@ class CanonicalIntent(StrEnum):
     PLAYER_TO_NPC_DIALOGUE = "PLAYER_TO_NPC_DIALOGUE"
     REFLECT_AND_SUMMARIZE = "REFLECT_AND_SUMMARIZE"
     OTHERS = "OTHERS"
+
+
+class WeatherType(StrEnum):
+    SUNNY = "SUNNY"
+    BREEZY = "BREEZY"
+    RAIN = "RAIN"
+    THUNDERSTORM = "THUNDERSTORM"
+    FOG = "FOG"
 
 
 class TileCoord(BaseModel):
@@ -122,6 +130,161 @@ class NextDaySchedulePlan(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+class VillagerNeeds(BaseModel):
+    """Deterministic Sims-style villager well-being meters (0..100)."""
+
+    energy: int = Field(default=85, ge=0, le=100)
+    hunger: int = Field(default=80, ge=0, le=100)
+    social: int = Field(default=75, ge=0, le=100)
+    inspiration: int = Field(default=70, ge=0, le=100)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class WeatherState(BaseModel):
+    """Current Willowbrook weather state driving visuals and indoor-shelter rerouting."""
+
+    condition: WeatherType = WeatherType.SUNNY
+    temperature_c: int = Field(alias="temperatureC", default=22, ge=-5, le=45)
+    description: str = Field(default="Warm sunshine drifts across Willowbrook.", max_length=160)
+    changed_at_minute: int = Field(alias="changedAtMinute", default=360, ge=0, le=1439)
+    next_change_minute: int = Field(alias="nextChangeMinute", default=720, ge=0, le=1440)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class RelationshipEdge(BaseModel):
+    """Undirected pairwise affinity & trust between two entities (villager-villager or player-villager)."""
+
+    source_id: str = Field(alias="sourceId", min_length=1, max_length=64)
+    target_id: str = Field(alias="targetId", min_length=1, max_length=64)
+    affinity: int = Field(default=20, ge=-100, le=100)
+    trust: int = Field(default=35, ge=0, le=100)
+    label: str = Field(default="Acquaintance", max_length=32)
+    interactions: int = Field(default=0, ge=0)
+    last_gossip: str | None = Field(alias="lastGossip", default=None, max_length=200)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class WorldEvent(BaseModel):
+    """Dynamic or director-injected village event (festival, storm, traveling merchant, rumor)."""
+
+    event_id: str = Field(alias="eventId", min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=100)
+    description: str = Field(min_length=1, max_length=240)
+    kind: Literal["FESTIVAL", "WEATHER", "MERCHANT", "RUMOR", "DIRECTOR"] = "DIRECTOR"
+    zone_id: ZoneId = Field(alias="zoneId", default=ZoneId.TOWN_SQUARE)
+    day: int = Field(ge=1, default=1)
+    start_minute: int = Field(alias="startMinute", ge=0, le=1439, default=360)
+    end_minute: int = Field(alias="endMinute", ge=1, le=1440, default=1320)
+    created_by: str = Field(alias="createdBy", default="village", max_length=120)
+    active: bool = True
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class BulletinPost(BaseModel):
+    """SAIF-sanitized notice pinned to the Town Square Village Bulletin Board."""
+
+    post_id: str = Field(alias="postId", min_length=1, max_length=64)
+    author: str = Field(min_length=1, max_length=120)
+    title: str = Field(min_length=1, max_length=80)
+    body: str = Field(min_length=1, max_length=280)
+    zone_id: ZoneId = Field(alias="zoneId", default=ZoneId.TOWN_SQUARE)
+    day: int = Field(ge=1, default=1)
+    game_minute: int = Field(alias="gameMinute", ge=0, le=1439, default=360)
+    read_by: list[str] = Field(alias="readBy", default_factory=list)
+    created_at: str = Field(
+        alias="createdAt",
+        default_factory=lambda: datetime.now(tz=UTC).isoformat(),
+    )
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class ChronicleEdition(BaseModel):
+    """Automated morning edition of The Willowbrook Chronicle summarizing the prior day."""
+
+    day: int = Field(ge=1)
+    headline: str = Field(min_length=1, max_length=120)
+    summary: str = Field(min_length=1, max_length=500)
+    highlights: list[str] = Field(default_factory=list, max_length=6)
+    weather_summary: str = Field(alias="weatherSummary", default="Mild village weather", max_length=120)
+    created_at: str = Field(
+        alias="createdAt",
+        default_factory=lambda: datetime.now(tz=UTC).isoformat(),
+    )
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class VillageItemSpec(BaseModel):
+    """Catalog metadata for tradeable Willowbrook goods."""
+
+    item_id: str = Field(alias="itemId", min_length=1, max_length=48)
+    name: str = Field(min_length=1, max_length=64)
+    icon: str = Field(min_length=1, max_length=8)
+    description: str = Field(min_length=1, max_length=160)
+    producer_zone: ZoneId = Field(alias="producerZone")
+    preferred_by: list[str] = Field(alias="preferredBy", default_factory=list)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class VillageQuest(BaseModel):
+    """Emergent village errand / gift delivery mini-quest."""
+
+    quest_id: str = Field(alias="questId", min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=100)
+    description: str = Field(min_length=1, max_length=240)
+    giver_id: str = Field(alias="giverId", min_length=1, max_length=64)
+    target_villager_id: str = Field(alias="targetVillagerId", min_length=1, max_length=64)
+    required_item_id: str = Field(alias="requiredItemId", min_length=1, max_length=48)
+    reward_item_id: str = Field(alias="rewardItemId", min_length=1, max_length=48)
+    status: Literal["OPEN", "ACTIVE", "COMPLETED"] = "OPEN"
+    created_day: int = Field(alias="createdDay", ge=1, default=1)
+    completed_day: int | None = Field(alias="completedDay", default=None)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class PlayerAvatarState(BaseModel):
+    """Playable visitor avatar state on the 32x24 village grid."""
+
+    position: TileCoord = Field(default_factory=lambda: TileCoord(x=15, y=12))
+    path: list[TileCoord] = Field(default_factory=list)
+    current_zone: ZoneId = Field(alias="currentZone", default=ZoneId.TOWN_SQUARE)
+    facing: Literal["up", "down", "left", "right"] = "down"
+    inventory: dict[str, int] = Field(default_factory=dict)
+    last_bell_minute: int = Field(alias="lastBellMinute", default=-1000)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class AgentFeedbackItem(BaseModel):
+    """Structured bug report or feature suggestion filed by an external AI agent or human tester."""
+
+    feedback_id: str = Field(alias="feedbackId", min_length=1, max_length=64)
+    kind: Literal["BUG_REPORT", "FEATURE_SUGGESTION"]
+    severity: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"] = "MEDIUM"
+    title: str = Field(min_length=1, max_length=120)
+    description: str = Field(min_length=1, max_length=800)
+    repro_steps: list[str] = Field(alias="reproSteps", default_factory=list, max_length=10)
+    expected_behavior: str | None = Field(alias="expectedBehavior", default=None, max_length=300)
+    actual_behavior: str | None = Field(alias="actualBehavior", default=None, max_length=300)
+    author: str = Field(min_length=1, max_length=120)
+    world_day: int = Field(alias="worldDay", ge=1, default=1)
+    game_minute: int = Field(alias="gameMinute", ge=0, le=1439, default=360)
+    status: Literal["OPEN", "ACKNOWLEDGED"] = "OPEN"
+    created_at: str = Field(
+        alias="createdAt",
+        default_factory=lambda: datetime.now(tz=UTC).isoformat(),
+    )
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
 class VillagerState(BaseModel):
     id: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=64)
@@ -142,6 +305,9 @@ class VillagerState(BaseModel):
     last_conversation_minute: int = Field(alias="lastConversationMinute", default=-1000)
     last_active_day: int = Field(alias="lastActiveDay", default=0, ge=0)
     core_memories: list[str] = Field(alias="coreMemories", default_factory=list, max_length=12)
+    needs: VillagerNeeds = Field(default_factory=VillagerNeeds)
+    inventory: dict[str, int] = Field(default_factory=dict)
+    known_gossip: list[str] = Field(alias="knownGossip", default_factory=list, max_length=8)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -191,6 +357,14 @@ class WorldSnapshot(BaseModel):
     cognitive_status_detail: str | None = Field(alias="cognitiveStatusDetail", default=None)
     villagers: list[VillagerState]
     recent_dialogue: list[DialogueTurn] = Field(alias="recentDialogue", default_factory=list)
+    weather: WeatherState = Field(default_factory=WeatherState)
+    player_avatar: PlayerAvatarState = Field(alias="playerAvatar", default_factory=PlayerAvatarState)
+    relationships: list[RelationshipEdge] = Field(default_factory=list)
+    active_events: list[WorldEvent] = Field(alias="activeEvents", default_factory=list)
+    bulletin_board: list[BulletinPost] = Field(alias="bulletinBoard", default_factory=list)
+    quests: list[VillageQuest] = Field(default_factory=list)
+    chronicle: list[ChronicleEdition] = Field(default_factory=list)
+    recent_feedback: list[AgentFeedbackItem] = Field(alias="recentFeedback", default_factory=list)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -247,3 +421,133 @@ class PlayerChatResponse(BaseModel):
     adaptation_summary: str | None = Field(alias="adaptationSummary", default=None)
 
     model_config = ConfigDict(populate_by_name=True)
+
+
+class PlayerMoveRequest(BaseModel):
+    """Move playable visitor avatar by tile coordinates, target zone, or 1-tile directional step."""
+
+    x: int | None = Field(default=None, ge=0, lt=MAP_WIDTH)
+    y: int | None = Field(default=None, ge=0, lt=MAP_HEIGHT)
+    zone_id: ZoneId | None = Field(alias="zoneId", default=None)
+    direction: Literal["up", "down", "left", "right"] | None = None
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    @model_validator(mode="after")
+    def _validate_target(self) -> PlayerMoveRequest:
+        has_xy = self.x is not None and self.y is not None
+        if not (has_xy or self.zone_id is not None or self.direction is not None):
+            raise ValueError("Provide (x, y), zoneId, or direction to move player avatar")
+        return self
+
+
+class GiftRequest(BaseModel):
+    item_id: str = Field(alias="itemId", min_length=1, max_length=48)
+    note: str | None = Field(default=None, max_length=160)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class GiftResponse(BaseModel):
+    villager_id: str = Field(alias="villagerId")
+    item_id: str = Field(alias="itemId")
+    affinity: int
+    trust: int
+    relationship_label: str = Field(alias="relationshipLabel")
+    reaction_text: str = Field(alias="reactionText")
+    player_inventory: dict[str, int] = Field(alias="playerInventory")
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class BulletinPostRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    body: str = Field(min_length=1, max_length=280)
+    zone_id: ZoneId = Field(alias="zoneId", default=ZoneId.TOWN_SQUARE)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class WorldEventRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=100)
+    description: str = Field(min_length=1, max_length=240)
+    kind: Literal["FESTIVAL", "WEATHER", "MERCHANT", "RUMOR", "DIRECTOR"] = "DIRECTOR"
+    zone_id: ZoneId = Field(alias="zoneId", default=ZoneId.TOWN_SQUARE)
+    duration_minutes: int = Field(alias="durationMinutes", default=120, ge=30, le=360)
+    weather_override: WeatherType | None = Field(alias="weatherOverride", default=None)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class WeatherUpdateRequest(BaseModel):
+    condition: WeatherType
+    description: str | None = Field(default=None, max_length=160)
+
+
+class AgentFeedbackRequest(BaseModel):
+    kind: Literal["BUG_REPORT", "FEATURE_SUGGESTION"]
+    severity: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"] = "MEDIUM"
+    title: str = Field(min_length=1, max_length=120)
+    description: str = Field(min_length=1, max_length=800)
+    repro_steps: list[str] = Field(alias="reproSteps", default_factory=list, max_length=10)
+    expected_behavior: str | None = Field(alias="expectedBehavior", default=None, max_length=300)
+    actual_behavior: str | None = Field(alias="actualBehavior", default=None, max_length=300)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class AgentAffordance(BaseModel):
+    """Describes a legal action an external AI agent can invoke right now."""
+
+    action: str
+    method: Literal["GET", "POST"]
+    endpoint: str
+    description: str
+    example_payload: dict[str, Any] | None = Field(alias="examplePayload", default=None)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class AgentObservation(BaseModel):
+    """Single-call complete observation bundle for external AI player / QA agents."""
+
+    api_version: str = Field(alias="apiVersion", default="2.0")
+    observed_at: str = Field(
+        alias="observedAt",
+        default_factory=lambda: datetime.now(tz=UTC).isoformat(),
+    )
+    snapshot: WorldSnapshot
+    item_catalog: list[VillageItemSpec] = Field(alias="itemCatalog", default_factory=list)
+    nearby_villager_ids: list[str] = Field(alias="nearbyVillagerIds", default_factory=list)
+    affordances: list[AgentAffordance] = Field(default_factory=list)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class AgentActionRequest(BaseModel):
+    """Unified headless action envelope for external AI agents playing World-Sim."""
+
+    action: Literal[
+        "control",
+        "move",
+        "ring_bell",
+        "chat",
+        "gift",
+        "post_bulletin",
+        "inject_event",
+        "set_weather",
+        "accept_quest",
+        "complete_quest",
+        "submit_feedback",
+        "step_ticks",
+        "reset",
+    ]
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class AgentActionResult(BaseModel):
+    ok: bool = True
+    action: str
+    summary: str
+    data: dict[str, Any] = Field(default_factory=dict)
+    observation: AgentObservation | None = None

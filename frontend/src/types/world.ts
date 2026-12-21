@@ -19,6 +19,8 @@ export type ActivityType =
 
 export type CognitiveStatus = 'ONLINE' | 'DEGRADED';
 
+export type WeatherType = 'SUNNY' | 'BREEZY' | 'RAIN' | 'THUNDERSTORM' | 'FOG';
+
 export interface TileCoord {
   x: number;
   y: number;
@@ -32,6 +34,112 @@ export interface ScheduleBlock {
   description: string;
   isAdapted?: boolean;
   reason?: string | null;
+}
+
+export interface VillagerNeeds {
+  energy: number;
+  hunger: number;
+  social: number;
+  inspiration: number;
+}
+
+export interface WeatherState {
+  condition: WeatherType;
+  temperatureC: number;
+  description: string;
+  changedAtMinute: number;
+  nextChangeMinute: number;
+}
+
+export interface RelationshipEdge {
+  sourceId: string;
+  targetId: string;
+  affinity: number;
+  trust: number;
+  label: string;
+  interactions: number;
+  lastGossip?: string | null;
+}
+
+export interface WorldEvent {
+  eventId: string;
+  title: string;
+  description: string;
+  kind: 'FESTIVAL' | 'WEATHER' | 'MERCHANT' | 'RUMOR' | 'DIRECTOR';
+  zoneId: ZoneId;
+  day: number;
+  startMinute: number;
+  endMinute: number;
+  createdBy: string;
+  active: boolean;
+}
+
+export interface BulletinPost {
+  postId: string;
+  author: string;
+  title: string;
+  body: string;
+  zoneId: ZoneId;
+  day: number;
+  gameMinute: number;
+  readBy: string[];
+  createdAt: string;
+}
+
+export interface ChronicleEdition {
+  day: number;
+  headline: string;
+  summary: string;
+  highlights: string[];
+  weatherSummary: string;
+  createdAt: string;
+}
+
+export interface VillageItemSpec {
+  itemId: string;
+  name: string;
+  icon: string;
+  description: string;
+  producerZone: ZoneId;
+  preferredBy: string[];
+}
+
+export interface VillageQuest {
+  questId: string;
+  title: string;
+  description: string;
+  giverId: string;
+  targetVillagerId: string;
+  requiredItemId: string;
+  rewardItemId: string;
+  status: 'OPEN' | 'ACTIVE' | 'COMPLETED';
+  createdDay: number;
+  completedDay?: number | null;
+}
+
+export interface PlayerAvatarState {
+  position: TileCoord;
+  path: TileCoord[];
+  currentZone: ZoneId;
+  facing: 'up' | 'down' | 'left' | 'right';
+  inventory: Record<string, number>;
+  lastBellMinute: number;
+}
+
+export interface AgentFeedbackItem {
+  feedbackId: string;
+  kind: 'BUG_REPORT' | 'FEATURE_SUGGESTION';
+  severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+  title: string;
+  description: string;
+  reproSteps: string[];
+  expectedBehavior?: string | null;
+  actualBehavior?: string | null;
+  author: string;
+  worldDay: number;
+  gameMinute: number;
+  status: 'OPEN' | 'ACKNOWLEDGED';
+  createdAt: string;
 }
 
 export interface VillagerState {
@@ -54,6 +162,9 @@ export interface VillagerState {
   lastConversationMinute: number;
   lastActiveDay?: number;
   coreMemories?: string[];
+  needs?: VillagerNeeds;
+  inventory?: Record<string, number>;
+  knownGossip?: string[];
 }
 
 export interface DialogueTurn {
@@ -88,6 +199,14 @@ export interface WorldSnapshot {
   cognitiveStatusDetail: string | null;
   villagers: VillagerState[];
   recentDialogue: DialogueTurn[];
+  weather?: WeatherState;
+  playerAvatar?: PlayerAvatarState;
+  relationships?: RelationshipEdge[];
+  activeEvents?: WorldEvent[];
+  bulletinBoard?: BulletinPost[];
+  quests?: VillageQuest[];
+  chronicle?: ChronicleEdition[];
+  recentFeedback?: AgentFeedbackItem[];
 }
 
 export interface ZoneMetadata {

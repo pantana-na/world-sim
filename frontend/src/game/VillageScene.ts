@@ -1,5 +1,11 @@
 import Phaser from 'phaser';
-import type { VillageMapPayload, VillagerState, WorldSnapshot } from '../types/world';
+import type {
+  PlayerAvatarState,
+  VillageMapPayload,
+  VillagerState,
+  WeatherType,
+  WorldSnapshot,
+} from '../types/world';
 import { ensureVillagerTexture, generateProceduralTileTextures } from './proceduralAssets';
 import {
   computeBubbleLayout,
@@ -26,22 +32,52 @@ interface VillagerVisual {
   targetY: number;
 }
 
+interface PlayerVisual {
+  container: Phaser.GameObjects.Container;
+  targetX: number;
+  targetY: number;
+}
+
+interface FireflyParticle {
+  dot: Phaser.GameObjects.Arc;
+  vx: number;
+  vy: number;
+  phase: number;
+}
+
 export class VillageScene extends Phaser.Scene {
   private mapData: VillageMapPayload | null = null;
   private visuals: Map<string, VillagerVisual> = new Map();
+  private playerVis: PlayerVisual | null = null;
   private ambientOverlay: Phaser.GameObjects.Rectangle | null = null;
+  private weatherOverlay: Phaser.GameObjects.Rectangle | null = null;
+  private rainGraphics: Phaser.GameObjects.Graphics | null = null;
+  private lanternHalos: Phaser.GameObjects.Arc[] = [];
+  private fireflies: FireflyParticle[] = [];
+  private weatherCondition: WeatherType = 'SUNNY';
+  private rainDrops: Array<{ x: number; y: number; len: number; speed: number }> = [];
   private selectedId: string | null = null;
+  private followTargetId: string | null = null;
   private onSelectVillager: (id: string) => void = () => {};
+  private onClickMapTile: (x: number, y: number) => void = () => {};
   private isReady = false;
   private pendingSnapshot: WorldSnapshot | null = null;
   private mapRendered = false;
+  private pointerDownPos: { x: number; y: number } | null = null;
+  private isNight = false;
 
   constructor() {
     super({ key: 'VillageScene' });
   }
 
-  public bindCallbacks(onSelect: (id: string) => void): void {
+  public bindCallbacks(
+    onSelect: (id: string) => void,
+    onClickTile?: (x: number, y: number) => void,
+  ): void {
     this.onSelectVillager = onSelect;
+    if (onClickTile) {
+      this.onClickMapTile = onClickTile;
+    }
   }
 
   public setSelectedVillager(id: string | null): void {
@@ -50,6 +86,10 @@ export class VillageScene extends Phaser.Scene {
       vis.ring.setVisible(vid === id);
       vis.bubbleBg.setStrokeStyle(vid === id ? 2 : 1, vid === id ? 0x38bdf8 : 0x64748b);
     }
+  }
+
+  public setFollowTarget(targetId: string | null): void {
+    this.followTargetId = targetId;
   }
 
   public setMap(map: VillageMapPayload): void {
@@ -61,6 +101,7 @@ export class VillageScene extends Phaser.Scene {
 
   public resetCameraView(): void {
     if (!this.isReady) return;
+    this.followTargetId = null;
     const cam = this.cameras.main;
     const zoom = computeFitCameraZoom(this.scale.width, this.scale.height, WORLD_WIDTH, WORLD_HEIGHT);
     cam.setZoom(zoom);
@@ -73,8 +114,15 @@ export class VillageScene extends Phaser.Scene {
       return;
     }
     this.updateAmbientLighting(snapshot.gameMinute);
+    if (snapshot.weather) {
+      this.weatherCondition = snapshot.weather.condition;
+      this.updateWeatherOverlay();
+    }
     for (const v of snapshot.villagers) {
       this.upsertVillager(v);
+    }
+    if (snapshot.playerAvatar) {
+      this.upsertPlayerAvatar(snapshot.playerAvatar);
     }
   }
 
@@ -86,24 +134,88 @@ export class VillageScene extends Phaser.Scene {
     this.resetCameraView();
 
     this.scale.on('resize', (gameSize: Phaser.Structs.Size) => {
-      const zoom = computeFitCameraZoom(gameSize.width, gameSize.height, WORLD_WIDTH, WORLD_HEIGHT);
-      this.cameras.main.setZoom(zoom);
-      this.cameras.main.centerOn(WORLD_WIDTH / 2, WORLD_HEIGHT / 2);
+      if (!this.followTargetId) {
+        const zoom = computeFitCameraZoom(gameSize.width, gameSize.height, WORLD_WIDTH, WORLD_HEIGHT);
+        this.cameras.main.setZoom(zoom);
+        this.cameras.main.centerOn(WORLD_WIDTH / 2, WORLD_HEIGHT / 2);
+      }
     });
 
     this.ambientOverlay = this.add
       .rectangle(WORLD_WIDTH / 2, WORLD_HEIGHT / 2, WORLD_WIDTH, WORLD_HEIGHT, 0x0f172a, 0)
       .setDepth(180);
 
+    this.weatherOverlay = this.add
+      .rectangle(WORLD_WIDTH / 2, WORLD_HEIGHT / 2, WORLD_WIDTH, WORLD_HEIGHT, 0x94a3b8, 0)
+      .setDepth(185);
+
+    this.rainGraphics = this.add.graphics().setDepth(190);
+    for (let i = 0; i < 90; i++) {
+      this.rainDrops.push({
+        x: Math.random() * WORLD_WIDTH,
+        y: Math.random() * WORLD_HEIGHT,
+        len: 8 + Math.random() * 8,
+        speed: 260 + Math.random() * 140,
+      });
+    }
+    for (let i = 0; i < 18; i++) {
+      const dot = this.add
+        .circle(Math.random() * WORLD_WIDTH, Math.random() * WORLD_HEIGHT, 2.2, 0xfef08a, 0)
+        .setDepth(188);
+      this.fireflies.push({
+        dot,
+        vx: (Math.random() - 0.5) * 16,
+        vy: (Math.random() - 0.5) * 14,
+        phase: Math.random() * Math.PI * 2,
+      });
+    }
+
+    this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
+      this.pointerDownPos = { x: pointer.x, y: pointer.y };
+    });
+
     this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
       if (!pointer.isDown) return;
       const cam = this.cameras.main;
-      cam.scrollX -= (pointer.x - pointer.prevPosition.x) / cam.zoom;
-      cam.scrollY -= (pointer.y - pointer.prevPosition.y) / cam.zoom;
+      const dx = pointer.x - pointer.prevPosition.x;
+      const dy = pointer.y - pointer.prevPosition.y;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+        this.followTargetId = null;
+      }
+      cam.scrollX -= dx / cam.zoom;
+      cam.scrollY -= dy / cam.zoom;
     });
+
+    this.input.on(
+      'pointerup',
+      (pointer: Phaser.Input.Pointer, currentlyOver: Phaser.GameObjects.GameObject[]) => {
+        if (!this.pointerDownPos || !this.mapData) return;
+        const dist = Phaser.Math.Distance.Between(
+          this.pointerDownPos.x,
+          this.pointerDownPos.y,
+          pointer.x,
+          pointer.y,
+        );
+        this.pointerDownPos = null;
+        if (dist < 7 && currentlyOver.length === 0) {
+          const tx = Math.floor(pointer.worldX / TILE_SIZE);
+          const ty = Math.floor(pointer.worldY / TILE_SIZE);
+          if (
+            tx >= 0 &&
+            tx < this.mapData.width &&
+            ty >= 0 &&
+            ty < this.mapData.height &&
+            this.mapData.walkable[ty]?.[tx]
+          ) {
+            this.onClickMapTile(tx, ty);
+          }
+        }
+      },
+    );
+
     this.input.on('wheel', (_p: unknown, _objs: unknown, _dx: number, dy: number) => {
       const cam = this.cameras.main;
-      const nextZoom = Phaser.Math.Clamp(cam.zoom - dy * 0.001, 0.55, 2.0);
+      const nextZoom = Phaser.Math.Clamp(cam.zoom - dy * 0.001, 0.55, 2.2);
       cam.setZoom(nextZoom);
     });
 
@@ -139,7 +251,6 @@ export class VillageScene extends Phaser.Scene {
 
     for (const z of map.zones) {
       const cx = (z.bounds.x + z.bounds.width / 2) * TILE_SIZE;
-      // Anchor zone sign cleanly above the building/zone roofline so it never collides with north doors
       const cy = Math.max(12, z.bounds.y * TILE_SIZE - 10);
       this.add
         .text(cx, cy, z.name, {
@@ -151,20 +262,68 @@ export class VillageScene extends Phaser.Scene {
         })
         .setOrigin(0.5, 0.5)
         .setDepth(150);
+
+      // Warm lantern halo near every building door & Town Square center for dusk/night polish
+      const lx = z.door.x * TILE_SIZE + TILE_SIZE / 2;
+      const ly = z.door.y * TILE_SIZE + TILE_SIZE / 2;
+      const halo = this.add.circle(lx, ly, 34, 0xfbbf24, 0).setDepth(175);
+      this.lanternHalos.push(halo);
     }
   }
 
   private updateAmbientLighting(gameMinute: number): void {
     if (!this.ambientOverlay) return;
+    this.isNight = gameMinute < 330 || gameMinute >= 1140;
     if (gameMinute < 330 || gameMinute >= 1260) {
-      this.ambientOverlay.setFillStyle(0x0b1530, 0.36);
+      this.ambientOverlay.setFillStyle(0x0b1530, 0.38);
     } else if (gameMinute < 450) {
       this.ambientOverlay.setFillStyle(0xf59e0b, 0.08);
     } else if (gameMinute >= 1080) {
-      this.ambientOverlay.setFillStyle(0xd97706, 0.14);
+      this.ambientOverlay.setFillStyle(0xd97706, 0.16);
     } else {
       this.ambientOverlay.setFillStyle(0x000000, 0);
     }
+    const haloAlpha = this.isNight ? 0.18 : 0;
+    for (const halo of this.lanternHalos) {
+      halo.setFillStyle(0xfbbf24, haloAlpha);
+    }
+  }
+
+  private updateWeatherOverlay(): void {
+    if (!this.weatherOverlay) return;
+    if (this.weatherCondition === 'FOG') {
+      this.weatherOverlay.setFillStyle(0xcbd5e1, 0.16);
+    } else if (this.weatherCondition === 'THUNDERSTORM') {
+      this.weatherOverlay.setFillStyle(0x1e293b, 0.22);
+    } else if (this.weatherCondition === 'RAIN') {
+      this.weatherOverlay.setFillStyle(0x334155, 0.12);
+    } else {
+      this.weatherOverlay.setFillStyle(0x000000, 0);
+    }
+  }
+
+  private upsertPlayerAvatar(avatar: PlayerAvatarState): void {
+    const px = avatar.position.x * TILE_SIZE + TILE_SIZE / 2;
+    const py = avatar.position.y * TILE_SIZE + TILE_SIZE / 2;
+    if (!this.playerVis) {
+      const aura = this.add.circle(0, 2, 14, 0x22d3ee, 0.25).setStrokeStyle(2, 0x22d3ee);
+      const body = this.add.rectangle(0, 3, 14, 14, 0x06b6d4).setStrokeStyle(1, 0xf8fafc);
+      const head = this.add.circle(0, -7, 6, 0xfde68a).setStrokeStyle(1, 0x0f172a);
+      const label = this.add
+        .text(0, 20, '⭐ You', {
+          fontFamily: 'JetBrains Mono, monospace',
+          fontSize: '10px',
+          color: '#67e8f9',
+          backgroundColor: 'rgba(15, 23, 42, 0.92)',
+          padding: { x: 5, y: 2 },
+        })
+        .setOrigin(0.5, 0.5);
+      const container = this.add.container(px, py, [aura, body, head, label]);
+      container.setDepth(52 + avatar.position.y);
+      this.playerVis = { container, targetX: px, targetY: py };
+    }
+    this.playerVis.targetX = px;
+    this.playerVis.targetY = py;
   }
 
   private positionBubble(vis: VillagerVisual): void {
@@ -207,7 +366,6 @@ export class VillageScene extends Phaser.Scene {
       const container = this.add.container(px, py, [ring, sprite, nameTag]);
       container.setDepth(50 + v.position.y);
 
-      // Speech bubbles use clamped world coordinates on dedicated overlay layer above roofs & signs
       const bubbleBg = this.add
         .rectangle(0, 0, 168, 28, 0x0f172a, 0.95)
         .setStrokeStyle(v.id === this.selectedId ? 2 : 1, v.id === this.selectedId ? 0x38bdf8 : 0x64748b)
@@ -268,8 +426,10 @@ export class VillageScene extends Phaser.Scene {
     }
   }
 
-  public update(_time: number, delta: number): void {
+  public update(time: number, delta: number): void {
+    const dt = delta / 1000;
     const lerp = Math.min(1, delta / 180);
+
     for (const vis of this.visuals.values()) {
       const dx = vis.targetX - vis.container.x;
       const dy = vis.targetY - vis.container.y;
@@ -280,6 +440,55 @@ export class VillageScene extends Phaser.Scene {
         vis.container.setDepth(50 + tileY);
         vis.bubbleContainer.setDepth(220 + tileY);
         this.positionBubble(vis);
+      }
+    }
+
+    if (this.playerVis) {
+      const dx = this.playerVis.targetX - this.playerVis.container.x;
+      const dy = this.playerVis.targetY - this.playerVis.container.y;
+      if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+        this.playerVis.container.x += dx * Math.min(1, delta / 130);
+        this.playerVis.container.y += dy * Math.min(1, delta / 130);
+        this.playerVis.container.setDepth(52 + Math.round(this.playerVis.container.y / TILE_SIZE));
+      }
+    }
+
+    if (this.followTargetId) {
+      const targetContainer =
+        this.followTargetId === 'player'
+          ? this.playerVis?.container
+          : this.visuals.get(this.followTargetId)?.container;
+      if (targetContainer) {
+        this.cameras.main.centerOn(targetContainer.x, targetContainer.y);
+      }
+    }
+
+    if (this.rainGraphics) {
+      this.rainGraphics.clear();
+      if (this.weatherCondition === 'RAIN' || this.weatherCondition === 'THUNDERSTORM') {
+        const isStorm = this.weatherCondition === 'THUNDERSTORM';
+        this.rainGraphics.lineStyle(1, isStorm ? 0xe0f2fe : 0x93c5fd, isStorm ? 0.55 : 0.42);
+        for (const drop of this.rainDrops) {
+          drop.x -= drop.speed * 0.25 * dt;
+          drop.y += drop.speed * dt;
+          if (drop.y > WORLD_HEIGHT) {
+            drop.y = -10;
+            drop.x = Math.random() * WORLD_WIDTH;
+          }
+          if (drop.x < 0) drop.x = WORLD_WIDTH;
+          this.rainGraphics.lineBetween(drop.x, drop.y, drop.x - 3, drop.y + drop.len);
+        }
+      }
+    }
+
+    for (const f of this.fireflies) {
+      if (this.isNight && this.weatherCondition !== 'RAIN' && this.weatherCondition !== 'THUNDERSTORM') {
+        f.dot.x = (f.dot.x + f.vx * dt + WORLD_WIDTH) % WORLD_WIDTH;
+        f.dot.y = (f.dot.y + f.vy * dt + WORLD_HEIGHT) % WORLD_HEIGHT;
+        const glow = 0.25 + 0.45 * (0.5 + 0.5 * Math.sin(time * 0.003 + f.phase));
+        f.dot.setFillStyle(0xfef08a, glow);
+      } else {
+        f.dot.setFillStyle(0xfef08a, 0);
       }
     }
   }

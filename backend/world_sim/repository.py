@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
-from world_sim.models import DialogueTurn, MemoryEntry, WorldSnapshot
+from world_sim.models import AgentFeedbackItem, DialogueTurn, MemoryEntry, WorldSnapshot
 
 logger = logging.getLogger("world_sim.repository")
 FIRESTORE_TIMEOUT_SEC = 5.0
@@ -25,6 +25,8 @@ class WorldRepository(Protocol):
     def list_recent_dialogue(self, world_id: str, limit: int = 50) -> list[DialogueTurn]: ...
     def append_memory(self, world_id: str, memory: MemoryEntry) -> None: ...
     def list_memories(self, world_id: str, villager_id: str, limit: int = 10) -> list[MemoryEntry]: ...
+    def append_feedback(self, world_id: str, item: AgentFeedbackItem) -> None: ...
+    def list_feedback(self, world_id: str, limit: int = 50) -> list[AgentFeedbackItem]: ...
     def clear_world(self, world_id: str) -> None: ...
     def health_check(self) -> tuple[bool, str]: ...
 
@@ -69,8 +71,15 @@ class SqliteWorldRepository:
                     importance INTEGER NOT NULL,
                     payload_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS agent_feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    world_id TEXT NOT NULL,
+                    feedback_id TEXT NOT NULL UNIQUE,
+                    payload_json TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_dialogue_world ON dialogue_turns(world_id, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_memories_villager ON villager_memories(world_id, villager_id, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_feedback_world ON agent_feedback(world_id, id DESC);
                 """
             )
 
@@ -168,6 +177,31 @@ class SqliteWorldRepository:
                 (world_id, villager_id, safe_limit),
             ).fetchall()
         return [MemoryEntry.model_validate_json(r["payload_json"]) for r in rows]
+
+    def append_feedback(self, world_id: str, item: AgentFeedbackItem) -> None:
+        payload = item.model_dump_json(by_alias=True)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO agent_feedback(world_id, feedback_id, payload_json)
+                VALUES (?, ?, ?)
+                """,
+                (world_id, item.feedback_id, payload),
+            )
+
+    def list_feedback(self, world_id: str, limit: int = 50) -> list[AgentFeedbackItem]:
+        safe_limit = max(1, min(limit, 200))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT payload_json FROM agent_feedback
+                WHERE world_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (world_id, safe_limit),
+            ).fetchall()
+        return [AgentFeedbackItem.model_validate_json(r["payload_json"]) for r in rows]
 
     def clear_world(self, world_id: str) -> None:
         with self._lock, self._conn:
@@ -293,6 +327,26 @@ class FirestoreWorldRepository:
             .limit(safe_limit)
         )
         return [MemoryEntry.model_validate(d.to_dict()) for d in query.stream(timeout=FIRESTORE_TIMEOUT_SEC)]
+
+    def append_feedback(self, world_id: str, item: AgentFeedbackItem) -> None:
+        doc_payload = item.model_dump(mode="json", by_alias=True)
+        doc_payload["expireAt"] = self._compute_expire_at()
+        self._world_doc(world_id).collection("feedback").document(item.feedback_id).set(
+            doc_payload,
+            timeout=FIRESTORE_TIMEOUT_SEC,
+        )
+
+    def list_feedback(self, world_id: str, limit: int = 50) -> list[AgentFeedbackItem]:
+        from google.cloud import firestore
+
+        safe_limit = max(1, min(limit, 200))
+        query = (
+            self._world_doc(world_id)
+            .collection("feedback")
+            .order_by("createdAt", direction=firestore.Query.DESCENDING)
+            .limit(safe_limit)
+        )
+        return [AgentFeedbackItem.model_validate(d.to_dict()) for d in query.stream(timeout=FIRESTORE_TIMEOUT_SEC)]
 
     def _delete_refs_batched(self, refs: list[object]) -> None:
         """Delete Firestore DocumentReferences in 400-doc WriteBatches (fixes BUG-RESET-500)."""

@@ -18,7 +18,7 @@
 substitutions:
   _ENVIRONMENT: "nonprod"
   _DRY_RUN_PR: "false"          # Set "true" on PR trigger (Stages 1-2 + evals only; zero deploy/sync)
-  _GCP_PROJECT: "world-sim-np-516608"
+  _GCP_PROJECT: "world-sim-np-202612"
   _GCP_REGION: "asia-southeast1"
   _AR_REPO: "world-sim"
   _IMAGE_NAME: "gateway"

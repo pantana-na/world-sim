@@ -8,8 +8,8 @@ A browser-based **2D Village Life Simulation** powered by **Phaser 3 + React/Vit
 - **WAF-03 Graceful Degradation:** Deterministic movement and daily schedules never stutter or freeze if Vertex AI is unavailable, surfacing transparent `DEGRADED` status instead of fabricated dialogue.
 
 ## Live Non-Prod Deployment (Google Cloud Run — Direct IAP)
-- **Live App URL:** https://world-sim-gateway-nonprod-u7g6uumgtq-as.a.run.app *(GCP Project `world-sim-np-516608`, `asia-southeast1`, Pattern 1B Direct Cloud Run IAP)*
-- **Pull Request #1:** https://github.com/pantana-na/world-sim/pull/1
+- **Live App URL:** https://world-sim-gateway-nonprod-xgj5z7s6ha-as.a.run.app *(GCP Project `world-sim-np-202612`, `asia-southeast1`, revision `world-sim-gateway-nonprod-00002-mlg`, Pattern 1B Direct Cloud Run IAP)*
+- **Consolidation PR Branch:** https://github.com/pantana-na/world-sim/pull/new/feat/waf-saif-best-practices
 
 ## Quickstart: Run Locally in Your Browser
 ```bash

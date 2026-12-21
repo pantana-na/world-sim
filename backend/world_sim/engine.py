@@ -11,17 +11,52 @@ from datetime import UTC, datetime
 from typing import Any
 
 from agents.village_agent.agent import CognitiveDegradedError, VillageCognitiveClient
-from agents.village_agent.guardrails import GuardrailBlockedError, inspect_for_memory_poisoning
+from agents.village_agent.guardrails import (
+    GuardrailBlockedError,
+    before_agent_callback,
+    inspect_for_memory_poisoning,
+)
+from world_sim.living_world import (
+    ITEM_BY_ID,
+    ITEM_CATALOG,
+    WEATHER_DESCRIPTIONS,
+    adjust_relationship,
+    apply_weather_shelter,
+    build_agent_affordances,
+    build_chronicle_edition,
+    compute_weather_transition,
+    create_initial_bulletin,
+    create_initial_player_avatar,
+    create_initial_quests,
+    create_initial_relationships,
+    create_scheduled_festival_event,
+    maybe_apply_need_detour,
+    new_id,
+    seed_villager_inventories,
+    tick_villager_needs,
+)
 from world_sim.models import (
     ActivityType,
+    AgentFeedbackItem,
+    AgentFeedbackRequest,
+    AgentObservation,
+    BulletinPost,
+    ChronicleEdition,
     CognitiveStatus,
     DialogueTurn,
+    GiftResponse,
     MemoryEntry,
+    PlayerAvatarState,
     PlayerChatResponse,
+    RelationshipEdge,
     ScheduleBlock,
     ScheduleMutation,
     TileCoord,
+    VillageQuest,
     VillagerState,
+    WeatherState,
+    WeatherType,
+    WorldEvent,
     WorldSnapshot,
     ZoneId,
 )
@@ -82,6 +117,21 @@ class VillageSimulation:
             self.game_minute = loaded.game_minute
             self.speed: int = loaded.speed
             self.villagers: dict[str, VillagerState] = {v.id: v for v in loaded.villagers}
+            self.weather: WeatherState = loaded.weather
+            self.player_avatar: PlayerAvatarState = loaded.player_avatar
+            self.relationships: list[RelationshipEdge] = (
+                list(loaded.relationships) if loaded.relationships else create_initial_relationships()
+            )
+            self.active_events: list[WorldEvent] = list(loaded.active_events)
+            self.bulletin_board: list[BulletinPost] = (
+                list(loaded.bulletin_board) if loaded.bulletin_board else create_initial_bulletin()
+            )
+            self.quests: list[VillageQuest] = list(loaded.quests) if loaded.quests else create_initial_quests(self.day)
+            self.chronicle: list[ChronicleEdition] = list(loaded.chronicle)
+            self.recent_feedback: list[AgentFeedbackItem] = list(loaded.recent_feedback)
+            seed_villager_inventories(self.villagers)
+            if not self.player_avatar.inventory:
+                self.player_avatar.inventory = dict(create_initial_player_avatar().inventory)
             # Startup cleanup: clear transient conversation locks/bubbles interrupted by revision restart
             for v in self.villagers.values():
                 was_chatting = v.active_conversation_id is not None
@@ -100,7 +150,22 @@ class VillageSimulation:
             self.game_minute = 360  # 06:00 AM
             self.speed = 1
             self.villagers = {v.id: v for v in create_initial_villagers()}
+            seed_villager_inventories(self.villagers)
+            self.weather = WeatherState()
+            self.player_avatar = create_initial_player_avatar()
+            self.relationships = create_initial_relationships()
+            self.active_events = []
+            self.bulletin_board = create_initial_bulletin()
+            self.quests = create_initial_quests(1)
+            self.chronicle = []
+            self.recent_feedback = []
             self.repo.save_snapshot(self.get_snapshot())
+        try:
+            persisted_fb = self.repo.list_feedback(self.world_id, limit=50)
+            if persisted_fb:
+                self.recent_feedback = persisted_fb
+        except Exception:
+            logger.debug("Feedback repository load skipped")
         self._last_planned_day = self.day
 
     def _total_minutes(self) -> int:
@@ -118,6 +183,14 @@ class VillageSimulation:
             cognitiveStatusDetail=self.cognitive.last_error if cog_status == CognitiveStatus.DEGRADED else None,
             villagers=list(self.villagers.values()),
             recentDialogue=list(self._recent_dialogue),
+            weather=self.weather,
+            playerAvatar=self.player_avatar,
+            relationships=list(self.relationships),
+            activeEvents=list(self.active_events),
+            bulletinBoard=list(self.bulletin_board[-20:]),
+            quests=list(self.quests[-12:]),
+            chronicle=list(self.chronicle[-10:]),
+            recentFeedback=list(self.recent_feedback[:30]),
         )
 
     async def _repo_call(self, fn: Any, *args: Any, timeout: float = REPO_IO_TIMEOUT_SEC, **kwargs: Any) -> Any:
@@ -231,6 +304,16 @@ class VillageSimulation:
         await self._repo_call(self.repo.save_snapshot, snap)
         return snap
 
+    def _reset_v2_world_state(self) -> None:
+        seed_villager_inventories(self.villagers)
+        self.weather = WeatherState()
+        self.player_avatar = create_initial_player_avatar()
+        self.relationships = create_initial_relationships()
+        self.active_events = []
+        self.bulletin_board = create_initial_bulletin()
+        self.quests = create_initial_quests(1)
+        self.chronicle = []
+
     def reset_world(self) -> WorldSnapshot:
         self._world_epoch += 1
         for task in list(self._active_tasks):
@@ -247,6 +330,7 @@ class VillageSimulation:
         self.speed = 1
         self._last_planned_day = 1
         self.villagers = {v.id: v for v in create_initial_villagers()}
+        self._reset_v2_world_state()
         snap = self.get_snapshot()
         self.repo.save_snapshot(snap)
         return snap
@@ -268,6 +352,7 @@ class VillageSimulation:
             self.speed = 1
             self._last_planned_day = 1
             self.villagers = {v.id: v for v in create_initial_villagers()}
+            self._reset_v2_world_state()
             snap = self.get_snapshot()
         await self._repo_call(self.repo.clear_world, self.world_id, timeout=RESET_IO_TIMEOUT_SEC)
         await self._repo_call(self.repo.save_snapshot, snap, timeout=RESET_IO_TIMEOUT_SEC)
@@ -292,14 +377,53 @@ class VillageSimulation:
                 return TileCoord(x=cx, y=cy)
         return base
 
+    def _advance_player_avatar_step(self) -> None:
+        if not self.player_avatar.path:
+            return
+        prev = self.player_avatar.position
+        nxt = self.player_avatar.path.pop(0)
+        if nxt.x > prev.x:
+            self.player_avatar.facing = "right"
+        elif nxt.x < prev.x:
+            self.player_avatar.facing = "left"
+        elif nxt.y > prev.y:
+            self.player_avatar.facing = "down"
+        elif nxt.y < prev.y:
+            self.player_avatar.facing = "up"
+        self.player_avatar.position = nxt
+        self.player_avatar.current_zone = find_zone_for_coord(nxt)
+
+    def _on_day_rollover_locked(self, prev_day: int) -> None:
+        edition = build_chronicle_edition(
+            day=prev_day,
+            weather=self.weather,
+            recent_dialogue=list(self._recent_dialogue),
+            active_events=list(self.active_events),
+            relationships=self.relationships,
+            bulletin_board=self.bulletin_board,
+        )
+        self.chronicle = [*self.chronicle, edition][-10:]
+        festival = create_scheduled_festival_event(self.day)
+        if festival is not None:
+            self.active_events = [*self.active_events[-5:], festival]
+        open_quests = [q for q in self.quests if q.status in ("OPEN", "ACTIVE")]
+        if len(open_quests) < 2:
+            self.quests = [*self.quests, *create_initial_quests(self.day)[:2]][-12:]
+        self.weather = compute_weather_transition(self.day, self.game_minute)
+
     def step_deterministic(self, ticks: int = 1, persist: bool = True) -> list[tuple[str, str]]:
-        """Advance clock, schedules, and tile movement synchronously; return proximity pairs."""
+        """Advance clock, schedules, living-world systems, and tile movement synchronously."""
         proximity_pairs: list[tuple[str, str]] = []
-        if self.speed == 0 or ticks <= 0:
+        if ticks <= 0:
+            return proximity_pairs
+        if self.speed == 0:
+            for _ in range(ticks):
+                self._advance_player_avatar_step()
             return proximity_pairs
 
         for _ in range(ticks):
             self._subtick_counter += 1
+            self._advance_player_avatar_step()
             prev_day = self.day
             new_min = self.game_minute + self.speed
             if new_min >= 1440:
@@ -307,8 +431,15 @@ class VillageSimulation:
                 self.game_minute = new_min % 1440
                 if self.day > prev_day:
                     self._pending_replan_day = self.day
+                    self._on_day_rollover_locked(prev_day)
             else:
                 self.game_minute = new_min
+
+            if self.game_minute >= self.weather.next_change_minute:
+                self.weather = compute_weather_transition(self.day, self.game_minute)
+
+            for evt in self.active_events:
+                evt.active = evt.day == self.day and evt.start_minute <= self.game_minute < evt.end_minute
 
             for vid in list(self._bubble_ttl):
                 self._bubble_ttl[vid] -= 1
@@ -318,6 +449,19 @@ class VillageSimulation:
                         self.villagers[vid].speech_bubble = None
 
             for idx, villager in enumerate(self.villagers.values()):
+                if self._subtick_counter % 8 == 0:
+                    tick_villager_needs(villager, self.speed)
+                    maybe_apply_need_detour(villager, self.game_minute)
+                if self.weather.condition in (WeatherType.RAIN, WeatherType.THUNDERSTORM):
+                    apply_weather_shelter(villager, self.weather, self.game_minute)
+                if villager.current_zone == ZoneId.TOWN_SQUARE and villager.activity != ActivityType.SLEEPING:
+                    for post in self.bulletin_board[-5:]:
+                        if villager.id not in post.read_by:
+                            post.read_by.append(villager.id)
+                            snippet = f"Read notice '{post.title}': {post.body[:80]}"
+                            if snippet not in villager.known_gossip:
+                                villager.known_gossip = [*villager.known_gossip, snippet][-8:]
+
                 if villager.active_conversation_id is not None:
                     continue
 
@@ -609,6 +753,21 @@ class VillageSimulation:
                         v1_cur.last_active_day = max(v1_cur.last_active_day, cur_day)
                     if v2_cur:
                         v2_cur.last_active_day = max(v2_cur.last_active_day, cur_day)
+                    gossip_line = f"{produced[-1].speaker_name}: {produced[-1].text[:110]}"
+                    adjust_relationship(
+                        self.relationships,
+                        v1_id,
+                        v2_id,
+                        delta_affinity=5,
+                        delta_trust=3,
+                        gossip=gossip_line,
+                    )
+                    if v1_cur and v2_cur:
+                        for src, dst in ((v1_cur, v2_cur), (v2_cur, v1_cur)):
+                            if src.known_gossip:
+                                shared = src.known_gossip[-1]
+                                if shared not in dst.known_gossip:
+                                    dst.known_gossip = [*dst.known_gossip, shared][-8:]
 
                 # Single dual-participant reaction call for mood + same-day schedule adaptation (ADR-07)
                 outcome = None
@@ -772,6 +931,15 @@ class VillageSimulation:
                         live_v, reaction.mood, reaction.schedule_change, self.game_minute
                     )
                     applied_mood = live_v.mood
+                    adjust_relationship(
+                        self.relationships,
+                        "player",
+                        villager_id,
+                        delta_affinity=6 if schedule_adapted else 4,
+                        delta_trust=4,
+                        gossip=f"Chatted with visitor: {reply_text[:100]}",
+                    )
+                    live_v.needs.social = min(100, live_v.needs.social + 10)
                 snap_to_save = self.get_snapshot()
 
         if snap_to_save is not None:
@@ -797,4 +965,401 @@ class VillageSimulation:
             mood=applied_mood,
             scheduleAdapted=schedule_adapted,
             adaptationSummary=adaptation_summary,
+        )
+
+    async def move_player_avatar_async(
+        self,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+        zone_id: ZoneId | None = None,
+        direction: str | None = None,
+    ) -> PlayerAvatarState:
+        """Move playable visitor avatar via tile coordinates, zone target, or 1-tile directional step."""
+        async with self._lock:
+            cur = self.player_avatar.position
+            if direction is not None:
+                dx, dy = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}[direction]
+                nx = max(0, min(self.vmap.width - 1, cur.x + dx))
+                ny = max(0, min(self.vmap.height - 1, cur.y + dy))
+                self.player_avatar.facing = direction  # type: ignore[assignment]
+                if not self.vmap.walkable[ny][nx]:
+                    raise ValueError(f"Tile ({nx}, {ny}) is blocked")
+                self.player_avatar.position = TileCoord(x=nx, y=ny)
+                self.player_avatar.path = []
+                self.player_avatar.current_zone = find_zone_for_coord(self.player_avatar.position)
+            else:
+                if zone_id is not None:
+                    target = self._pick_zone_target_tile(zone_id, 0)
+                else:
+                    if x is None or y is None:
+                        raise ValueError("Both x and y coordinates are required")
+                    if not self.vmap.walkable[y][x]:
+                        raise ValueError(f"Tile ({x}, {y}) is not walkable")
+                    target = TileCoord(x=x, y=y)
+                route = astar_path(cur, target, self.vmap.walkable)
+                if not route:
+                    raise ValueError(f"No walkable path to ({target.x}, {target.y})")
+                self.player_avatar.path = route[1:]
+                # Take the first step immediately for crisp interactive feel
+                self._advance_player_avatar_step()
+            avatar_copy = self.player_avatar.model_copy(deep=True)
+            snap = self.get_snapshot()
+        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._notify_snapshot(snap)
+        return avatar_copy
+
+    async def ring_town_bell_async(self, caller_email: str) -> dict[str, Any]:
+        """Ring the Town Square bell to summon awake villagers for a 45-minute town gathering."""
+        gathered: list[str] = []
+        async with self._lock:
+            now_total = self._total_minutes()
+            self.player_avatar.last_bell_minute = now_total
+            cur_min = self.game_minute
+            for v in self.villagers.values():
+                if v.activity == ActivityType.SLEEPING or cur_min >= 1380:
+                    continue
+                mutation = ScheduleMutation(
+                    startMinute=cur_min,
+                    endMinute=min(1440, cur_min + 45),
+                    zoneId=ZoneId.TOWN_SQUARE,
+                    activity=ActivityType.SOCIALIZING,
+                    description="Gathering in Town Square after hearing the village bell",
+                    reason="Town Square bell rang — gathering to hear news",
+                )
+                adapted, _ = self._apply_villager_reaction_locked(v, "curious", mutation, cur_min)
+                if adapted:
+                    v.speech_bubble = "The town bell! Let's see what's happening in the square."
+                    self._bubble_ttl[v.id] = 10
+                    gathered.append(v.id)
+            snap = self.get_snapshot()
+        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._notify_snapshot(snap)
+        return {
+            "rangBy": caller_email,
+            "gatheredVillagerIds": gathered,
+            "gatheredCount": len(gathered),
+            "gameMinute": snap.game_minute,
+        }
+
+    async def give_gift_async(
+        self,
+        *,
+        villager_id: str,
+        item_id: str,
+        note: str | None,
+        caller_email: str,
+    ) -> GiftResponse:
+        """Give an inventory item to a villager, boosting affinity/trust and recording an episodic memory."""
+        if item_id not in ITEM_BY_ID:
+            raise ValueError(f"Unknown itemId: {item_id}")
+        item_spec = ITEM_BY_ID[item_id]
+        clean_note = ""
+        if note and note.strip():
+            checked = before_agent_callback(note, caller_email=caller_email)
+            clean_note = inspect_for_memory_poisoning(checked.sanitized_text)
+
+        async with self._lock:
+            if villager_id not in self.villagers:
+                raise KeyError(f"Unknown villager_id: {villager_id}")
+            qty = self.player_avatar.inventory.get(item_id, 0)
+            if qty <= 0:
+                raise ValueError(f"Player inventory has no {item_spec.name} ({item_id})")
+            self.player_avatar.inventory[item_id] = qty - 1
+            if self.player_avatar.inventory[item_id] <= 0:
+                del self.player_avatar.inventory[item_id]
+
+            v = self.villagers[villager_id]
+            v.inventory[item_id] = v.inventory.get(item_id, 0) + 1
+            is_fav = villager_id in item_spec.preferred_by
+            edge = adjust_relationship(
+                self.relationships,
+                "player",
+                villager_id,
+                delta_affinity=18 if is_fav else 10,
+                delta_trust=8,
+                gossip=f"Received {item_spec.name} from the visitor!",
+            )
+            v.mood = "delighted" if is_fav else "grateful"
+            v.needs.social = min(100, v.needs.social + 15)
+            v.needs.inspiration = min(100, v.needs.inspiration + 10)
+            reaction_text = (
+                f"Oh, {item_spec.name}! You remembered my favorite — thank you so much!"
+                if is_fav
+                else f"How thoughtful of you to bring {item_spec.name}! I'll put this to good use."
+            )
+            v.speech_bubble = reaction_text[:200]
+            self._bubble_ttl[villager_id] = 16
+            cur_day, cur_min = self.day, self.game_minute
+            v.last_active_day = max(v.last_active_day, cur_day)
+            self._villager_active_day[villager_id] = cur_day
+            inv_copy = dict(self.player_avatar.inventory)
+            snap = self.get_snapshot()
+
+        mem_text = f"The visitor gifted me {item_spec.name}" + (f" with note: {clean_note}" if clean_note else ".")
+        await self.append_memory_cached(
+            MemoryEntry(
+                memoryId=new_id("mem"),
+                villagerId=villager_id,
+                kind="OBSERVATION",
+                summary=inspect_for_memory_poisoning(mem_text)[:480],
+                importance=8 if is_fav else 6,
+                gameDay=cur_day,
+                gameMinute=cur_min,
+            )
+        )
+        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._notify_snapshot(snap)
+        return GiftResponse(
+            villagerId=villager_id,
+            itemId=item_id,
+            affinity=edge.affinity,
+            trust=edge.trust,
+            relationshipLabel=edge.label,
+            reactionText=reaction_text,
+            playerInventory=inv_copy,
+        )
+
+    async def accept_quest_async(self, quest_id: str) -> VillageQuest:
+        async with self._lock:
+            quest = next((q for q in self.quests if q.quest_id == quest_id), None)
+            if quest is None:
+                raise KeyError(f"Unknown quest_id: {quest_id}")
+            if quest.status != "OPEN":
+                raise ValueError(f"Quest {quest_id} is already {quest.status}")
+            quest.status = "ACTIVE"
+            q_copy = quest.model_copy(deep=True)
+            snap = self.get_snapshot()
+        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._notify_snapshot(snap)
+        return q_copy
+
+    async def complete_quest_async(self, quest_id: str) -> dict[str, Any]:
+        async with self._lock:
+            quest = next((q for q in self.quests if q.quest_id == quest_id), None)
+            if quest is None:
+                raise KeyError(f"Unknown quest_id: {quest_id}")
+            if quest.status == "COMPLETED":
+                raise ValueError(f"Quest {quest_id} is already completed")
+            req_qty = self.player_avatar.inventory.get(quest.required_item_id, 0)
+            if req_qty <= 0:
+                raise ValueError(f"Missing required item {quest.required_item_id} to complete quest")
+            self.player_avatar.inventory[quest.required_item_id] = req_qty - 1
+            if self.player_avatar.inventory[quest.required_item_id] <= 0:
+                del self.player_avatar.inventory[quest.required_item_id]
+            self.player_avatar.inventory[quest.reward_item_id] = (
+                self.player_avatar.inventory.get(quest.reward_item_id, 0) + 1
+            )
+            quest.status = "COMPLETED"
+            quest.completed_day = self.day
+            target_v = self.villagers.get(quest.target_villager_id)
+            if target_v is not None:
+                target_v.inventory[quest.required_item_id] = (
+                    target_v.inventory.get(quest.required_item_id, 0) + 1
+                )
+                target_v.mood = "delighted"
+                target_v.speech_bubble = f"Thank you for completing '{quest.title}'!"[:200]
+                self._bubble_ttl[target_v.id] = 16
+            edge = adjust_relationship(
+                self.relationships,
+                "player",
+                quest.target_villager_id,
+                delta_affinity=20,
+                delta_trust=12,
+                gossip=f"Visitor completed errand: {quest.title}",
+            )
+            q_copy = quest.model_copy(deep=True)
+            inv_copy = dict(self.player_avatar.inventory)
+            snap = self.get_snapshot()
+        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._notify_snapshot(snap)
+        return {
+            "quest": q_copy.model_dump(mode="json", by_alias=True),
+            "playerInventory": inv_copy,
+            "affinity": edge.affinity,
+            "relationshipLabel": edge.label,
+        }
+
+    async def post_bulletin_async(
+        self,
+        *,
+        title: str,
+        body: str,
+        zone_id: ZoneId,
+        caller_email: str,
+    ) -> BulletinPost:
+        """Pin a SAIF-guarded notice to the Village Bulletin Board."""
+        safe_title = inspect_for_memory_poisoning(before_agent_callback(title, caller_email=caller_email).sanitized_text)
+        safe_body = inspect_for_memory_poisoning(before_agent_callback(body, caller_email=caller_email).sanitized_text)
+        async with self._lock:
+            post = BulletinPost(
+                postId=new_id("post"),
+                author=caller_email.split("@")[0][:60] or "Visitor",
+                title=safe_title[:80],
+                body=safe_body[:280],
+                zoneId=zone_id,
+                day=self.day,
+                gameMinute=self.game_minute,
+                readBy=[],
+            )
+            self.bulletin_board = [*self.bulletin_board, post][-20:]
+            for v in self.villagers.values():
+                if v.current_zone == zone_id and v.activity != ActivityType.SLEEPING:
+                    post.read_by.append(v.id)
+                    v.known_gossip = [*v.known_gossip, f"Notice '{post.title}': {post.body[:80]}"][-8:]
+            snap = self.get_snapshot()
+        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._notify_snapshot(snap)
+        return post
+
+    async def inject_world_event_async(
+        self,
+        *,
+        title: str,
+        description: str,
+        kind: str,
+        zone_id: ZoneId,
+        duration_minutes: int,
+        weather_override: WeatherType | None,
+        caller_email: str,
+    ) -> WorldEvent:
+        """Director control: inject a SAIF-guarded world event and adapt nearby awake villager schedules."""
+        safe_title = inspect_for_memory_poisoning(before_agent_callback(title, caller_email=caller_email).sanitized_text)
+        safe_desc = inspect_for_memory_poisoning(
+            before_agent_callback(description, caller_email=caller_email).sanitized_text
+        )
+        async with self._lock:
+            cur_min = self.game_minute
+            evt = WorldEvent(
+                eventId=new_id("evt"),
+                title=safe_title[:100],
+                description=safe_desc[:240],
+                kind=kind,  # type: ignore[arg-type]
+                zoneId=zone_id,
+                day=self.day,
+                startMinute=cur_min,
+                endMinute=min(1440, cur_min + duration_minutes),
+                createdBy=caller_email.split("@")[0][:60] or "Director",
+                active=True,
+            )
+            self.active_events = [*self.active_events[-7:], evt]
+            if weather_override is not None:
+                temp, w_desc = WEATHER_DESCRIPTIONS[weather_override]
+                self.weather = WeatherState(
+                    condition=weather_override,
+                    temperatureC=temp,
+                    description=w_desc,
+                    changedAtMinute=cur_min,
+                    nextChangeMinute=min(1440, cur_min + duration_minutes),
+                )
+            for v in self.villagers.values():
+                if v.activity == ActivityType.SLEEPING or cur_min >= 1380:
+                    continue
+                if weather_override in (WeatherType.RAIN, WeatherType.THUNDERSTORM):
+                    apply_weather_shelter(v, self.weather, cur_min)
+                else:
+                    mutation = ScheduleMutation(
+                        startMinute=cur_min,
+                        endMinute=min(1440, cur_min + min(duration_minutes, 120)),
+                        zoneId=zone_id,
+                        activity=ActivityType.SOCIALIZING,
+                        description=f"Attending {evt.title} at {ZONE_BY_ID[zone_id].name}",
+                        reason=f"World event: {evt.title}",
+                    )
+                    self._apply_villager_reaction_locked(v, "excited", mutation, cur_min)
+                    v.speech_bubble = f"{evt.title}! Heading to {ZONE_BY_ID[zone_id].name}!"[:200]
+                    self._bubble_ttl[v.id] = 12
+                v.known_gossip = [*v.known_gossip, f"Event: {evt.title} — {evt.description[:80]}"][-8:]
+            snap = self.get_snapshot()
+        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._notify_snapshot(snap)
+        return evt
+
+    async def set_weather_async(self, condition: WeatherType, description: str | None = None) -> WeatherState:
+        async with self._lock:
+            temp, default_desc = WEATHER_DESCRIPTIONS[condition]
+            cur_min = self.game_minute
+            self.weather = WeatherState(
+                condition=condition,
+                temperatureC=temp,
+                description=(description.strip()[:160] if description and description.strip() else default_desc),
+                changedAtMinute=cur_min,
+                nextChangeMinute=min(1440, cur_min + 240),
+            )
+            if condition in (WeatherType.RAIN, WeatherType.THUNDERSTORM):
+                for v in self.villagers.values():
+                    apply_weather_shelter(v, self.weather, cur_min)
+            w_copy = self.weather.model_copy(deep=True)
+            snap = self.get_snapshot()
+        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._notify_snapshot(snap)
+        return w_copy
+
+    async def submit_feedback_async(
+        self,
+        req: AgentFeedbackRequest,
+        caller_email: str,
+    ) -> AgentFeedbackItem:
+        """Validate, SAIF-sanitize, and persist a structured bug report or feature suggestion."""
+        safe_title = inspect_for_memory_poisoning(
+            before_agent_callback(req.title, caller_email=caller_email).sanitized_text
+        )
+        safe_desc = inspect_for_memory_poisoning(
+            before_agent_callback(req.description, caller_email=caller_email).sanitized_text
+        )
+        safe_steps = [
+            inspect_for_memory_poisoning(before_agent_callback(s, caller_email=caller_email).sanitized_text)[:200]
+            for s in req.repro_steps
+            if s.strip()
+        ]
+        safe_expected = (
+            inspect_for_memory_poisoning(
+                before_agent_callback(req.expected_behavior, caller_email=caller_email).sanitized_text
+            )[:300]
+            if req.expected_behavior and req.expected_behavior.strip()
+            else None
+        )
+        safe_actual = (
+            inspect_for_memory_poisoning(
+                before_agent_callback(req.actual_behavior, caller_email=caller_email).sanitized_text
+            )[:300]
+            if req.actual_behavior and req.actual_behavior.strip()
+            else None
+        )
+        async with self._lock:
+            item = AgentFeedbackItem(
+                feedbackId=new_id("fb"),
+                kind=req.kind,
+                severity=req.severity,
+                title=safe_title[:120],
+                description=safe_desc[:800],
+                reproSteps=safe_steps,
+                expectedBehavior=safe_expected,
+                actualBehavior=safe_actual,
+                author=caller_email.split("@")[0][:60] or "external-agent",
+                worldDay=self.day,
+                gameMinute=self.game_minute,
+            )
+            self.recent_feedback = [item, *self.recent_feedback][:50]
+            snap = self.get_snapshot()
+        await self._repo_call(self.repo.append_feedback, self.world_id, item)
+        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._notify_snapshot(snap)
+        return item
+
+    def get_agent_observation(self) -> AgentObservation:
+        """Build complete headless observation bundle with exact legal affordances for external AI agents."""
+        snap = self.get_snapshot()
+        px, py = snap.player_avatar.position.x, snap.player_avatar.position.y
+        nearby = [
+            v.id
+            for v in snap.villagers
+            if abs(v.position.x - px) + abs(v.position.y - py) <= 5
+        ]
+        return AgentObservation(
+            apiVersion="2.0",
+            snapshot=snap,
+            itemCatalog=list(ITEM_CATALOG),
+            nearbyVillagerIds=nearby,
+            affordances=build_agent_affordances(snap, nearby),
         )

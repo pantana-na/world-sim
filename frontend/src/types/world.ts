@@ -160,6 +160,7 @@ export interface MarketState {
   tradeLedger: TradeTransaction[];
   totalVolumeGold: number;
   inflationIndex: number;
+  activeModifiers?: string[];
 }
 
 export interface VillageConflict {
@@ -174,6 +175,14 @@ export interface VillageConflict {
   sideBIds: string[];
   tension: number;
   status: 'DORMANT' | 'ACTIVE' | 'ESCALATING' | 'COMPROMISED' | 'RESOLVED';
+  crisisLevel?: 'NORMAL' | 'TENSE' | 'ESCALATING' | 'OPEN_CONFLICT';
+  isOpenConflict?: boolean;
+  playerSide?: 'side_a' | 'side_b' | 'mediator' | null;
+  winningSide?: 'side_a' | 'side_b' | 'compromise' | null;
+  policyEffect?: string | null;
+  activeConsequences?: string[];
+  voteTallies?: Record<string, number>;
+  votesByVillager?: Record<string, string>;
   createdDay: number;
   resolvedDay?: number | null;
   resolutionNote?: string | null;
@@ -229,6 +238,8 @@ export interface VillagerState {
   activity: ActivityType;
   activityLabel: string;
   mood: string;
+  emotionValence?: number;
+  emotionDrivers?: string[];
   activeConversationId: string | null;
   speechBubble: string | null;
   schedule: ScheduleBlock[];

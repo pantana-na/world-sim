@@ -246,10 +246,14 @@ def recompute_market_prices(
     villagers: dict[str, VillagerState],
     weather: WeatherState,
     active_events: list[WorldEvent],
+    conflicts: list[VillageConflict] | None = None,
 ) -> None:
     """Deterministically recompute dynamic supply-and-demand quotes clamped to [minPrice, maxPrice]."""
     has_active_festival = any(e.active and e.kind in ("FESTIVAL", "MERCHANT") for e in active_events)
     is_stormy = weather.condition in (WeatherType.RAIN, WeatherType.THUNDERSTORM)
+    open_conflicts = [
+        c for c in (conflicts or []) if c.status == "ESCALATING" and c.tension >= 90
+    ]
 
     ratios: list[float] = []
     for spec in ITEM_CATALOG:
@@ -289,6 +293,13 @@ def recompute_market_prices(
             mult += 0.18
         if has_active_festival and iid in ("rosemary_sourdough", "hearth_stew", "chamomile_tea"):
             mult += 0.15
+        # v2.4 OPEN_CONFLICT (+25% Crisis Supply Shock on disputed goods!)
+        for oc in open_conflicts:
+            if oc.category in ("PRICING", "RESOURCE"):
+                low_title = f"{oc.title} {oc.description}".lower()
+                if spec.name.lower() in low_title or iid.replace("_", " ") in low_title or oc.category == "PRICING":
+                    mult += 0.25
+                    break
 
         raw_price = int(round(entry.base_price * mult))
         new_price = max(entry.min_price, min(entry.max_price, raw_price))
@@ -401,6 +412,8 @@ def maybe_npc_market_trade(
       cash-reserve floor (waived for food when hungry `<= 45`), preventing cash-drain hoarding spirals.
     """
     for seller, buyer in ((v1, v2), (v2, v1)):
+        from world_sim.civic_dynamics import evaluate_trade_relationship_policy
+
         sig_item = VILLAGER_SIGNATURE_ITEM.get(seller.id)
         offered_items = sorted(
             list(seller.inventory.items()),
@@ -417,8 +430,20 @@ def maybe_npc_market_trade(
             if buyer.inventory.get(item_id, 0) >= stock_cap:
                 continue
             price_entry = market.prices.get(item_id)
-            unit_price = price_entry.current_price if price_entry else BASE_ITEM_PRICES.get(item_id, 10)
+            raw_unit_price = price_entry.current_price if price_entry else BASE_ITEM_PRICES.get(item_id, 10)
             base_price = price_entry.base_price if price_entry else BASE_ITEM_PRICES.get(item_id, 10)
+
+            allowed, unit_price, policy_reason = evaluate_trade_relationship_policy(
+                buyer_id=buyer.id,
+                seller_id=seller.id,
+                item_id=item_id,
+                base_unit_price=raw_unit_price,
+                conflicts=conflicts,
+                relationships=relationships,
+                is_player_trade=False,
+            )
+            if not allowed:
+                return policy_reason or f"{seller.name} boycotted {buyer.name}.", True
 
             # Cash-reserve discipline: protect 35g floor on discretionary goods unless hungry & buying food
             is_urgent_food = item_id in FOOD_ITEM_IDS and buyer.needs.hunger <= 45
@@ -786,15 +811,28 @@ def apply_conflict_tension_delta(conflict: VillageConflict, *, delta: int, day: 
         conflict.resolution_note = note[:200]
     if conflict.tension <= 15:
         conflict.status = "RESOLVED" if conflict.scope == "EMERGENT" else "COMPROMISED"
+        conflict.crisis_level = "NORMAL"
+        conflict.is_open_conflict = False
         conflict.resolved_day = day
     elif conflict.tension <= 30:
         conflict.status = "COMPROMISED"
+        conflict.crisis_level = "NORMAL"
+        conflict.is_open_conflict = False
         conflict.resolved_day = conflict.resolved_day or day
+    elif conflict.tension >= 90:
+        conflict.status = "ESCALATING"
+        conflict.crisis_level = "OPEN_CONFLICT"
+        conflict.is_open_conflict = True
+        conflict.resolved_day = None
     elif conflict.tension >= 75:
         conflict.status = "ESCALATING"
+        conflict.crisis_level = "ESCALATING"
+        conflict.is_open_conflict = False
         conflict.resolved_day = None
     else:
         conflict.status = "ACTIVE"
+        conflict.crisis_level = "TENSE" if conflict.tension >= 55 else "NORMAL"
+        conflict.is_open_conflict = False
         conflict.resolved_day = None
 
 
@@ -893,7 +931,11 @@ def summarize_conflicts_for_villager(
             stance = f"YOUR SIDE ({c.side_b_label}) vs {', '.join(friendly_entity_name(x, villager_names) for x in c.side_a_ids)} ({c.side_a_label})"
         else:
             stance = f"Neutral observer ({c.side_a_label} vs {c.side_b_label})"
-        lines.append(f"[{c.conflict_id} | {c.scope} | {c.status} tension={c.tension}/100] {c.title} — {stance}")
+        crisis_tag = "OPEN_CONFLICT CRISIS!" if c.is_open_conflict else c.status
+        policy_tag = f" | Policy: {c.policy_effect}" if c.policy_effect else ""
+        lines.append(
+            f"[{c.conflict_id} | {c.scope} | {crisis_tag} tension={c.tension}/100] {c.title} — {stance}{policy_tag}"
+        )
     return lines[:4]
 
 

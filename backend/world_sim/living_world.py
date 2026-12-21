@@ -402,6 +402,14 @@ def create_initial_relationships() -> list[RelationshipEdge]:
     return edges
 
 
+def hostility_tier_for_affinity(affinity: int) -> str:
+    if affinity <= -35:
+        return "HOSTILE"
+    if affinity <= -10:
+        return "RIVAL"
+    return "NORMAL"
+
+
 def adjust_relationship(
     edges: list[RelationshipEdge],
     a: str,
@@ -420,6 +428,7 @@ def adjust_relationship(
             edge.affinity = max(-100, min(100, edge.affinity + delta_affinity))
             edge.trust = max(0, min(100, edge.trust + delta_trust))
             edge.label = relationship_label(edge.affinity)
+            edge.hostility_tier = hostility_tier_for_affinity(edge.affinity)  # type: ignore[assignment]
             edge.interactions += 1
             if gossip:
                 edge.last_gossip = gossip[:200]
@@ -433,6 +442,7 @@ def adjust_relationship(
         affinity=new_aff,
         trust=new_trust,
         label=relationship_label(new_aff),
+        hostilityTier=hostility_tier_for_affinity(new_aff),  # type: ignore[arg-type]
         interactions=1,
         lastGossip=gossip[:200] if gossip else None,
     )

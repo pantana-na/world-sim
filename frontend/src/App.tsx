@@ -1451,6 +1451,12 @@ export function App() {
                     <strong>Now:</strong> {selectedVillager.activityLabel} (
                     {zoneNameById.get(selectedVillager.currentZone) ?? selectedVillager.currentZone})
                   </p>
+                  {(selectedVillager.emotionDrivers?.length ?? 0) > 0 && (
+                    <p className="muted">
+                      <strong>Mood Drivers ({selectedVillager.emotionValence ?? 0}):</strong>{' '}
+                      {selectedVillager.emotionDrivers!.join(' • ')}
+                    </p>
+                  )}
 
                   {selectedVillager.needs && (
                     <div className="needs-grid">
@@ -1832,6 +1838,16 @@ export function App() {
                     </div>
                   </div>
 
+                  {(market?.activeModifiers?.length ?? 0) > 0 && (
+                    <div className="stack-list">
+                      {market!.activeModifiers!.slice(0, 4).map((m, idx) => (
+                        <div key={idx} className="turn">
+                          <span>{m}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   <h3 className="section-gap">Recent Trade Ledger</h3>
                   <div className="stack-list">
                     {(market?.tradeLedger?.length ?? 0) === 0 ? (
@@ -1879,14 +1895,14 @@ export function App() {
                           </span>
                           <span
                             className={
-                              c.status === 'ESCALATING'
+                              c.isOpenConflict || c.status === 'ESCALATING'
                                 ? 'belief-tag debunked'
                                 : c.status === 'COMPROMISED' || c.status === 'RESOLVED'
                                   ? 'belief-tag verified'
                                   : 'belief-tag rumor'
                             }
                           >
-                            {c.status} • {c.tension}%
+                            {c.isOpenConflict ? '🚨 OPEN CONFLICT' : c.status} • {c.tension}%
                           </span>
                         </div>
                         <div className="bar-track">
@@ -1906,12 +1922,26 @@ export function App() {
                             {c.sideBIds.map((id) => villagerNameById.get(id) ?? id).join(', ') || 'None'}
                           </span>
                         </div>
+                        {c.policyEffect && (
+                          <p className="muted">
+                            <strong>🏛️ Policy ({c.winningSide?.toUpperCase() ?? 'COUNCIL'}):</strong> {c.policyEffect}
+                          </p>
+                        )}
+                        {c.voteTallies && Object.keys(c.voteTallies).length > 0 && (
+                          <p className="muted">
+                            <strong>Votes:</strong> A {c.voteTallies.side_a ?? 0} • B {c.voteTallies.side_b ?? 0} •
+                            Compromise {c.voteTallies.compromise ?? 0}
+                          </p>
+                        )}
+                        {(c.activeConsequences?.length ?? 0) > 0 && (
+                          <p className="muted">{c.activeConsequences!.join(' | ')}</p>
+                        )}
                         {c.resolutionNote && <p className="muted">Note: {c.resolutionNote}</p>}
                         {c.status !== 'RESOLVED' && (
                           <div className="stack-form">
                             <input
                               type="text"
-                              placeholder="Propose compromise or reason..."
+                              placeholder="Call Town Vote or lobby reason..."
                               value={mediationNotes[c.conflictId] ?? ''}
                               onChange={(e) =>
                                 setMediationNotes((prev) => ({
@@ -1926,21 +1956,21 @@ export function App() {
                                 className="btn primary"
                                 onClick={() => void mediateConflict(c.conflictId, 'compromise')}
                               >
-                                🤝 Mediate
+                                🏛️ Town Vote
                               </button>
                               <button
                                 type="button"
                                 className="btn-xs"
                                 onClick={() => void mediateConflict(c.conflictId, 'side_a')}
                               >
-                                Back A
+                                📣 Lobby A
                               </button>
                               <button
                                 type="button"
                                 className="btn-xs"
                                 onClick={() => void mediateConflict(c.conflictId, 'side_b')}
                               >
-                                Back B
+                                📣 Lobby B
                               </button>
                             </div>
                           </div>

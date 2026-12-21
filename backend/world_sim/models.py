@@ -229,6 +229,7 @@ class MarketState(BaseModel):
     trade_ledger: list[TradeTransaction] = Field(alias="tradeLedger", default_factory=list, max_length=40)
     total_volume_gold: int = Field(alias="totalVolumeGold", ge=0, default=0)
     inflation_index: float = Field(alias="inflationIndex", ge=0.5, le=2.5, default=1.0)
+    active_modifiers: list[str] = Field(alias="activeModifiers", default_factory=list, max_length=12)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -247,6 +248,17 @@ class VillageConflict(BaseModel):
     side_b_ids: list[str] = Field(alias="sideBIds", default_factory=list)
     tension: int = Field(default=45, ge=0, le=100)
     status: Literal["DORMANT", "ACTIVE", "ESCALATING", "COMPROMISED", "RESOLVED"] = "ACTIVE"
+    crisis_level: Literal["NORMAL", "TENSE", "ESCALATING", "OPEN_CONFLICT"] = Field(
+        alias="crisisLevel", default="NORMAL"
+    )
+    is_open_conflict: bool = Field(alias="isOpenConflict", default=False)
+    player_side: Literal["side_a", "side_b", "mediator"] | None = Field(alias="playerSide", default=None)
+    winning_side: Literal["side_a", "side_b", "compromise"] | None = Field(alias="winningSide", default=None)
+    policy_effect: str | None = Field(alias="policyEffect", default=None, max_length=200)
+    active_consequences: list[str] = Field(alias="activeConsequences", default_factory=list, max_length=8)
+    vote_tallies: dict[str, int] = Field(alias="voteTallies", default_factory=dict)
+    votes_by_villager: dict[str, str] = Field(alias="votesByVillager", default_factory=dict)
+    last_player_lobby_day: int | None = Field(alias="lastPlayerLobbyDay", default=None)
     created_day: int = Field(alias="createdDay", ge=1, default=1)
     resolved_day: int | None = Field(alias="resolvedDay", default=None)
     resolution_note: str | None = Field(alias="resolutionNote", default=None, max_length=200)
@@ -273,6 +285,8 @@ class WorldContextBrief(BaseModel):
     wants: list[str] = Field(default_factory=list)
     active_conflicts: list[str] = Field(alias="activeConflicts", default_factory=list)
     market_summary: str | None = Field(alias="marketSummary", default=None)
+    emotion_summary: str | None = Field(alias="emotionSummary", default=None)
+    active_consequences: list[str] = Field(alias="activeConsequences", default_factory=list)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -360,6 +374,7 @@ class RelationshipEdge(BaseModel):
     affinity: int = Field(default=20, ge=-100, le=100)
     trust: int = Field(default=35, ge=0, le=100)
     label: str = Field(default="Acquaintance", max_length=32)
+    hostility_tier: Literal["NORMAL", "RIVAL", "HOSTILE"] = Field(alias="hostilityTier", default="NORMAL")
     interactions: int = Field(default=0, ge=0)
     last_gossip: str | None = Field(alias="lastGossip", default=None, max_length=200)
 
@@ -499,6 +514,8 @@ class VillagerState(BaseModel):
     activity: ActivityType = ActivityType.IDLE
     activity_label: str = Field(alias="activityLabel", default="Strolling around")
     mood: str = Field(default="content", max_length=64)
+    emotion_valence: int = Field(alias="emotionValence", default=15, ge=-100, le=100)
+    emotion_drivers: list[str] = Field(alias="emotionDrivers", default_factory=list, max_length=4)
     active_conversation_id: str | None = Field(alias="activeConversationId", default=None)
     speech_bubble: str | None = Field(alias="speechBubble", default=None, max_length=240)
     schedule: list[ScheduleBlock] = Field(default_factory=list)

@@ -7,7 +7,7 @@ lifecycle_status: ACTIVE
 owner_id: team-world-sim
 owner_email: pantana@google.com
 policy_source: LOCAL_FALLBACK_DEGRADED
-as_of_timestamp: "2026-12-21T14:40:00Z"
+as_of_timestamp: "2026-12-21T15:26:00Z"
 services:
   - svc-world-sim-gateway
   - svc-world-sim-village-agent
@@ -36,7 +36,7 @@ requirements:
 
 ## 2. Verification Evidence
 - **Python Lint & Typecheck:** `ruff check backend/ agents/ evals/ tests/` (0 errors) + `mypy backend/ agents/ evals/` (0 errors across 18 source files)
-- **Python Unit + Hypothesis PBT:** `112/112` passing across 22 test suites (`tests/unit/` + `tests/property/`, including `v2.2` economy/conflicts and `v2.3` autonomous evolution realism & PBT suites).
+- **Python Unit + Hypothesis PBT:** `121/121` passing across 24 test suites (`tests/unit/` + `tests/property/`, including `v2.2`, `v2.3`, and `v2.4` civic dynamics, dynamic reset scenarios, holistic emotion/behavior, OPEN_CONFLICT, Town Council Votes & `4×`-speed invariance suites).
 - **Frontend TypeScript, Vitest + `fast-check` PBT & Build:** `19/19` passing + clean `vite build`.
 - **Agent Evaluation Gate:** `evals/run_eval.py` passing (`6/6` dataset + `2/2` `v2.1` + `2/2` `v2.2` conflict/market parser safety checks).
 - **Governance Validators:** `validate_waf_saif.py --workload-type hybrid --strict` (`10/10`) and `validate_sdlc_gate.py --phase all --strict`.
@@ -51,7 +51,8 @@ requirements:
 | `2026-12-21` | `v2.0` Living Willowbrook (Features 1–6) & Full Agent-Playable UI-as-API (Feature 7) | Done | Implemented all 7 features (`living_world.py`, `models.py`, `engine.py`, `app.py`, `soundscape.ts`, `VillageScene.ts`, `App.tsx`, `docs/AGENT_PLAYABLE_API.md`), verified 80/80 Python Unit/PBT + 17/17 Frontend + 6/6 Evals + 10/10 WAF/SAIF strict compliance |
 | `2026-12-21` | `v2.1` Realism, Economy, Social Depth & Agent Ergonomics (`GATE_2A_PRE_CODE` approved) | Done | Verified across a full 10-day `1×` live playtest (`334` turns, `372` inventory events, `10` Chronicles, `97.5%` rain/storm grounding, `4.8%` eating share, `6/6` villagers with `9` `coreMemories`, `3` 4-NPC roundtables, Nora's villager-initiated Bonfire event). |
 | `2026-12-21` | `v2.2` 5 Playtest Fixes, Realistic Needs/Wants, 2-Tier Conflicts, Money Market & Decluttered UI (`Option 1`) | Done | Verified across a full 10-day `1×` live playtest (`341` turns, `0` degraded, `0.6%` `"tomorrow"` rate down from `45.2%`, `0` schedule slivers, `0` recursive core memories, `69.4%` sunny/breezy, `139` coin trades / `2,047g` volume, exact `665g` coin conservation, `3/3` MAJOR conflicts `ESCALATING`, first `Rival` edge `Bram -> Player: -28`). |
-| `2026-12-21` | `v2.3` Autonomous Cycle 2 Realism & Bug-Fix Pack (`feat/sim-loop-v2.3`) | Done | Fixed 7 `v2.2` telemetry findings: `MAX_SECONDARY_STOCK=3` + `35g` discretionary cash-reserve floor + signature-good priority + evening Inn `hearth_stew` meals + daily consumable usage; opposing-faction NPC↔NPC friction (`Rival` capable) + bounded hybrid `EMERGENT` conflict spawner + organic stance shifts; satisfied `EMERGENT` cash-want pruning; group `lastGossip` pair isolation; entity+topic belief superseding; 5-event rotating calendar + 2-day bulletin window; lock-safe observation/history reads. Verified `112/112` Python + `19/19` Frontend + `6/6 + 2/2 + 2/2` Evals. |
+| `2026-12-21` | `v2.3` Autonomous Cycle 2 Realism & Bug-Fix Pack (`feat/sim-loop-v2.3`) | Done | Verified across a full 10-day `4×`-speed playtest (`29m 54s`, `0` Cloud Run errors, `324` turns, `93` trades / `1,481g`, exact `665g` conservation, all 6 wallets balanced `63g–136g`, Nora `98g` with `24` stew sales, `2` emergent conflicts, `4` organic stance shifts, `4` Rivals including `3` NPC↔NPC, `0` mismatched gossip, `5` rotating events). Identified `4×` meal-skipping (`32.2%` `hunger=0`) & `18` overnight chats. |
+| `2026-12-21` | `v2.4` Autonomous Cycle 3 Civic Dynamics, Dynamic Reset, Holistic Emotion/Behavior, `OPEN_CONFLICT`, Town Council Votes & `4×` Invariance (`feat/sim-loop-v2.4`) | Done | Fixed `4×` speed-invariant needs/meals & overnight sleep guard; added per-reset dynamic `MAJOR` conflicts + `CORE` objectives (Gemini 4 + randomized fallback arcs); built Holistic Emotion State Engine + Emotion/Objective/Relationship behavior detours; added tight Conflict↔Relationship coupling (`Rival` boycott & `+30%` surcharge, `Hostile <= -35` full lockout & warning bulletins, `-15%` Ally discount, `OPEN_CONFLICT >= 90` Public Showdown + faction embargo + `+25%` crisis shock); upgraded `Back A/B` lobbying (flip-flop penalty + neutral rally) & `Mediate` Democratic Town Meeting Majority Vote with asymmetric good/bad consequences; updated Frontend UI. Verified `121/121` Python + `19/19` Frontend + `6/6 + 2/2 + 2/2` Evals + `10/10` WAF/SAIF strict. |
 | `TBD` | `v1.3` WAF/SAIF Hardening Pack (OTel, `VillageAgentRuntime`, Split Evals, Terraform SLO/DLP/TTL) | Planned | Gated behind `GATE_2A_PRE_CODE` |
 
 ## 4. RCA Log (`GOV-R13`)

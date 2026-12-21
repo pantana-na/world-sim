@@ -276,6 +276,10 @@ def _format_world_context_block(world_context: WorldContextBrief | None) -> str:
         lines.append("Fresh Beliefs & Rumors: " + "; ".join(world_context.beliefs[:4]))
     if world_context.relationship_summary:
         lines.append(f"Relationship: {world_context.relationship_summary}")
+    if world_context.emotion_summary:
+        lines.append(f"Current Emotional State & Drivers: {world_context.emotion_summary}")
+    if world_context.active_consequences:
+        lines.append("Active Boycotts / Crisis / Council Consequences: " + "; ".join(world_context.active_consequences[:4]))
     if world_context.needs_summary:
         lines.append(f"Current Needs: {world_context.needs_summary}")
     if world_context.inventory_summary:
@@ -895,6 +899,46 @@ class VillageCognitiveClient:
         )
         raw = await self._call_model_with_resilience(system_prompt, user_prompt)
         return parse_npc_conversation_outcome(raw)
+
+    async def generate_dynamic_world_scenario(
+        self,
+        villagers: dict[str, VillagerState],
+        previous_titles: set[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Ask Gemini 4 to invent 3 bespoke fresh MAJOR village conflicts & 6 villager CORE goals on reset."""
+        roster_lines = "\n".join(
+            f"- {v.id}: {v.name} ({v.role}) — {v.personality[:100]}"
+            for v in villagers.values()
+        )
+        avoid_str = ", ".join(sorted(previous_titles or set())) or "none"
+        system_prompt = (
+            f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
+            f"Intent: {CanonicalIntent.PLAN_DAILY_ROUTINE.value}\n"
+            "Generate a fresh, deeply replayable Willowbrook scenario for a brand-new simulation run! "
+            "Invent 3 DISTINCT MAJOR civic/economic/social village conflicts (none repeating the avoided titles) "
+            "and 1 fresh primary CORE objective + 2 CORE interests for each of the 6 villagers. "
+            "Every conflict must pit real opposing villager IDs (1-2 on sideAIds vs 1-2 on sideBIds, disjoint) "
+            "with grounded trade/zoning/pricing/rumor stakes. "
+            "Return ONLY a JSON object with keys: "
+            '{"conflicts": [{"title": "...", "description": "<1-2 sentences>", '
+            '"category": "RESOURCE|ZONING|PRICING|RUMOR", "sideALabel": "...", "sideBLabel": "...", '
+            '"sideAIds": ["<id>"], "sideBIds": ["<id>"], "tension": <40..55>}], '
+            '"villagerGoals": {"<villager_id>": {"coreInterests": ["...", "..."], '
+            '"coreGoalTitle": "...", "coreGoalCategory": "WEALTH|CRAFT|SOCIAL|PEACE|SUPPLY", '
+            '"targetGold": <120..180 or null>, "targetItemId": "<itemId or null>"}}}. '
+            "Valid itemIds: wild_berries, rosemary_sourdough, chamomile_tea, hearth_stew, starlight_almanac, iron_hinges."
+        )
+        user_prompt = (
+            f"Willowbrook Roster:\n{roster_lines}\n"
+            f"Avoid repeating these previous conflict titles: {avoid_str}\n"
+            "Return valid JSON only."
+        )
+        try:
+            raw = await self._call_model_with_resilience(system_prompt, user_prompt)
+            return _extract_json_dict(raw)
+        except (CognitiveDegradedError, GuardrailBlockedError, Exception) as exc:
+            logger.warning("Dynamic scenario LLM generation fell back to deterministic pool: %s", exc)
+            return None
 
     async def plan_next_day_schedule(
         self,

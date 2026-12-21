@@ -323,6 +323,25 @@ export interface StewardTerm {
   endorsedCandidateId?: string | null;
 }
 
+export interface CommunityLoan {
+  loanId: string;
+  lenderId: string;
+  borrowerId: string;
+  amountGold: number;
+  issuedDay: number;
+  repaidDay?: number | null;
+  status: 'ACTIVE' | 'REPAID';
+}
+
+export interface HarvestFairResult {
+  day: number;
+  culinaryChampionId: string;
+  culinaryChampionName: string;
+  artisanChampionId: string;
+  artisanChampionName: string;
+  summary: string;
+}
+
 export interface WorldSnapshot {
   worldId: string;
   day: number;
@@ -345,6 +364,8 @@ export interface WorldSnapshot {
   projects?: CooperativeProject[];
   alliances?: AlliancePact[];
   steward?: StewardTerm | null;
+  communityLoans?: CommunityLoan[];
+  harvestFair?: HarvestFairResult | null;
 }
 
 export interface ZoneMetadata {

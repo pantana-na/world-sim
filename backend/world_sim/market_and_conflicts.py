@@ -17,9 +17,11 @@ from world_sim.living_world import (
 from world_sim.models import (
     AlliancePact,
     BulletinPost,
+    CommunityLoan,
     ConflictProposal,
     CooperativeProject,
     GoalUpdate,
+    HarvestFairResult,
     MarketPriceEntry,
     MarketState,
     PlayerAvatarState,
@@ -380,6 +382,7 @@ def recompute_market_prices(
     weather: WeatherState,
     active_events: list[WorldEvent],
     conflicts: list[VillageConflict] | None = None,
+    steward_policy_code: str | None = None,
 ) -> None:
     """Deterministically recompute dynamic supply-and-demand quotes clamped to [minPrice, maxPrice]."""
     has_active_festival = any(e.active and e.kind in ("FESTIVAL", "MERCHANT") for e in active_events)
@@ -433,6 +436,10 @@ def recompute_market_prices(
                 if spec.name.lower() in low_title or iid.replace("_", " ") in low_title or oc.category == "PRICING":
                     mult += 0.25
                     break
+
+        # v2.12 BUG-V211-01: Active Steward FAIR_TRADE_REBATE gently moderates market inflation (-5%)!
+        if steward_policy_code == "FAIR_TRADE_REBATE":
+            mult *= 0.95
 
         raw_price = int(round(entry.base_price * mult))
         new_price = max(entry.min_price, min(entry.max_price, raw_price))
@@ -537,6 +544,7 @@ def maybe_npc_market_trade(
     day: int,
     game_minute: int,
     alliances: list[AlliancePact] | None = None,
+    steward_policy_code: str | None = None,
 ) -> tuple[str | None, bool]:
     """Attempt a real money-based NPC-to-NPC purchase; returns (narrative_note, had_price_friction).
 
@@ -645,7 +653,7 @@ def maybe_npc_market_trade(
             )
             buyer.gold = new_b_gold
             seller.gold = new_s_gold
-            award_craft_xp(seller, 1)
+            award_craft_xp(seller, 2 if steward_policy_code == "ARTISAN_APPRENTICE_GRANT" else 1)
 
             # Competing berry demand escalates berry supply conflict slightly when Clara or Nora buys out scarce berries
             if item_id == "wild_berries" and seller.inventory.get("wild_berries", 0) <= 2:
@@ -714,6 +722,7 @@ def settle_villager_meal(
     market: MarketState,
     day: int,
     game_minute: int,
+    steward_policy_code: str | None = None,
 ) -> str | None:
     """When EATING at Bakery or Inn, buy hot evening Inn stew or bakery loaf, or eat carried stock."""
     prefer_hot_inn_dinner = (
@@ -743,6 +752,7 @@ def settle_villager_meal(
                 )
                 villager.gold = new_b_gold
                 nora.gold = new_s_gold
+                award_craft_xp(nora, 2 if steward_policy_code == "ARTISAN_APPRENTICE_GRANT" else 1)
                 if villager.inventory.get("hearth_stew", 0) > 0:
                     villager.inventory["hearth_stew"] -= 1
                     if villager.inventory["hearth_stew"] <= 0:
@@ -823,6 +833,7 @@ def settle_villager_meal(
     )
     villager.gold = new_b_gold
     host.gold = new_s_gold
+    award_craft_xp(host, 2 if steward_policy_code == "ARTISAN_APPRENTICE_GRANT" else 1)
     # Immediately consume the purchased meal
     if villager.inventory.get(meal_id, 0) > 0:
         villager.inventory[meal_id] -= 1
@@ -1419,6 +1430,7 @@ def run_eatery_wholesale_orders(
     day: int,
     game_minute: int,
     weather_condition: WeatherType | None = None,
+    steward_policy_code: str | None = None,
 ) -> list[str]:
     """v2.8: Recycle surplus Bakery/Inn meal revenue (>= 130g) into all 8 artisan shops + Storm Rush priority!"""
     from world_sim.civic_dynamics import evaluate_trade_relationship_policy
@@ -1487,7 +1499,7 @@ def run_eatery_wholesale_orders(
                 buyer.inventory[sig] -= 1
             buyer.reputation = clamp_need(buyer.reputation + 1)
             sup.reputation = clamp_need(sup.reputation + 1)
-            award_craft_xp(sup, 1)
+            award_craft_xp(sup, 2 if steward_policy_code == "ARTISAN_APPRENTICE_GRANT" else 1)
             orders_placed += 1
             notes.append(f"{buyer.name} ordered {spec.name} from {sup.name} ({unit_price}g).")
     return notes
@@ -2063,3 +2075,245 @@ def maybe_spawn_traveling_caravan(
     if len(bulletin_board) > 14:
         del bulletin_board[:-14]
     return evt
+
+
+# =============================================================================
+# v2.12: Day 7 Harvest Fair Contest, Villager Celebration Days & Community Micro-Loans
+# =============================================================================
+
+_CULINARY_ROSTER: frozenset[str] = frozenset(
+    {"clara-baker", "nora-innkeeper", "tariq-farmer", "mateo-fisher", "mei-herbalist"}
+)
+_ARTISAN_ROSTER: frozenset[str] = frozenset(
+    {"bram-blacksmith", "darius-carpenter", "elena-tailor", "priya-potter", "owen-librarian"}
+)
+
+
+def run_seasonal_harvest_fair(
+    *,
+    villagers: dict[str, VillagerState],
+    active_events: list[WorldEvent],
+    bulletin_board: list[BulletinPost],
+    day: int,
+    game_minute: int,
+) -> HarvestFairResult:
+    """v2.12 FEAT-V212-1: Crown Day 7 Harvest Fair Culinary & Artisan Champions with ribbons & morale boosts."""
+    def _score(v: VillagerState) -> tuple[int, int, str]:
+        return (v.craft_xp * 2 + v.reputation + sum(v.inventory.values()) * 3, v.gold, v.id)
+
+    culinary_pool = [v for v in villagers.values() if v.id in _CULINARY_ROSTER] or list(villagers.values())
+    artisan_pool = [v for v in villagers.values() if v.id in _ARTISAN_ROSTER] or list(villagers.values())
+    cul_champ = max(culinary_pool, key=_score)
+    art_champ = max(artisan_pool, key=_score)
+
+    for champ in (cul_champ, art_champ):
+        champ.reputation = clamp_need(champ.reputation + 6)
+        champ.emotion_valence = min(100, champ.emotion_valence + 18)
+        if champ.needs.hunger > 20 and champ.needs.energy > 20:
+            champ.mood = "proud"
+
+    summary = (
+        f"Day {day} Harvest Fair crowned {cul_champ.name} (Culinary Champion) & "
+        f"{art_champ.name} (Artisan Champion) with blue ribbons!"
+    )
+    active_events.append(
+        WorldEvent(
+            eventId=f"evt-harvest-fair-d{day}",
+            title="🏅 Willowbrook Seasonal Harvest Fair & Craft Contest",
+            description=summary,
+            kind="FESTIVAL",
+            zoneId=ZoneId.TOWN_SQUARE,
+            day=day,
+            startMinute=game_minute,
+            endMinute=min(1440, game_minute + 120),
+            createdBy="village-guild",
+            active=True,
+        )
+    )
+    bulletin_board.append(
+        BulletinPost(
+            postId=f"post-harvest-fair-d{day}",
+            author="Willowbrook Harvest Fair Judges",
+            title=f"🏅 Harvest Fair Champions: {cul_champ.name} & {art_champ.name}!",
+            body=f"{summary} Neighbors celebrate the finest craftwork & cooking of the season!",
+            zoneId=ZoneId.TOWN_SQUARE,
+            day=day,
+            gameMinute=game_minute,
+            readBy=[],
+        )
+    )
+    if len(bulletin_board) > 14:
+        del bulletin_board[:-14]
+    return HarvestFairResult(
+        day=day,
+        culinaryChampionId=cul_champ.id,
+        culinaryChampionName=cul_champ.name,
+        artisanChampionId=art_champ.id,
+        artisanChampionName=art_champ.name,
+        summary=summary,
+    )
+
+
+_CELEBRATION_DAY_BY_VILLAGER: dict[int, str] = {
+    1: "priya-potter",
+    2: "clara-baker",
+    3: "bram-blacksmith",
+    4: "mei-herbalist",
+    5: "owen-librarian",
+    6: "tariq-farmer",
+    7: "nora-innkeeper",
+    8: "darius-carpenter",
+    9: "elena-tailor",
+    10: "mateo-fisher",
+}
+
+
+def maybe_celebrate_villager_birthday(
+    *,
+    villagers: dict[str, VillagerState],
+    relationships: list[RelationshipEdge],
+    bulletin_board: list[BulletinPost],
+    day: int,
+    game_minute: int,
+) -> str | None:
+    """v2.12 FEAT-V212-2: Organic friend-to-friend birthday/appreciation gift once per day."""
+    if game_minute < 540 or game_minute > 1140:
+        return None
+    post_id = f"post-bday-d{day}"
+    if any(p.post_id == post_id for p in bulletin_board):
+        return None
+    day_slot = ((day - 1) % 10) + 1
+    celebrant_id = _CELEBRATION_DAY_BY_VILLAGER.get(day_slot)
+    celebrant = villagers.get(celebrant_id or "")
+    if celebrant is None:
+        return None
+
+    # Find warmest friend holding >= 2 of their signature craft item to gift!
+    best_giver: VillagerState | None = None
+    best_aff = 15
+    for edge in relationships:
+        if celebrant.id not in (edge.source_id, edge.target_id):
+            continue
+        other_id = edge.target_id if edge.source_id == celebrant.id else edge.source_id
+        other = villagers.get(other_id)
+        if other is None:
+            continue
+        sig = VILLAGER_SIGNATURE_ITEM.get(other.id)
+        if sig and other.inventory.get(sig, 0) >= 2 and edge.affinity > best_aff:
+            best_aff = edge.affinity
+            best_giver = other
+    if best_giver is None:
+        return None
+
+    gift_item = VILLAGER_SIGNATURE_ITEM[best_giver.id]
+    best_giver.inventory[gift_item] -= 1
+    celebrant.inventory[gift_item] = min(MAX_VILLAGER_ITEM_STOCK, celebrant.inventory.get(gift_item, 0) + 1)
+    adjust_relationship(
+        relationships,
+        best_giver.id,
+        celebrant.id,
+        delta_affinity=10,
+        delta_trust=6,
+        gossip=f"Gifted {ITEM_BY_ID[gift_item].name} for {celebrant.name}'s Celebration Day!",
+    )
+    celebrant.emotion_valence = min(100, celebrant.emotion_valence + 14)
+    if celebrant.needs.hunger > 20 and celebrant.needs.energy > 20:
+        celebrant.mood = "delighted"
+    msg = f"{best_giver.name} gifted {ITEM_BY_ID[gift_item].name} to {celebrant.name} on their Celebration Day!"
+    bulletin_board.append(
+        BulletinPost(
+            postId=post_id,
+            author=f"{best_giver.name} ({best_giver.role})",
+            title=f"🎂 Happy Celebration Day, {celebrant.name}!",
+            body=f"{msg} Wishing you warm hearths and thriving craft across Willowbrook!",
+            zoneId=ZoneId.TOWN_SQUARE,
+            day=day,
+            gameMinute=game_minute,
+            readBy=[best_giver.id, celebrant.id],
+        )
+    )
+    if len(bulletin_board) > 14:
+        del bulletin_board[:-14]
+    return msg
+
+
+def maybe_issue_or_repay_community_loan(
+    *,
+    villagers: dict[str, VillagerState],
+    relationships: list[RelationshipEdge],
+    loans: list[CommunityLoan],
+    day: int,
+) -> str | None:
+    """v2.12 FEAT-V212-3: Cooperative 20g zero-interest neighbor micro-loans preserving exact 1,025g conservation."""
+    # 1. Auto-repay active loans once borrower recovers >= 85g!
+    for loan in loans:
+        if loan.status != "ACTIVE":
+            continue
+        borrower = villagers.get(loan.borrower_id)
+        lender = villagers.get(loan.lender_id)
+        if borrower and lender and borrower.gold >= 85 and borrower.gold >= loan.amount_gold:
+            borrower.gold -= loan.amount_gold
+            lender.gold += loan.amount_gold
+            loan.status = "REPAID"
+            loan.repaid_day = day
+            adjust_relationship(
+                relationships,
+                lender.id,
+                borrower.id,
+                delta_affinity=6,
+                delta_trust=8,
+                gossip=f"Repaid {loan.amount_gold}g community loan in full",
+            )
+            borrower.reputation = clamp_need(borrower.reputation + 4)
+            lender.reputation = clamp_need(lender.reputation + 2)
+            return f"{borrower.name} repaid {loan.amount_gold}g community loan to {lender.name}."
+
+    # 2. Issue bounded (<= 2 active) 20g neighbor aid loan when someone dips < 35g & a friend holds >= 115g!
+    active_loans = [ln for ln in loans if ln.status == "ACTIVE"]
+    if len(active_loans) >= 2:
+        return None
+    active_borrowers = {ln.borrower_id for ln in active_loans}
+    needy = sorted(
+        [v for v in villagers.values() if v.gold < 35 and v.id not in active_borrowers],
+        key=lambda x: x.gold,
+    )
+    if not needy:
+        return None
+    borrower = needy[0]
+    lenders = sorted(
+        [v for v in villagers.values() if v.id != borrower.id and v.gold >= 115],
+        key=lambda x: -x.gold,
+    )
+    for lender in lenders:
+        aff = 15
+        for edge in relationships:
+            if {edge.source_id, edge.target_id} == {lender.id, borrower.id}:
+                aff = edge.affinity
+                break
+        if aff >= 20:
+            amount = 20
+            lender.gold -= amount
+            borrower.gold += amount
+            loans.append(
+                CommunityLoan(
+                    loanId=_new_id(f"loan-d{day}"),
+                    lenderId=lender.id,
+                    borrowerId=borrower.id,
+                    amountGold=amount,
+                    issuedDay=day,
+                    status="ACTIVE",
+                )
+            )
+            if len(loans) > 10:
+                del loans[:-10]
+            adjust_relationship(
+                relationships,
+                lender.id,
+                borrower.id,
+                delta_affinity=8,
+                delta_trust=8,
+                gossip=f"Extended a {amount}g zero-interest community loan to {borrower.name}",
+            )
+            lender.reputation = clamp_need(lender.reputation + 3)
+            return f"{lender.name} extended a {amount}g community loan to {borrower.name}."
+    return None

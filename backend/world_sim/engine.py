@@ -71,7 +71,9 @@ from world_sim.market_and_conflicts import (
     evaluate_villager_wants,
     execute_coin_trade,
     maybe_award_seasonal_craft_champion,
+    maybe_celebrate_villager_birthday,
     maybe_evaluate_organic_stance_shift,
+    maybe_issue_or_repay_community_loan,
     maybe_npc_market_trade,
     maybe_post_villager_town_notice,
     maybe_spawn_emergent_world_conflict,
@@ -81,6 +83,7 @@ from world_sim.market_and_conflicts import (
     maybe_villager_contribute_to_project,
     recompute_market_prices,
     run_eatery_wholesale_orders,
+    run_seasonal_harvest_fair,
     seed_villager_economy_and_wants,
     settle_villager_meal,
     summarize_conflicts_for_villager,
@@ -98,11 +101,13 @@ from world_sim.models import (
     BulletinPost,
     ChronicleEdition,
     CognitiveStatus,
+    CommunityLoan,
     ConflictProposal,
     CooperativeProject,
     DialogueTurn,
     EventProposal,
     GiftResponse,
+    HarvestFairResult,
     MarketState,
     MemoryEntry,
     PlayerAvatarState,
@@ -210,6 +215,8 @@ class VillageSimulation:
             self._endorsed_steward_id: str | None = (
                 loaded.steward.endorsed_candidate_id if loaded.steward else None
             )
+            self.community_loans: list[CommunityLoan] = list(loaded.community_loans) if loaded.community_loans else []
+            self.harvest_fair: HarvestFairResult | None = loaded.harvest_fair
             for k, v_cnt in (loaded.day_weather_counts or {}).items():
                 try:
                     self._day_weather_counts[WeatherType(k)] = int(v_cnt)
@@ -251,6 +258,8 @@ class VillageSimulation:
             self.alliances = []
             self.steward = None
             self._endorsed_steward_id = None
+            self.community_loans = []
+            self.harvest_fair = None
             align_relationships_with_conflicts(self.relationships, self.conflicts)
             self.repo.save_snapshot(self.get_snapshot())
         try:
@@ -582,6 +591,8 @@ class VillageSimulation:
             projects=list(self.projects),
             alliances=list(self.alliances),
             steward=self.steward,
+            communityLoans=list(self.community_loans),
+            harvestFair=self.harvest_fair,
             dayWeatherCounts={k.value: v for k, v in self._day_weather_counts.items()},
         )
 
@@ -799,6 +810,8 @@ class VillageSimulation:
                 self.alliances = []
                 self.steward = None
                 self._endorsed_steward_id = None
+                self.community_loans = []
+                self.harvest_fair = None
                 align_relationships_with_conflicts(self.relationships, self.conflicts)
                 sync_conflict_crisis_and_consequences(
                     conflicts=self.conflicts,
@@ -892,7 +905,14 @@ class VillageSimulation:
         if len(open_quests) < 2:
             self.quests = [*self.quests, *create_initial_quests(self.day)[:2]][-12:]
         self.weather = compute_weather_transition(self.day, self.game_minute)
-        recompute_market_prices(self.market, self.villagers, self.weather, self.active_events)
+        recompute_market_prices(
+            self.market,
+            self.villagers,
+            self.weather,
+            self.active_events,
+            conflicts=self.conflicts,
+            steward_policy_code=self.steward.policy_code if self.steward else None,
+        )
         self._day_weather_counts = {self.weather.condition: 1}
 
     def step_deterministic(self, ticks: int = 1, persist: bool = True) -> list[tuple[str, str]]:
@@ -999,6 +1019,7 @@ class VillageSimulation:
                         market=self.market,
                         day=self.day,
                         game_minute=self.game_minute,
+                        steward_policy_code=self.steward.policy_code if self.steward else None,
                     )
                     self._last_meal_minute[villager.id] = now_total_step
                 if prod_due:
@@ -1111,6 +1132,7 @@ class VillageSimulation:
                     day=self.day,
                     game_minute=self.game_minute,
                     weather_condition=self.weather.condition,
+                    steward_policy_code=self.steward.policy_code if self.steward else None,
                 )
                 maybe_post_villager_town_notice(
                     villagers=self.villagers,
@@ -1170,6 +1192,33 @@ class VillageSimulation:
                         day=self.day,
                         game_minute=self.game_minute,
                         endorsed_candidate_id=self._endorsed_steward_id,
+                    )
+                if self.steward and self.steward.policy_code == "HARVEST_FESTIVAL_SPIRIT" and any(
+                    e.active and e.kind == "FESTIVAL" for e in self.active_events
+                ):
+                    for v in self.villagers.values():
+                        v.needs.social = min(100, v.needs.social + 5)
+                        v.needs.inspiration = min(100, v.needs.inspiration + 5)
+                maybe_celebrate_villager_birthday(
+                    villagers=self.villagers,
+                    relationships=self.relationships,
+                    bulletin_board=self.bulletin_board,
+                    day=self.day,
+                    game_minute=self.game_minute,
+                )
+                maybe_issue_or_repay_community_loan(
+                    villagers=self.villagers,
+                    relationships=self.relationships,
+                    loans=self.community_loans,
+                    day=self.day,
+                )
+                if self.day == 7 and self.game_minute >= 840 and self.harvest_fair is None:
+                    self.harvest_fair = run_seasonal_harvest_fair(
+                        villagers=self.villagers,
+                        active_events=self.active_events,
+                        bulletin_board=self.bulletin_board,
+                        day=self.day,
+                        game_minute=self.game_minute,
                     )
                 if self.day in (5, 10) and self.game_minute >= 1080:
                     maybe_award_seasonal_craft_champion(
@@ -1548,10 +1597,18 @@ class VillageSimulation:
                             day=cur_day,
                             game_minute=cur_min,
                             alliances=self.alliances,
+                            steward_policy_code=self.steward.policy_code if self.steward else None,
                         )
                         if trade_msg is not None:
                             trade_note = trade_msg
-                            recompute_market_prices(self.market, self.villagers, self.weather, self.active_events)
+                            recompute_market_prices(
+            self.market,
+            self.villagers,
+            self.weather,
+            self.active_events,
+            conflicts=self.conflicts,
+            steward_policy_code=self.steward.policy_code if self.steward else None,
+        )
                             evaluate_villager_wants(v1_cur, self.conflicts, cur_day)
                             evaluate_villager_wants(v2_cur, self.conflicts, cur_day)
                         for pid_a in active_ids:

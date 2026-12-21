@@ -639,6 +639,33 @@ class StewardEndorseRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+class CommunityLoan(BaseModel):
+    """v2.12 Zero-interest cooperative neighbor micro-loan preserving exact village coin conservation."""
+
+    loan_id: str = Field(alias="loanId", min_length=1, max_length=64)
+    lender_id: str = Field(alias="lenderId", min_length=1, max_length=64)
+    borrower_id: str = Field(alias="borrowerId", min_length=1, max_length=64)
+    amount_gold: int = Field(alias="amountGold", ge=1, le=50, default=20)
+    issued_day: int = Field(alias="issuedDay", ge=1, default=1)
+    repaid_day: int | None = Field(alias="repaidDay", default=None)
+    status: Literal["ACTIVE", "REPAID"] = "ACTIVE"
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class HarvestFairResult(BaseModel):
+    """v2.12 Day 7 Seasonal Harvest Fair & Artisan Contest winners."""
+
+    day: int = Field(ge=1, default=7)
+    culinary_champion_id: str = Field(alias="culinaryChampionId", min_length=1, max_length=64)
+    culinary_champion_name: str = Field(alias="culinaryChampionName", min_length=1, max_length=64)
+    artisan_champion_id: str = Field(alias="artisanChampionId", min_length=1, max_length=64)
+    artisan_champion_name: str = Field(alias="artisanChampionName", min_length=1, max_length=64)
+    summary: str = Field(min_length=1, max_length=220)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
 class ProjectContributeRequest(BaseModel):
     item_id: str | None = Field(alias="itemId", default=None, max_length=48)
     gold_amount: int = Field(alias="goldAmount", default=0, ge=0, le=100)
@@ -671,6 +698,8 @@ class WorldSnapshot(BaseModel):
     projects: list[CooperativeProject] = Field(default_factory=list)
     alliances: list[AlliancePact] = Field(default_factory=list)
     steward: StewardTerm | None = None
+    community_loans: list[CommunityLoan] = Field(alias="communityLoans", default_factory=list)
+    harvest_fair: HarvestFairResult | None = Field(alias="harvestFair", default=None)
     day_weather_counts: dict[str, int] = Field(alias="dayWeatherCounts", default_factory=dict)
 
     model_config = ConfigDict(populate_by_name=True)

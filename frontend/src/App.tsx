@@ -2028,6 +2028,26 @@ export function App() {
                       </p>
                     </div>
                   )}
+                  {state.snapshot?.harvestFair && (
+                    <div className="turn">
+                      <div className="row-between">
+                        <strong>🏅 Day {state.snapshot.harvestFair.day} Harvest Fair Champions</strong>
+                        <span className="belief-tag verified">Blue Ribbon</span>
+                      </div>
+                      <p>{state.snapshot.harvestFair.summary}</p>
+                    </div>
+                  )}
+                  {(state.snapshot?.communityLoans?.length ?? 0) > 0 && (
+                    <div className="turn">
+                      <strong>🤝 Cooperative Micro-Loans</strong>
+                      {state.snapshot!.communityLoans!.slice(-3).map((ln) => (
+                        <div key={ln.loanId} className="muted">
+                          {villagerNameById.get(ln.lenderId) ?? ln.lenderId} →{' '}
+                          {villagerNameById.get(ln.borrowerId) ?? ln.borrowerId} ({ln.amountGold}g • {ln.status})
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {(state.snapshot?.alliances?.length ?? 0) > 0 && (
                     <>
                       <h3>🤝 Active Village Coalitions</h3>

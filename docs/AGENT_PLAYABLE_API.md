@@ -1,4 +1,4 @@
-# World-Sim External AI Agent Playable, Testing & Feedback API (`v2.0`)
+# World-Sim External AI Agent Playable, Testing & Feedback API (`v2.1`)
 
 **World-Sim (Willowbrook)** exposes **100% of its UI inputs, visual world state, villager cognition, and QA feedback channels** as a versioned, OpenAPI 3.1 documented REST + SSE + WebSocket API. External AI agents (Google ADK, Antigravity, Claude Code, Codex, or custom Python agents) can play the game live, verify invariants, report bugs, and submit feature suggestions in a clean `observe -> act -> verify -> report` loop.
 
@@ -24,7 +24,13 @@ Returns everything visible in the UI plus exact legal actions (`affordances[]`) 
 - `snapshot`: Complete `WorldSnapshot` (`day`, `gameMinute`, `speed`, `cognitiveStatus`, `villagers[]` with `needs`/`inventory`/`schedule`/`knownGossip`, `weather`, `playerAvatar`, `relationships[]`, `activeEvents[]`, `bulletinBoard[]`, `quests[]`, `chronicle[]`, `recentDialogue[]`, `recentFeedback[]`)
 - `itemCatalog`: All 6 tradeable village goods (`rosemary_sourdough`, `iron_hinges`, `chamomile_tea`, `starlight_almanac`, `wild_berries`, `hearth_stew`)
 - `nearbyVillagerIds`: Villagers within Manhattan distance `<= 5` of the playable visitor avatar
+- `villagerDistances`: Exact Manhattan distance (`|dx| + |dy|`) from the visitor avatar to every villager (added in `v2.1`)
+- `sleepingVillagerIds`: Villagers currently `SLEEPING` (helpful for sleep-aware event scheduling)
 - `affordances[]`: Exact legal actions, HTTP methods, endpoints, and example JSON payloads
+
+### 2.1b Telemetry History Export & Isolated Test Worlds (`v2.1`)
+- **`GET /api/v1/agent/history`**: One-call structured telemetry export returning recent dialogue turns, adapted schedules, active events, relationships, structured `beliefsByVillager`, `coreMemoriesByVillager`, and Chronicle editions.
+- **Isolated Sandbox Worlds (`?world_id=<slug>` or `X-World-Id: <slug>`):** Pass a lowercase slug (e.g. `X-World-Id: qa-run-01`, regex `^[a-z0-9][a-z0-9_-]{1,31}$`) in `local` or `nonprod` to test in a clean isolated in-memory village without resetting or disturbing the shared primary world (bounded to max `5` concurrent sandboxes; disabled in `prod`).
 
 ### 2.2 Unified Action Dispatcher (`POST /api/v1/agent/act`)
 Execute ANY game input through one consistent JSON envelope and receive both action result `data` and the refreshed `observation`:
@@ -53,7 +59,8 @@ Execute ANY game input through one consistent JSON envelope and receive both act
 | **Relationships** | `GET /api/v1/world/relationships` | Pairwise affinity (`-100..+100`), trust (`0..100`), label & last gossip |
 | **Morning Newspaper** | `GET /api/v1/world/chronicle` | Daily editions of *The Willowbrook Chronicle* |
 | **Bulletin Board** | `GET / POST /api/v1/world/bulletin` | Read or pin SAIF-sanitized notices (`{"title", "body", "zoneId"}`) |
-| **Director Events** | `POST /api/v1/world/events` | Inject live event (`{"title", "description", "kind", "zoneId", "durationMinutes", "weatherOverride"}`) |
+| **Director Events** | `POST /api/v1/world/events` | Inject live or scheduled event (`{"title", "description", "kind", "zoneId", "durationMinutes", "weatherOverride", "startMinute", "scheduledDay"}`); supports optional `DIRECTOR_ALLOWED_EMAILS` RBAC |
+| **Telemetry History** | `GET /api/v1/agent/history` | Structured export of dialogue, schedule adaptations, events, beliefs, core memories & Chronicle |
 | **Weather Control** | `POST /api/v1/world/weather` | `{"condition": "SUNNY|BREEZY|RAIN|THUNDERSTORM|FOG"}` (triggers indoor shelter rerouting on rain/storm) |
 | **Quests** | `GET /api/v1/world/quests` | List quests & player inventory |
 | **Quests** | `POST /api/v1/world/quests/{id}/accept` | Accept an `OPEN` quest |

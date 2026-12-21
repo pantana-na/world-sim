@@ -142,6 +142,16 @@ export interface AgentFeedbackItem {
   createdAt: string;
 }
 
+export interface VillagerBelief {
+  beliefId: string;
+  claim: string;
+  source: string;
+  confidence: number;
+  verified: boolean;
+  debunked: boolean;
+  day: number;
+}
+
 export interface VillagerState {
   id: string;
   name: string;
@@ -165,6 +175,8 @@ export interface VillagerState {
   needs?: VillagerNeeds;
   inventory?: Record<string, number>;
   knownGossip?: string[];
+  beliefs?: VillagerBelief[];
+  lastHungerDetourMinute?: number;
 }
 
 export interface DialogueTurn {

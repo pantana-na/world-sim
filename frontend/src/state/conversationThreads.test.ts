@@ -3,8 +3,11 @@ import * as fc from 'fast-check';
 import {
   buildConversationThreads,
   canonicalThreadKey,
+  countUnreadTurns,
   filterConversationThreads,
   getReplyTargetForThread,
+  manhattanDistance,
+  searchConversationThreads,
 } from './conversationThreads';
 import type { DialogueTurn, VillagerState } from '../types/world';
 
@@ -89,6 +92,29 @@ describe('conversationThreads unit tests', () => {
     expect(filterConversationThreads(threads, 'bram-blacksmith')).toHaveLength(1);
     expect(filterConversationThreads(threads, 'mei-herbalist')).toHaveLength(0);
   });
+
+  it('searches threads by keyword or participant display name and counts unread turns', () => {
+    const turns = [
+      makeTurn('t1', 'player', 'clara-baker', 'Heard a rumor about rain today', 400, '2026-12-21T07:00:00Z'),
+      makeTurn('t2', 'bram-blacksmith', 'owen-librarian', 'Fresh iron hinges ready!', 410, '2026-12-21T07:05:00Z'),
+    ];
+    const threads = buildConversationThreads(turns, []);
+    const names = new Map<string, string>([
+      ['player', 'You'],
+      ['clara-baker', 'Clara'],
+      ['bram-blacksmith', 'Bram'],
+      ['owen-librarian', 'Owen'],
+    ]);
+    expect(searchConversationThreads(threads, 'rumor', names)).toHaveLength(1);
+    expect(searchConversationThreads(threads, 'owen', names)).toHaveLength(1);
+    expect(searchConversationThreads(threads, '', names)).toHaveLength(2);
+    expect(searchConversationThreads(threads, 'nonexistent', names)).toHaveLength(0);
+
+    expect(countUnreadTurns(turns, null)).toBe(2);
+    expect(countUnreadTurns(turns, 't1')).toBe(1);
+    expect(countUnreadTurns(turns, 't2')).toBe(0);
+    expect(manhattanDistance({ x: 15, y: 12 }, { x: 12, y: 8 })).toBe(7);
+  });
 });
 
 describe('conversationThreads property-based tests (fast-check)', () => {
@@ -133,6 +159,23 @@ describe('conversationThreads property-based tests (fast-check)', () => {
           const threads = buildConversationThreads(turns, []);
           const total = threads.reduce((acc, t) => acc + t.turnCount, 0);
           expect(total).toBe(turns.length);
+        },
+      ),
+    );
+  });
+
+  it('manhattanDistance is always non-negative and symmetric', () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 31 }),
+        fc.integer({ min: 0, max: 23 }),
+        fc.integer({ min: 0, max: 31 }),
+        fc.integer({ min: 0, max: 23 }),
+        (x1, y1, x2, y2) => {
+          const d1 = manhattanDistance({ x: x1, y: y1 }, { x: x2, y: y2 });
+          const d2 = manhattanDistance({ x: x2, y: y2 }, { x: x1, y: y1 });
+          expect(d1).toBeGreaterThanOrEqual(0);
+          expect(d1).toBe(d2);
         },
       ),
     );

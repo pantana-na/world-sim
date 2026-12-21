@@ -132,6 +132,8 @@ def apply_same_day_schedule_mutation(
     schedule: list[ScheduleBlock],
     mutation: ScheduleMutation,
     current_minute: int,
+    *,
+    absorb_leading_sliver: bool = False,
 ) -> tuple[list[ScheduleBlock], bool]:
     """Splice a validated same-day adaptation into `schedule`, preserving strict [0, 1440) contiguity."""
     cur_min = max(0, min(MINUTES_PER_DAY - 1, current_minute))
@@ -139,6 +141,16 @@ def apply_same_day_schedule_mutation(
     end = min(MINUTES_PER_DAY, mutation.end_minute, start + MAX_MUTATION_DURATION_MIN)
     if (end - start) < MIN_MUTATION_DURATION_MIN:
         return schedule, False
+
+    if absorb_leading_sliver:
+        for blk in schedule:
+            if blk.start_minute < start < blk.end_minute and (start - blk.start_minute) < MIN_MUTATION_DURATION_MIN:
+                start = blk.start_minute
+                break
+        for blk in schedule:
+            if blk.start_minute < end < blk.end_minute and (blk.end_minute - end) < MIN_MUTATION_DURATION_MIN:
+                end = min(MINUTES_PER_DAY, blk.end_minute)
+                break
 
     timeline = _fill_baseline_timeline(schedule)
     adapted_val = (

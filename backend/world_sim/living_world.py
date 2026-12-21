@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 
 from world_sim.models import (
@@ -17,6 +19,7 @@ from world_sim.models import (
     TileCoord,
     VillageItemSpec,
     VillageQuest,
+    VillagerBelief,
     VillagerState,
     WeatherState,
     WeatherType,
@@ -82,6 +85,193 @@ ITEM_CATALOG: tuple[VillageItemSpec, ...] = (
 ITEM_BY_ID: dict[str, VillageItemSpec] = {item.item_id: item for item in ITEM_CATALOG}
 
 OUTDOOR_ZONES: frozenset[ZoneId] = frozenset({ZoneId.PARK, ZoneId.TOWN_SQUARE, ZoneId.FARM})
+SLEEP_HUNGER_FLOOR = 45
+HUNGER_DETOUR_COOLDOWN_MINS = 180
+MAX_VILLAGER_ITEM_STOCK = 8
+
+VILLAGER_SIGNATURE_ITEM: dict[str, str] = {
+    "clara-baker": "rosemary_sourdough",
+    "bram-blacksmith": "iron_hinges",
+    "mei-herbalist": "chamomile_tea",
+    "owen-librarian": "starlight_almanac",
+    "tariq-farmer": "wild_berries",
+    "nora-innkeeper": "hearth_stew",
+}
+
+DEFAULT_VILLAGER_NAMES: dict[str, str] = {
+    "clara-baker": "Clara",
+    "bram-blacksmith": "Bram",
+    "mei-herbalist": "Mei",
+    "owen-librarian": "Owen",
+    "tariq-farmer": "Tariq",
+    "nora-innkeeper": "Nora",
+}
+
+_TOPIC_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "about", "after", "again", "always", "around", "before", "being", "clara", "bram", "owen",
+        "tariq", "nora", "could", "doing", "every", "first", "found", "going", "good", "great",
+        "have", "hello", "here", "just", "know", "like", "little", "looks", "make", "might",
+        "morning", "much", "need", "neighbor", "never", "nice", "nothing", "other", "over",
+        "people", "really", "right", "should", "since", "some", "something", "still", "sure",
+        "that", "their", "them", "then", "there", "these", "they", "thing", "think", "this",
+        "those", "today", "tomorrow", "very", "village", "want", "well", "what", "when", "where",
+        "which", "while", "will", "willowbrook", "with", "would", "yesterday", "your",
+    }
+)
+_WORD_RE = re.compile(r"[a-zA-Z]{5,}")
+
+
+def friendly_entity_name(entity_id: str, villager_names: dict[str, str] | None = None) -> str:
+    """Map raw villager IDs or service-account principals to warm, readable display names."""
+    cleaned = entity_id.strip()
+    if not cleaned:
+        return "Visitor"
+    lookup = villager_names or DEFAULT_VILLAGER_NAMES
+    if cleaned in lookup:
+        return lookup[cleaned]
+    if cleaned in DEFAULT_VILLAGER_NAMES:
+        return DEFAULT_VILLAGER_NAMES[cleaned]
+    lower = cleaned.lower()
+    if (
+        lower == "player"
+        or lower.startswith("sa-")
+        or "world-sim-agent" in lower
+        or "external-agent" in lower
+        or "gserviceaccount" in lower
+    ):
+        return "Visitor"
+    if "@" in cleaned:
+        local = cleaned.split("@", 1)[0]
+        if local.startswith("sa-") or "agent" in local.lower():
+            return "Visitor"
+        return local.replace(".", " ").replace("_", " ").title()[:40]
+    return cleaned
+
+
+def extract_overused_topics(recent_lines: list[str], limit: int = 5) -> list[str]:
+    """Identify recurring content keywords across recent turns so Gemini 4 avoids echo-chamber phrasing."""
+    counts: Counter[str] = Counter()
+    for line in recent_lines:
+        seen_in_line: set[str] = set()
+        for raw_word in _WORD_RE.findall(line.lower()):
+            if raw_word in _TOPIC_STOPWORDS:
+                continue
+            seen_in_line.add(raw_word)
+        for word in seen_in_line:
+            counts[word] += 1
+    repeated = [word for word, cnt in counts.most_common(limit * 2) if cnt >= 2]
+    return repeated[:limit]
+
+
+def pick_freshness_hook(
+    *,
+    villager: VillagerState,
+    weather: WeatherState,
+    active_events: list[WorldEvent],
+    bulletin_board: list[BulletinPost],
+    quests: list[VillageQuest],
+    turn_seed: int,
+) -> str:
+    """Select a grounded, rotating conversation curiosity hook from live Willowbrook state."""
+    hooks: list[str] = []
+    for evt in active_events:
+        if evt.active:
+            hooks.append(f"React to the live event '{evt.title}' at {ZONE_BY_ID[evt.zone_id].name}: {evt.description}")
+    if weather.condition != WeatherType.SUNNY:
+        hooks.append(f"Mention the current {weather.condition.value.lower()} weather ({weather.temperature_c}C).")
+    for belief in villager.beliefs[-3:]:
+        status = "debunked" if belief.debunked else ("verified" if belief.verified else "unverified rumor")
+        hooks.append(f"Ask about or react to this {status}: '{belief.claim}' (from {friendly_entity_name(belief.source)}).")
+    if bulletin_board:
+        latest = bulletin_board[-1]
+        hooks.append(f"Bring up the Town Square bulletin '{latest.title}': {latest.body[:90]}")
+    open_q = [q for q in quests if q.status in ("OPEN", "ACTIVE")]
+    if open_q:
+        q = open_q[turn_seed % len(open_q)]
+        hooks.append(f"Mention village errand '{q.title}' needing {q.required_item_id.replace('_', ' ')}.")
+    sig = VILLAGER_SIGNATURE_ITEM.get(villager.id)
+    if sig and sig in ITEM_BY_ID:
+        qty = villager.inventory.get(sig, 0)
+        hooks.append(f"Mention your current craft stock ({qty} {ITEM_BY_ID[sig].name}) or offer a trade.")
+    if not hooks:
+        return "Share a fresh observation about your craft, the village quarter, or a neighbor's plans."
+    return hooks[turn_seed % len(hooks)]
+
+
+def upsert_villager_belief(
+    villager: VillagerState,
+    *,
+    claim: str,
+    source: str,
+    confidence: float,
+    verified: bool,
+    debunked: bool,
+    day: int,
+) -> tuple[VillagerBelief, str | None]:
+    """Insert or update a structured belief; return original rumor source if a rumor was just debunked."""
+    norm = " ".join(claim.lower().split())
+    debunked_source: str | None = None
+    for existing in villager.beliefs:
+        ex_norm = " ".join(existing.claim.lower().split())
+        overlap = (norm in ex_norm) or (ex_norm in norm) or (
+            len(set(norm.split()) & set(ex_norm.split())) >= max(3, min(len(norm.split()), len(ex_norm.split())) - 1)
+        )
+        if overlap:
+            was_debunked = existing.debunked
+            existing.confidence = max(0.0, min(1.0, float(confidence)))
+            existing.verified = bool(verified) and not bool(debunked)
+            existing.debunked = bool(debunked)
+            existing.day = day
+            if existing.debunked and not was_debunked and existing.source not in ("eyewitness", villager.id):
+                debunked_source = existing.source
+            return existing, debunked_source
+
+    created = VillagerBelief(
+        beliefId=new_id("bel"),
+        claim=claim[:200],
+        source=source[:64] or "player",
+        confidence=max(0.0, min(1.0, float(confidence))),
+        verified=bool(verified) and not bool(debunked),
+        debunked=bool(debunked),
+        day=day,
+    )
+    villager.beliefs = [*villager.beliefs, created][-12:]
+    if created.debunked and created.source not in ("eyewitness", villager.id):
+        debunked_source = created.source
+    return created, debunked_source
+
+
+def produce_villager_work_item(villager: VillagerState) -> str | None:
+    """Craft/harvest 1 unit of a villager's signature item during WORKING blocks (bounded <= 8)."""
+    if villager.activity != ActivityType.WORKING or villager.current_zone != villager.work_zone:
+        return None
+    item_id = VILLAGER_SIGNATURE_ITEM.get(villager.id)
+    if not item_id or item_id not in ITEM_BY_ID:
+        return None
+    cur_qty = villager.inventory.get(item_id, 0)
+    if cur_qty >= MAX_VILLAGER_ITEM_STOCK:
+        return None
+    villager.inventory[item_id] = cur_qty + 1
+    return item_id
+
+
+def maybe_trade_between_villagers(v1: VillagerState, v2: VillagerState) -> tuple[str, str, str] | None:
+    """Execute a real NPC-to-NPC goods exchange when one holds surplus stock the other prefers."""
+    for giver, receiver in ((v1, v2), (v2, v1)):
+        for item_id, qty in list(giver.inventory.items()):
+            if qty < 2:
+                continue
+            spec = ITEM_BY_ID.get(item_id)
+            if spec is None or receiver.id not in spec.preferred_by:
+                continue
+            recv_qty = receiver.inventory.get(item_id, 0)
+            if recv_qty >= MAX_VILLAGER_ITEM_STOCK:
+                continue
+            giver.inventory[item_id] = qty - 1
+            receiver.inventory[item_id] = recv_qty + 1
+            return (giver.name, receiver.name, spec.name)
+    return None
 
 WEATHER_DESCRIPTIONS: dict[WeatherType, tuple[int, str]] = {
     WeatherType.SUNNY: (23, "Warm golden sunlight drifts across Willowbrook."),
@@ -262,34 +452,46 @@ def create_initial_bulletin() -> list[BulletinPost]:
 
 
 def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
-    """Deterministically update villager needs based on activity while strictly clamping to [0, 100]."""
+    """Deterministically update villager needs based on activity while strictly clamping to [0, 100].
+
+    v2.1 P0 balance:
+    - SLEEPING floors hunger >= 45 so villagers never wake up starving at 06:00.
+    - EATING restores hunger rapidly (+12 per step) so a single meal refills to 80-100.
+    - Daytime energy drain is slowed so villagers stay energized into the evening.
+    """
     if minutes_delta <= 0:
         return
     step = max(1, minutes_delta)
     n = villager.needs
     if villager.activity == ActivityType.SLEEPING:
-        n.energy = clamp_need(n.energy + step * 2)
-        n.hunger = clamp_need(n.hunger - max(1, step // 3))
+        n.energy = clamp_need(n.energy + step * 3)
+        if n.hunger > SLEEP_HUNGER_FLOOR:
+            n.hunger = max(SLEEP_HUNGER_FLOOR, n.hunger - max(1, step // 4))
     elif villager.activity == ActivityType.EATING:
-        n.hunger = clamp_need(n.hunger + step * 3)
-        n.energy = clamp_need(n.energy + max(1, step // 2))
+        n.hunger = clamp_need(n.hunger + step * 12)
+        n.energy = clamp_need(n.energy + step * 2)
     elif villager.activity == ActivityType.SOCIALIZING:
-        n.social = clamp_need(n.social + step * 2)
-        n.inspiration = clamp_need(n.inspiration + max(1, step // 2))
-        n.energy = clamp_need(n.energy - max(1, step // 3))
+        n.social = clamp_need(n.social + step * 3)
+        n.inspiration = clamp_need(n.inspiration + max(1, step))
+        n.energy = clamp_need(n.energy - (step // 4))
     elif villager.activity == ActivityType.REFLECTING:
-        n.inspiration = clamp_need(n.inspiration + step * 2)
-        n.energy = clamp_need(n.energy + max(1, step // 4))
+        n.inspiration = clamp_need(n.inspiration + step * 3)
+        n.energy = clamp_need(n.energy + max(1, step // 2))
     elif villager.activity == ActivityType.WORKING:
-        n.energy = clamp_need(n.energy - max(1, step // 2))
-        n.hunger = clamp_need(n.hunger - max(1, step // 2))
-        n.social = clamp_need(n.social - max(1, step // 3))
-    else:
-        n.energy = clamp_need(n.energy - max(1, step // 4))
+        n.energy = clamp_need(n.energy - max(1, step // 3))
         n.hunger = clamp_need(n.hunger - max(1, step // 3))
+        n.social = clamp_need(n.social - (step // 4))
+    else:
+        n.energy = clamp_need(n.energy - (step // 4))
+        n.hunger = clamp_need(n.hunger - (step // 4))
 
 
-def maybe_apply_need_detour(villager: VillagerState, cur_min: int) -> tuple[bool, str | None]:
+def maybe_apply_need_detour(
+    villager: VillagerState,
+    cur_min: int,
+    *,
+    total_minute: int | None = None,
+) -> tuple[bool, str | None]:
     """Trigger organic hunger/fatigue detours if a villager's needs dip critically low."""
     if villager.activity == ActivityType.SLEEPING or cur_min >= 1380:
         return False, None
@@ -297,7 +499,12 @@ def maybe_apply_need_detour(villager: VillagerState, cur_min: int) -> tuple[bool
     if current_block.is_adapted:
         return False, None
 
-    if villager.needs.hunger <= 20 and current_block.activity != ActivityType.EATING:
+    now_total = cur_min if total_minute is None else total_minute
+    if (
+        villager.needs.hunger <= 20
+        and current_block.activity != ActivityType.EATING
+        and (now_total - villager.last_hunger_detour_minute) >= HUNGER_DETOUR_COOLDOWN_MINS
+    ):
         target_zone = ZoneId.BAKERY if cur_min < 960 else ZoneId.INN
         mutation = ScheduleMutation(
             startMinute=cur_min,
@@ -307,10 +514,13 @@ def maybe_apply_need_detour(villager: VillagerState, cur_min: int) -> tuple[bool
             description=f"Stopping by {ZONE_BY_ID[target_zone].name} for a quick bite",
             reason="Low hunger — grabbing warm food",
         )
-        updated, applied = apply_same_day_schedule_mutation(villager.schedule, mutation, cur_min)
+        updated, applied = apply_same_day_schedule_mutation(
+            villager.schedule, mutation, cur_min, absorb_leading_sliver=True
+        )
         if applied:
             villager.schedule = updated
             villager.path = []
+            villager.last_hunger_detour_minute = now_total
             return True, mutation.reason
 
     if villager.needs.energy <= 15:
@@ -322,7 +532,9 @@ def maybe_apply_need_detour(villager: VillagerState, cur_min: int) -> tuple[bool
             description=f"Taking a restorative nap at {ZONE_BY_ID[villager.home_zone].name}",
             reason="Low energy — resting briefly",
         )
-        updated, applied = apply_same_day_schedule_mutation(villager.schedule, mutation, cur_min)
+        updated, applied = apply_same_day_schedule_mutation(
+            villager.schedule, mutation, cur_min, absorb_leading_sliver=True
+        )
         if applied:
             villager.schedule = updated
             villager.path = []
@@ -354,13 +566,13 @@ def compute_weather_transition(day: int, game_minute: int) -> WeatherState:
 
 
 def apply_weather_shelter(villager: VillagerState, weather: WeatherState, cur_min: int) -> bool:
-    """Reroute awake villagers sheltering indoors during RAIN or THUNDERSTORM."""
+    """Reroute awake villagers sheltering indoors during RAIN or THUNDERSTORM without leaving <15m slivers."""
     if weather.condition not in (WeatherType.RAIN, WeatherType.THUNDERSTORM):
         return False
     block = active_schedule_block(villager, cur_min)
     if block.activity == ActivityType.SLEEPING or block.zone_id not in OUTDOOR_ZONES:
         return False
-    if cur_min >= 1410:
+    if cur_min >= 1410 or (block.end_minute - cur_min) < 15:
         return False
     shelter_zone = ZoneId.INN if villager.home_zone in OUTDOOR_ZONES else villager.home_zone
     if block.zone_id == ZoneId.PARK and villager.id in ("mei-herbalist", "owen-librarian"):
@@ -373,7 +585,9 @@ def apply_weather_shelter(villager: VillagerState, weather: WeatherState, cur_mi
         description=f"Taking shelter from the {weather.condition.lower()} inside {ZONE_BY_ID[shelter_zone].name}",
         reason=f"Sheltering indoors from {weather.condition.lower()}",
     )
-    updated, applied = apply_same_day_schedule_mutation(villager.schedule, mutation, cur_min)
+    updated, applied = apply_same_day_schedule_mutation(
+        villager.schedule, mutation, cur_min, absorb_leading_sliver=True
+    )
     if applied:
         villager.schedule = updated
         villager.path = []
@@ -419,42 +633,62 @@ def build_chronicle_edition(
     active_events: list[WorldEvent],
     relationships: list[RelationshipEdge],
     bulletin_board: list[BulletinPost],
+    day_weather_counts: dict[WeatherType, int] | None = None,
+    villager_names: dict[str, str] | None = None,
 ) -> ChronicleEdition:
-    """Synthesize the deterministic morning edition of The Willowbrook Chronicle."""
+    """Synthesize the deterministic morning edition of The Willowbrook Chronicle (v2.1 polished)."""
     highlights: list[str] = []
     if active_events:
         top_evt = active_events[-1]
         highlights.append(f"Village Event: {top_evt.title} at {ZONE_BY_ID[top_evt.zone_id].name}.")
     if recent_dialogue:
         sample = recent_dialogue[-1]
-        highlights.append(f"Overheard: {sample.speaker_name} said \"{sample.text[:90]}\"")
+        highlights.append(f"Overheard: {friendly_entity_name(sample.speaker_name, villager_names)} said \"{sample.text[:90]}\"")
     if bulletin_board:
         latest_post = bulletin_board[-1]
-        highlights.append(f"Bulletin Notice: \"{latest_post.title}\" posted by {latest_post.author}.")
+        author_label = friendly_entity_name(latest_post.author, villager_names)
+        highlights.append(f"Bulletin Notice: \"{latest_post.title}\" posted by {author_label}.")
     strongest = sorted(relationships, key=lambda e: e.affinity, reverse=True)
     if strongest:
         top_rel = strongest[0]
+        src_name = friendly_entity_name(top_rel.source_id, villager_names)
+        dst_name = friendly_entity_name(top_rel.target_id, villager_names)
         highlights.append(
-            f"Warmest Bond: {top_rel.source_id} & {top_rel.target_id} ({top_rel.label}, affinity {top_rel.affinity})."
+            f"Warmest Bond: {src_name} & {dst_name} ({top_rel.label}, affinity {top_rel.affinity})."
         )
     if not highlights:
         highlights.append("A peaceful day unfolded across Willowbrook's eight quarters.")
+
+    # Select dominant/notable daytime weather instead of midnight snapshot weather
+    dominant_condition = weather.condition
+    if day_weather_counts:
+        notable_priority = (WeatherType.THUNDERSTORM, WeatherType.RAIN, WeatherType.FOG)
+        notable = [w for w in notable_priority if day_weather_counts.get(w, 0) >= 2]
+        if notable:
+            dominant_condition = notable[0]
+        else:
+            dominant_condition = max(day_weather_counts.items(), key=lambda kv: kv[1])[0]
+    dominant_temp, _ = WEATHER_DESCRIPTIONS[dominant_condition]
 
     headline = (
         f"Day {day} Edition: {active_events[-1].title} Lights Up Willowbrook"
         if active_events
         else f"Day {day} Edition: Fresh Bread, Quiet Paths & Village Chatter"
     )
+    dialogue_count = len(recent_dialogue)
+    notice_count = len(bulletin_board)
+    exchange_word = "exchange" if dialogue_count == 1 else "exchanges"
+    notice_word = "notice" if notice_count == 1 else "notices"
     summary = (
-        f"Yesterday brought {weather.condition.lower()} skies ({weather.temperature_c}C), "
-        f"{len(recent_dialogue)} recorded exchanges, and {len(bulletin_board)} active town notices."
+        f"Yesterday brought {dominant_condition.lower()} skies ({dominant_temp}C), "
+        f"{dialogue_count} recorded {exchange_word}, and {notice_count} active town {notice_word}."
     )
     return ChronicleEdition(
         day=day,
         headline=headline[:120],
         summary=summary[:500],
         highlights=highlights[:6],
-        weatherSummary=f"{weather.condition.title()} ({weather.temperature_c}C)",
+        weatherSummary=f"{dominant_condition.title()} ({dominant_temp}C)",
         createdAt=datetime.now(tz=UTC).isoformat(),
     )
 
@@ -477,6 +711,12 @@ def build_agent_affordances(snapshot: WorldSnapshot, nearby_villager_ids: list[s
             method="GET",
             endpoint="/api/v1/agent/observation",
             description="Fetch complete world state, avatar, weather, relationships, quests, bulletin, chronicle, and legal actions.",
+        ),
+        AgentAffordance(
+            action="history",
+            method="GET",
+            endpoint="/api/v1/agent/history",
+            description="Export structured dialogue, schedule adaptations, events, beliefs, and Chronicle history for analysis.",
         ),
         AgentAffordance(
             action="stream",

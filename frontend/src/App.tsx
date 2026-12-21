@@ -5,8 +5,11 @@ import { VillageScene } from './game/VillageScene';
 import {
   buildConversationThreads,
   canonicalThreadKey,
+  countUnreadTurns,
   filterConversationThreads,
   getReplyTargetForThread,
+  manhattanDistance,
+  searchConversationThreads,
 } from './state/conversationThreads';
 import {
   formatGameClock,
@@ -56,6 +59,10 @@ export function App() {
   const [activeTab, setActiveTab] = useState<SidebarTab>('chats');
   const [focusedThreadId, setFocusedThreadId] = useState<string | null>(null);
   const [participantFilter, setParticipantFilter] = useState<string>('all');
+  const [chatSearchQuery, setChatSearchQuery] = useState<string>('');
+  const [memoryPeekOpen, setMemoryPeekOpen] = useState<boolean>(false);
+  const [autoWalkOnChat, setAutoWalkOnChat] = useState<boolean>(true);
+  const [lastSeenTurnId, setLastSeenTurnId] = useState<string | null>(null);
   const [threadReplyTargetId, setThreadReplyTargetId] = useState<string | null>(null);
 
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
@@ -75,6 +82,7 @@ export function App() {
   const [eventTitle, setEventTitle] = useState('');
   const [eventDesc, setEventDesc] = useState('');
   const [eventZone, setEventZone] = useState<ZoneId>('town_square');
+  const [scheduleEventForMorning, setScheduleEventForMorning] = useState(false);
   const [fbKind, setFbKind] = useState<'BUG_REPORT' | 'FEATURE_SUGGESTION'>('FEATURE_SUGGESTION');
   const [fbSeverity, setFbSeverity] = useState<'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL'>('MEDIUM');
   const [fbTitle, setFbTitle] = useState('');
@@ -288,17 +296,36 @@ export function App() {
   }, []);
 
   const villagers = state.snapshot?.villagers ?? [];
+  const villagerNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const v of villagers) map.set(v.id, v.name);
+    map.set('player', 'You');
+    return map;
+  }, [villagers]);
+
   const allThreads = useMemo(
     () => buildConversationThreads(state.transcript, villagers),
     [state.transcript, villagers],
   );
-  const filteredThreads = useMemo(
-    () => filterConversationThreads(allThreads, participantFilter),
-    [allThreads, participantFilter],
-  );
+  const filteredThreads = useMemo(() => {
+    const byPerson = filterConversationThreads(allThreads, participantFilter);
+    return searchConversationThreads(byPerson, chatSearchQuery, villagerNameById);
+  }, [allThreads, participantFilter, chatSearchQuery, villagerNameById]);
   const focusedThread = useMemo(
     () => (focusedThreadId ? (allThreads.find((t) => t.threadId === focusedThreadId) ?? null) : null),
     [allThreads, focusedThreadId],
+  );
+
+  // Track unread dialogue turns while user is viewing another tab
+  useEffect(() => {
+    if (activeTab === 'chats' && state.transcript.length > 0) {
+      setLastSeenTurnId(state.transcript[state.transcript.length - 1].turnId);
+    }
+  }, [activeTab, state.transcript]);
+
+  const unreadChatCount = useMemo(
+    () => (activeTab === 'chats' ? 0 : countUnreadTurns(state.transcript, lastSeenTurnId)),
+    [activeTab, state.transcript, lastSeenTurnId],
   );
 
   // Support focusing a fresh You <-> Villager conversation even before the first message is sent
@@ -384,13 +411,6 @@ export function App() {
   const villagerById = useMemo(() => {
     const map = new Map<string, (typeof villagers)[number]>();
     for (const v of villagers) map.set(v.id, v);
-    return map;
-  }, [villagers]);
-
-  const villagerNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const v of villagers) map.set(v.id, v.name);
-    map.set('player', 'You');
     return map;
   }, [villagers]);
 
@@ -524,6 +544,12 @@ export function App() {
 
     setChatSending(true);
     setVillagerFeedback(vid, null);
+    // Physical avatar presence: optionally auto-walk ⭐ You toward the villager when chatting
+    const targetV = villagerById.get(vid);
+    const avatarPos = state.snapshot?.playerAvatar?.position;
+    if (autoWalkOnChat && targetV && avatarPos && manhattanDistance(avatarPos, targetV.position) > 3) {
+      void moveAvatar({ zoneId: targetV.currentZone });
+    }
     try {
       const res = await fetch(`/api/v1/villagers/${vid}/chat`, {
         method: 'POST',
@@ -628,25 +654,37 @@ export function App() {
     }
   }
 
-  async function submitWorldEvent(e: React.FormEvent): Promise<void> {
+  async function submitWorldEvent(e: React.FormEvent, forceMorning = false): Promise<void> {
     e.preventDefault();
     if (!eventTitle.trim() || !eventDesc.trim()) return;
+    const useMorning = forceMorning || scheduleEventForMorning;
+    const curMin = state.snapshot?.gameMinute ?? 360;
+    const payload: Record<string, unknown> = {
+      title: eventTitle.trim(),
+      description: eventDesc.trim(),
+      kind: 'DIRECTOR',
+      zoneId: eventZone,
+      durationMinutes: 90,
+    };
+    if (useMorning) {
+      payload.startMinute = 540;
+      payload.scheduledDay = curMin >= 540 ? 'next' : 'current';
+    }
     const res = await fetch('/api/v1/world/events', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title: eventTitle.trim(),
-        description: eventDesc.trim(),
-        kind: 'DIRECTOR',
-        zoneId: eventZone,
-        durationMinutes: 90,
-      }),
+      body: JSON.stringify(payload),
     });
     const body = await safeJson(res);
     if (res.ok) {
       setEventTitle('');
       setEventDesc('');
-      setActionToast(`✨ World Event launched: "${String(body.title)}"`);
+      setScheduleEventForMorning(false);
+      setActionToast(
+        useMorning
+          ? `🌅 Scheduled "${String(body.title)}" for 09:00 Morning (Day ${String(body.day ?? '')})`
+          : `✨ World Event launched: "${String(body.title)}"`,
+      );
     } else {
       setActionToast(String(body.detail ?? 'World Event blocked by policy'));
     }
@@ -692,7 +730,26 @@ export function App() {
   const weather = state.snapshot?.weather;
   const activeWorldEvent = state.snapshot?.activeEvents?.find((e) => e.active) ?? null;
   const playerInv = state.snapshot?.playerAvatar?.inventory ?? {};
+  const playerPos = state.snapshot?.playerAvatar?.position ?? null;
   const liveThreadCount = allThreads.filter((t) => t.isLive).length;
+  const sleepingVillagers = villagers.filter((v) => v.activity === 'SLEEPING');
+  const peekVillager = effectiveReplyVillager ?? selectedVillager;
+  const peekRelationship = useMemo(() => {
+    if (!peekVillager || !state.snapshot?.relationships) return null;
+    const otherId =
+      focusedParticipants && focusedParticipants[0] !== peekVillager.id
+        ? focusedParticipants[0]
+        : focusedParticipants && focusedParticipants[1] !== peekVillager.id
+          ? focusedParticipants[1]
+          : 'player';
+    return (
+      state.snapshot.relationships.find(
+        (r) =>
+          (r.sourceId === peekVillager.id && r.targetId === otherId) ||
+          (r.targetId === peekVillager.id && r.sourceId === otherId),
+      ) ?? null
+    );
+  }, [peekVillager, focusedParticipants, state.snapshot]);
 
   const connectionLabel =
     state.connectionStatus === 'AuthError'
@@ -883,7 +940,11 @@ export function App() {
               onClick={() => setActiveTab('chats')}
             >
               💬 Chats
-              {liveThreadCount > 0 ? (
+              {unreadChatCount > 0 ? (
+                <span className="tab-badge unread" title={`${unreadChatCount} new message(s)`}>
+                  +{unreadChatCount}
+                </span>
+              ) : liveThreadCount > 0 ? (
                 <span className="tab-badge live">{liveThreadCount}</span>
               ) : allThreads.length > 0 ? (
                 <span className="tab-badge">{allThreads.length}</span>
@@ -931,15 +992,25 @@ export function App() {
                       </strong>
                       {focusedThread?.isLive && <span className="live-badge">LIVE</span>}
                     </div>
+                    <button
+                      type="button"
+                      className={memoryPeekOpen ? 'btn-xs active' : 'btn-xs'}
+                      aria-expanded={memoryPeekOpen}
+                      onClick={() => setMemoryPeekOpen((prev) => !prev)}
+                      title="Inspect memories, beliefs, and relationship behind this conversation"
+                    >
+                      🧠 Why?
+                    </button>
                   </div>
 
-                  {/* Quick participant info strip */}
+                  {/* Quick participant info strip with proximity distance */}
                   <div className="thread-meta-bar">
                     {focusedParticipants
                       .filter((pid) => pid !== 'player')
                       .map((pid) => {
                         const v = villagerById.get(pid);
                         if (!v) return null;
+                        const dist = playerPos ? manhattanDistance(playerPos, v.position) : null;
                         return (
                           <button
                             key={pid}
@@ -954,10 +1025,78 @@ export function App() {
                           >
                             <strong>{v.name}</strong> • {v.mood} •{' '}
                             {zoneNameById.get(v.currentZone) ?? v.currentZone}
+                            {dist !== null && (
+                              <span className="dist-tag">
+                                {' '}
+                                • 📍 {dist <= 3 ? 'Nearby' : `${dist} tiles`}
+                              </span>
+                            )}
                           </button>
                         );
                       })}
                   </div>
+
+                  {/* Toggleable "Why Did They Say That?" Memory & Belief Peek Drawer */}
+                  {memoryPeekOpen && peekVillager && (
+                    <div className="memory-peek-drawer">
+                      <div className="row-between">
+                        <strong>🧠 Inside {peekVillager.name}&apos;s Mind</strong>
+                        {peekRelationship && (
+                          <span className="mood">
+                            {peekRelationship.label} (aff {peekRelationship.affinity} / trust{' '}
+                            {peekRelationship.trust})
+                          </span>
+                        )}
+                      </div>
+                      {(peekVillager.beliefs?.length ?? 0) > 0 && (
+                        <div className="peek-section">
+                          <span className="peek-label">Beliefs &amp; Rumors:</span>
+                          <ul>
+                            {peekVillager.beliefs!.slice(-3).map((b) => (
+                              <li key={b.beliefId}>
+                                <span
+                                  className={
+                                    b.debunked
+                                      ? 'belief-tag debunked'
+                                      : b.verified
+                                        ? 'belief-tag verified'
+                                        : 'belief-tag rumor'
+                                  }
+                                >
+                                  {b.debunked ? 'Debunked' : b.verified ? 'Verified' : 'Rumor'}
+                                </span>{' '}
+                                {b.claim}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {(peekVillager.coreMemories?.length ?? 0) > 0 && (
+                        <div className="peek-section">
+                          <span className="peek-label">Core Memories:</span>
+                          <ul>
+                            {peekVillager.coreMemories!.slice(0, 2).map((cm, idx) => (
+                              <li key={idx}>{cm}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      <div className="peek-section">
+                        <span className="peek-label">Recent Episodic Memories:</span>
+                        {memories.length === 0 ? (
+                          <p className="muted">No episodic memories recorded yet.</p>
+                        ) : (
+                          <ul>
+                            {memories.slice(0, 3).map((m) => (
+                              <li key={m.memoryId}>
+                                <span className="mem-meta">D{m.gameDay}</span> {m.summary}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Chronological Chat-App Bubbles */}
                   <div className="chat-thread-messages">
@@ -1028,6 +1167,16 @@ export function App() {
                           ))}
                         </div>
                       )}
+                      <div className="row-between composer-options">
+                        <label className="inline-toggle">
+                          <input
+                            type="checkbox"
+                            checked={autoWalkOnChat}
+                            onChange={(e) => setAutoWalkOnChat(e.target.checked)}
+                          />
+                          <span>Walk ⭐ You over when chatting</span>
+                        </label>
+                      </div>
                       <form
                         className="chat-form"
                         onSubmit={(e) => void sendChat(e, effectiveReplyVillager.id)}
@@ -1068,7 +1217,25 @@ export function App() {
               ) : (
                 <div className="thread-inbox-view">
                   <div className="inbox-section">
-                    <h3>Filter Conversations by Person</h3>
+                    <h3>Search &amp; Filter Conversations</h3>
+                    <div className="chat-search-row">
+                      <input
+                        type="search"
+                        aria-label="Search conversations"
+                        placeholder="Search chats by keyword or name (e.g. Mei, rain, rumor)..."
+                        value={chatSearchQuery}
+                        onChange={(e) => setChatSearchQuery(e.target.value)}
+                      />
+                      {chatSearchQuery && (
+                        <button
+                          type="button"
+                          className="btn-xs"
+                          onClick={() => setChatSearchQuery('')}
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
                     <div className="filter-pills">
                       <button
                         type="button"
@@ -1292,6 +1459,33 @@ export function App() {
                     </div>
                   )}
 
+                  {(selectedVillager.beliefs?.length ?? 0) > 0 && (
+                    <div className="schedule-strip">
+                      <h3>Beliefs &amp; Fact-Checked Rumors</h3>
+                      <ul>
+                        {selectedVillager.beliefs!.slice(-5).map((b) => (
+                          <li key={b.beliefId} className="sched-item">
+                            <span
+                              className={
+                                b.debunked
+                                  ? 'belief-tag debunked'
+                                  : b.verified
+                                    ? 'belief-tag verified'
+                                    : 'belief-tag rumor'
+                              }
+                            >
+                              {b.debunked ? 'Debunked' : b.verified ? 'Verified' : 'Rumor'}
+                            </span>{' '}
+                            {b.claim}{' '}
+                            <span className="muted">
+                              (src: {villagerNameById.get(b.source) ?? b.source})
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
                   {selectedVillager.schedule.length > 0 && (
                     <div className="schedule-strip">
                       <h3>Daily Schedule</h3>
@@ -1390,6 +1584,13 @@ export function App() {
               </div>
 
               <h3 className="section-gap">Director: Weather &amp; World Events</h3>
+              {sleepingVillagers.length > 0 && (
+                <div className="sleep-warning-banner" role="note">
+                  🌙 <strong>{sleepingVillagers.length}/{villagers.length}</strong> villager(s) are
+                  currently sleeping — launching an event immediately will not wake them. Use{' '}
+                  <strong>Schedule 09:00 Morning</strong> to gather everyone when they wake!
+                </div>
+              )}
               <div className="inv-chips">
                 {(['SUNNY', 'BREEZY', 'RAIN', 'THUNDERSTORM', 'FOG'] as WeatherType[]).map((w) => (
                   <button
@@ -1423,7 +1624,15 @@ export function App() {
                     ))}
                   </select>
                   <button className="btn primary" type="submit">
-                    ✨ Launch Event
+                    ✨ Launch Now
+                  </button>
+                  <button
+                    className="btn"
+                    type="button"
+                    title="Schedule this event to start automatically at 09:00 AM"
+                    onClick={(e) => void submitWorldEvent(e, true)}
+                  >
+                    🌅 09:00 Morning
                   </button>
                 </div>
               </form>
@@ -1498,6 +1707,9 @@ export function App() {
                 </a>
                 <a className="btn-link" href="/api/v1/agent/observation" target="_blank" rel="noreferrer">
                   Live Observation JSON
+                </a>
+                <a className="btn-link" href="/api/v1/agent/history" target="_blank" rel="noreferrer">
+                  Telemetry History JSON
                 </a>
                 <a className="btn-link" href="/api/v1/docs/agent-api" target="_blank" rel="noreferrer">
                   Agent Playbook (.md)

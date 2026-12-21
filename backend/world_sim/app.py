@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +27,7 @@ from world_sim.models import (
     AgentActionResult,
     AgentFeedbackItem,
     AgentFeedbackRequest,
+    AgentHistoryPayload,
     AgentObservation,
     BulletinPost,
     BulletinPostRequest,
@@ -46,13 +48,16 @@ from world_sim.repository import FirestoreWorldRepository, SqliteWorldRepository
 from world_sim.security import (
     IdempotencyStore,
     SlidingWindowRateLimiter,
+    assert_director_authorized,
     authenticate_headers,
     is_local_dev_allowed,
     resolve_authenticated_caller,
+    validate_sandbox_world_id,
 )
 
 logger = logging.getLogger("world_sim.app")
 MAX_WS_MESSAGE_BYTES = 4096
+MAX_SANDBOX_WORLDS = 5
 
 
 class WebSocketHub:
@@ -135,12 +140,34 @@ def create_app(
         repository=_build_default_repository(),
         cognitive_client=VillageCognitiveClient(),
     )
+    sandbox_worlds: OrderedDict[str, VillageSimulation] = OrderedDict()
     ws_hub = WebSocketHub()
     sse_hub = SseHub()
     rate_limiter = SlidingWindowRateLimiter(max_requests=10, window_sec=60.0)
     idempotency = IdempotencyStore(ttl_sec=300.0)
 
-    async def _broadcast_event(payload: dict[str, Any]) -> None:
+    def _resolve_sim(request: Request) -> VillageSimulation:
+        raw_wid = request.query_params.get("world_id") or request.headers.get("x-world-id")
+        slug = validate_sandbox_world_id(raw_wid)
+        if slug is None or slug == sim.world_id:
+            return sim
+        existing = sandbox_worlds.get(slug)
+        if existing is not None:
+            sandbox_worlds.move_to_end(slug)
+            return existing
+        while len(sandbox_worlds) >= MAX_SANDBOX_WORLDS:
+            sandbox_worlds.popitem(last=False)
+        created = VillageSimulation(
+            repository=SqliteWorldRepository(":memory:"),
+            cognitive_client=sim.cognitive,
+            world_id=slug,
+        )
+        sandbox_worlds[slug] = created
+        return created
+
+    async def _broadcast_event(payload: dict[str, Any], target_sim: VillageSimulation | None = None) -> None:
+        if target_sim is not None and target_sim is not sim:
+            return
         sse_hub.publish(payload)
         await ws_hub.broadcast_json(payload)
 
@@ -257,35 +284,50 @@ def create_app(
         return sim.vmap.model_dump(mode="json", by_alias=True)
 
     @app.get("/api/v1/world/state", tags=["World"])
-    async def get_world_state(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
-        return sim.get_snapshot().model_dump(mode="json", by_alias=True)
+    async def get_world_state(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        target = _resolve_sim(request)
+        return target.get_snapshot().model_dump(mode="json", by_alias=True)
 
     @app.get("/api/v1/world/items", tags=["World"])
     async def get_world_items(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
         return {"items": [item.model_dump(mode="json", by_alias=True) for item in ITEM_CATALOG]}
 
     @app.get("/api/v1/world/relationships", tags=["World"])
-    async def get_world_relationships(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
-        snap = sim.get_snapshot()
+    async def get_world_relationships(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        snap = _resolve_sim(request).get_snapshot()
         return {"relationships": [r.model_dump(mode="json", by_alias=True) for r in snap.relationships]}
 
     @app.get("/api/v1/world/chronicle", tags=["World"])
-    async def get_world_chronicle(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
-        snap = sim.get_snapshot()
+    async def get_world_chronicle(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        snap = _resolve_sim(request).get_snapshot()
         return {"editions": [c.model_dump(mode="json", by_alias=True) for c in snap.chronicle]}
 
     @app.get("/api/v1/world/bulletin", tags=["World"])
-    async def get_world_bulletin(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
-        snap = sim.get_snapshot()
+    async def get_world_bulletin(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        snap = _resolve_sim(request).get_snapshot()
         return {"posts": [p.model_dump(mode="json", by_alias=True) for p in snap.bulletin_board]}
 
     @app.post("/api/v1/world/bulletin", response_model=BulletinPost, tags=["World"])
     async def post_world_bulletin(
+        request: Request,
         body: BulletinPostRequest,
         caller: str = Depends(resolve_authenticated_caller),
     ) -> JSONResponse:
+        target = _resolve_sim(request)
         try:
-            post = await sim.post_bulletin_async(
+            post = await target.post_bulletin_async(
                 title=body.title,
                 body=body.body,
                 zone_id=body.zone_id,
@@ -297,16 +339,19 @@ def create_app(
                 content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
             )
         payload = post.model_dump(mode="json", by_alias=True)
-        await _broadcast_event({"type": "bulletin_post", "post": payload})
+        await _broadcast_event({"type": "bulletin_post", "post": payload}, target_sim=target)
         return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
 
     @app.post("/api/v1/world/events", response_model=WorldEvent, tags=["Director"])
     async def inject_world_event(
+        request: Request,
         body: WorldEventRequest,
         caller: str = Depends(resolve_authenticated_caller),
     ) -> JSONResponse:
+        assert_director_authorized(caller)
+        target = _resolve_sim(request)
         try:
-            evt = await sim.inject_world_event_async(
+            evt = await target.inject_world_event_async(
                 title=body.title,
                 description=body.description,
                 kind=body.kind,
@@ -314,6 +359,8 @@ def create_app(
                 duration_minutes=body.duration_minutes,
                 weather_override=body.weather_override,
                 caller_email=caller,
+                start_minute=body.start_minute,
+                scheduled_day=body.scheduled_day,
             )
         except GuardrailBlockedError as exc:
             return JSONResponse(
@@ -321,22 +368,28 @@ def create_app(
                 content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
             )
         payload = evt.model_dump(mode="json", by_alias=True)
-        await _broadcast_event({"type": "world_event", "event": payload})
+        await _broadcast_event({"type": "world_event", "event": payload}, target_sim=target)
         return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
 
     @app.post("/api/v1/world/weather", response_model=WeatherState, tags=["Director"])
     async def set_world_weather(
+        request: Request,
         body: WeatherUpdateRequest,
-        _caller: str = Depends(resolve_authenticated_caller),
+        caller: str = Depends(resolve_authenticated_caller),
     ) -> JSONResponse:
-        weather = await sim.set_weather_async(condition=body.condition, description=body.description)
+        assert_director_authorized(caller)
+        target = _resolve_sim(request)
+        weather = await target.set_weather_async(condition=body.condition, description=body.description)
         payload = weather.model_dump(mode="json", by_alias=True)
-        await _broadcast_event({"type": "weather_change", "weather": payload})
+        await _broadcast_event({"type": "weather_change", "weather": payload}, target_sim=target)
         return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
 
     @app.get("/api/v1/world/quests", tags=["Quests"])
-    async def list_quests(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
-        snap = sim.get_snapshot()
+    async def list_quests(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        snap = _resolve_sim(request).get_snapshot()
         return {
             "quests": [q.model_dump(mode="json", by_alias=True) for q in snap.quests],
             "playerInventory": dict(snap.player_avatar.inventory),
@@ -344,11 +397,13 @@ def create_app(
 
     @app.post("/api/v1/world/quests/{quest_id}/accept", tags=["Quests"])
     async def accept_quest(
+        request: Request,
         quest_id: str,
         _caller: str = Depends(resolve_authenticated_caller),
     ) -> dict[str, Any]:
+        target = _resolve_sim(request)
         try:
-            quest = await sim.accept_quest_async(quest_id)
+            quest = await target.accept_quest_async(quest_id)
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
@@ -357,11 +412,13 @@ def create_app(
 
     @app.post("/api/v1/world/quests/{quest_id}/complete", tags=["Quests"])
     async def complete_quest(
+        request: Request,
         quest_id: str,
         _caller: str = Depends(resolve_authenticated_caller),
     ) -> dict[str, Any]:
+        target = _resolve_sim(request)
         try:
-            return await sim.complete_quest_async(quest_id)
+            return await target.complete_quest_async(quest_id)
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
@@ -369,11 +426,13 @@ def create_app(
 
     @app.post("/api/v1/player/move", response_model=PlayerAvatarState, tags=["Player"])
     async def move_player_avatar(
+        request: Request,
         body: PlayerMoveRequest,
         _caller: str = Depends(resolve_authenticated_caller),
     ) -> dict[str, Any]:
+        target = _resolve_sim(request)
         try:
-            avatar = await sim.move_player_avatar_async(
+            avatar = await target.move_player_avatar_async(
                 x=body.x,
                 y=body.y,
                 zone_id=body.zone_id,
@@ -385,21 +444,25 @@ def create_app(
 
     @app.post("/api/v1/player/ring-bell", tags=["Player"])
     async def ring_town_bell(
+        request: Request,
         caller: str = Depends(resolve_authenticated_caller),
     ) -> dict[str, Any]:
-        res = await sim.ring_town_bell_async(caller_email=caller)
-        await _broadcast_event({"type": "town_bell", "detail": res})
+        target = _resolve_sim(request)
+        res = await target.ring_town_bell_async(caller_email=caller)
+        await _broadcast_event({"type": "town_bell", "detail": res}, target_sim=target)
         return res
 
     @app.get("/api/v1/villagers/{villager_id}/memories", tags=["Villagers"])
     async def get_villager_memories(
+        request: Request,
         villager_id: str,
         limit: int = 10,
         _caller: str = Depends(resolve_authenticated_caller),
     ) -> dict[str, Any]:
-        if villager_id not in sim.villagers:
+        target = _resolve_sim(request)
+        if villager_id not in target.villagers:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Villager not found")
-        memories = await sim.list_memories_cached(villager_id, limit=limit)
+        memories = await target.list_memories_cached(villager_id, limit=limit)
         return {
             "villagerId": villager_id,
             "memories": [m.model_dump(mode="json", by_alias=True) for m in memories],
@@ -407,12 +470,14 @@ def create_app(
 
     @app.post("/api/v1/villagers/{villager_id}/gift", response_model=GiftResponse, tags=["Villagers"])
     async def gift_villager(
+        request: Request,
         villager_id: str,
         body: GiftRequest,
         caller: str = Depends(resolve_authenticated_caller),
     ) -> JSONResponse:
+        target = _resolve_sim(request)
         try:
-            resp = await sim.give_gift_async(
+            resp = await target.give_gift_async(
                 villager_id=villager_id,
                 item_id=body.item_id,
                 note=body.note,
@@ -431,31 +496,37 @@ def create_app(
 
     @app.post("/api/v1/world/control", tags=["World"])
     async def control_world(
+        request: Request,
         body: ControlRequest,
         caller: str = Depends(resolve_authenticated_caller),
         x_idempotency_key: str | None = Header(default=None),
     ) -> JSONResponse:
-        composite = f"{caller}:control:{x_idempotency_key}" if x_idempotency_key else None
+        assert_director_authorized(caller)
+        target = _resolve_sim(request)
+        composite = f"{caller}:{target.world_id}:control:{x_idempotency_key}" if x_idempotency_key else None
         if composite:
             async with idempotency.lock_for(composite):
                 cached = idempotency.get(composite)
                 if cached:
                     return JSONResponse(status_code=cached.status_code, content=cached.payload)
-                snap = (await sim.set_speed_async(body.speed)).model_dump(mode="json", by_alias=True)
-                await _broadcast_event({"type": "world_tick", "snapshot": snap})
+                snap = (await target.set_speed_async(body.speed)).model_dump(mode="json", by_alias=True)
+                await _broadcast_event({"type": "world_tick", "snapshot": snap}, target_sim=target)
                 idempotency.put(composite, status.HTTP_200_OK, snap)
                 return JSONResponse(status_code=status.HTTP_200_OK, content=snap)
 
-        snap = (await sim.set_speed_async(body.speed)).model_dump(mode="json", by_alias=True)
-        await _broadcast_event({"type": "world_tick", "snapshot": snap})
+        snap = (await target.set_speed_async(body.speed)).model_dump(mode="json", by_alias=True)
+        await _broadcast_event({"type": "world_tick", "snapshot": snap}, target_sim=target)
         return JSONResponse(status_code=status.HTTP_200_OK, content=snap)
 
     @app.post("/api/v1/world/reset", tags=["World"])
     async def reset_world(
+        request: Request,
         body: ResetRequest,
         caller: str = Depends(resolve_authenticated_caller),
         x_idempotency_key: str | None = Header(default=None),
     ) -> JSONResponse:
+        assert_director_authorized(caller)
+        target = _resolve_sim(request)
         if not body.confirm:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -464,7 +535,7 @@ def create_app(
 
         async def _execute_reset() -> JSONResponse:
             try:
-                snap = (await sim.reset_world_async()).model_dump(mode="json", by_alias=True)
+                snap = (await target.reset_world_async()).model_dump(mode="json", by_alias=True)
             except TimeoutError:
                 logger.warning("World reset timed out against repository")
                 return JSONResponse(
@@ -475,10 +546,10 @@ def create_app(
                         "detail": "World reset timed out while clearing storage; please retry in a moment.",
                     },
                 )
-            await _broadcast_event({"type": "world_snapshot", "snapshot": snap})
+            await _broadcast_event({"type": "world_snapshot", "snapshot": snap}, target_sim=target)
             return JSONResponse(status_code=status.HTTP_200_OK, content=snap)
 
-        composite = f"{caller}:reset:{x_idempotency_key}" if x_idempotency_key else None
+        composite = f"{caller}:{target.world_id}:reset:{x_idempotency_key}" if x_idempotency_key else None
         if composite:
             async with idempotency.lock_for(composite):
                 cached = idempotency.get(composite)
@@ -493,12 +564,14 @@ def create_app(
 
     @app.post("/api/v1/villagers/{villager_id}/chat", response_model=PlayerChatResponse, tags=["Villagers"])
     async def chat_with_villager(
+        request: Request,
         villager_id: str,
         body: PlayerChatRequest,
         caller: str = Depends(resolve_authenticated_caller),
         x_idempotency_key: str | None = Header(default=None),
     ) -> JSONResponse:
-        if villager_id not in sim.villagers:
+        target = _resolve_sim(request)
+        if villager_id not in target.villagers:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Villager not found")
 
         async def _execute_chat() -> JSONResponse:
@@ -508,7 +581,7 @@ def create_app(
                     detail="Player chat rate limit exceeded (max 10 messages per minute)",
                 )
             try:
-                resp = await sim.handle_player_chat(
+                resp = await target.handle_player_chat(
                     villager_id=villager_id,
                     message=body.message,
                     caller_email=caller,
@@ -522,15 +595,16 @@ def create_app(
                 await _broadcast_event(
                     {
                         "type": "world_tick",
-                        "snapshot": sim.get_snapshot().model_dump(mode="json", by_alias=True),
-                    }
+                        "snapshot": target.get_snapshot().model_dump(mode="json", by_alias=True),
+                    },
+                    target_sim=target,
                 )
                 return JSONResponse(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     content={
                         "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
                         "as_of_timestamp": datetime.now(tz=UTC).isoformat(),
-                        "detail": sim.cognitive.last_error
+                        "detail": target.cognitive.last_error
                         or "Cognitive engine temporarily unavailable; villager daily routines remain active.",
                     },
                 )
@@ -540,12 +614,13 @@ def create_app(
                 {
                     "type": "dialogue_turn",
                     "turns": [payload["turn"], payload["reply"]],
-                    "snapshot": sim.get_snapshot().model_dump(mode="json", by_alias=True),
-                }
+                    "snapshot": target.get_snapshot().model_dump(mode="json", by_alias=True),
+                },
+                target_sim=target,
             )
             return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
 
-        composite = f"{caller}:chat:{villager_id}:{x_idempotency_key}" if x_idempotency_key else None
+        composite = f"{caller}:{target.world_id}:chat:{villager_id}:{x_idempotency_key}" if x_idempotency_key else None
         if composite:
             async with idempotency.lock_for(composite):
                 cached = idempotency.get(composite)
@@ -559,12 +634,22 @@ def create_app(
         return await _execute_chat()
 
     # =========================================================================
-    # External AI Agent Playable, Testing & Feedback API (v2.0 UI-as-API)
+    # External AI Agent Playable, Testing & Feedback API (v2.0–v2.1 UI-as-API)
     # =========================================================================
 
     @app.get("/api/v1/agent/observation", response_model=AgentObservation, tags=["Agent API"])
-    async def get_agent_observation(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
-        return sim.get_agent_observation().model_dump(mode="json", by_alias=True)
+    async def get_agent_observation(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        return _resolve_sim(request).get_agent_observation().model_dump(mode="json", by_alias=True)
+
+    @app.get("/api/v1/agent/history", response_model=AgentHistoryPayload, tags=["Agent API"])
+    async def get_agent_history(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        return _resolve_sim(request).get_agent_history().model_dump(mode="json", by_alias=True)
 
     @app.get("/api/v1/agent/feedback", tags=["Agent API"])
     async def list_agent_feedback(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
@@ -589,55 +674,59 @@ def create_app(
 
     @app.post("/api/v1/agent/act", response_model=AgentActionResult, tags=["Agent API"])
     async def execute_agent_action(
+        request: Request,
         body: AgentActionRequest,
         caller: str = Depends(resolve_authenticated_caller),
     ) -> JSONResponse:
         """Unified headless UI-as-API action endpoint for external AI agents playing & testing Willowbrook."""
+        target = _resolve_sim(request)
         p = body.params
         action = body.action
+        if action in ("control", "reset", "inject_event", "set_weather"):
+            assert_director_authorized(caller)
         data: dict[str, Any] = {}
         try:
             if action == "control":
                 req = ControlRequest.model_validate(p)
-                snap = await sim.set_speed_async(req.speed)
+                snap = await target.set_speed_async(req.speed)
                 data = {"speed": snap.speed}
                 summary = f"Set simulation speed to {snap.speed}x"
             elif action == "move":
                 mreq = PlayerMoveRequest.model_validate(p)
-                av = await sim.move_player_avatar_async(
+                av = await target.move_player_avatar_async(
                     x=mreq.x, y=mreq.y, zone_id=mreq.zone_id, direction=mreq.direction
                 )
                 data = av.model_dump(mode="json", by_alias=True)
                 summary = f"Moved avatar to ({av.position.x}, {av.position.y}) in {av.current_zone.value}"
             elif action == "ring_bell":
-                data = await sim.ring_town_bell_async(caller_email=caller)
+                data = await target.ring_town_bell_async(caller_email=caller)
                 summary = f"Rang Town Square bell; summoned {data['gatheredCount']} villager(s)"
             elif action == "chat":
                 vid = str(p.get("villagerId") or p.get("villager_id") or "")
                 creq = PlayerChatRequest(message=str(p.get("message", "")))
-                if vid not in sim.villagers:
+                if vid not in target.villagers:
                     raise KeyError(f"Unknown villager_id: {vid}")
-                chat_resp = await sim.handle_player_chat(vid, creq.message, caller_email=caller)
+                chat_resp = await target.handle_player_chat(vid, creq.message, caller_email=caller)
                 data = chat_resp.model_dump(mode="json", by_alias=True)
                 summary = f"Chatted with {vid}"
             elif action == "gift":
                 vid = str(p.get("villagerId") or p.get("villager_id") or "")
                 greq = GiftRequest.model_validate(p)
-                gresp = await sim.give_gift_async(
+                gresp = await target.give_gift_async(
                     villager_id=vid, item_id=greq.item_id, note=greq.note, caller_email=caller
                 )
                 data = gresp.model_dump(mode="json", by_alias=True)
                 summary = f"Gifted {greq.item_id} to {vid} (affinity={gresp.affinity})"
             elif action == "post_bulletin":
                 breq = BulletinPostRequest.model_validate(p)
-                post = await sim.post_bulletin_async(
+                post = await target.post_bulletin_async(
                     title=breq.title, body=breq.body, zone_id=breq.zone_id, caller_email=caller
                 )
                 data = post.model_dump(mode="json", by_alias=True)
                 summary = f"Posted bulletin '{post.title}'"
             elif action == "inject_event":
                 ereq = WorldEventRequest.model_validate(p)
-                evt = await sim.inject_world_event_async(
+                evt = await target.inject_world_event_async(
                     title=ereq.title,
                     description=ereq.description,
                     kind=ereq.kind,
@@ -645,22 +734,24 @@ def create_app(
                     duration_minutes=ereq.duration_minutes,
                     weather_override=ereq.weather_override,
                     caller_email=caller,
+                    start_minute=ereq.start_minute,
+                    scheduled_day=ereq.scheduled_day,
                 )
                 data = evt.model_dump(mode="json", by_alias=True)
                 summary = f"Injected world event '{evt.title}'"
             elif action == "set_weather":
                 wreq = WeatherUpdateRequest.model_validate(p)
-                w = await sim.set_weather_async(condition=wreq.condition, description=wreq.description)
+                w = await target.set_weather_async(condition=wreq.condition, description=wreq.description)
                 data = w.model_dump(mode="json", by_alias=True)
                 summary = f"Weather set to {w.condition.value}"
             elif action == "accept_quest":
                 qid = str(p.get("questId") or p.get("quest_id") or "")
-                q = await sim.accept_quest_async(qid)
+                q = await target.accept_quest_async(qid)
                 data = q.model_dump(mode="json", by_alias=True)
                 summary = f"Accepted quest '{q.title}'"
             elif action == "complete_quest":
                 qid = str(p.get("questId") or p.get("quest_id") or "")
-                data = await sim.complete_quest_async(qid)
+                data = await target.complete_quest_async(qid)
                 summary = f"Completed quest '{qid}'"
             elif action == "submit_feedback":
                 freq = AgentFeedbackRequest.model_validate(p)
@@ -669,14 +760,14 @@ def create_app(
                 summary = f"Filed {fb.kind}: {fb.title}"
             elif action == "step_ticks":
                 ticks = max(1, min(60, int(p.get("ticks", 5))))
-                pairs, snap = await sim.step_async(ticks=ticks)
+                pairs, snap = await target.step_async(ticks=ticks)
                 data = {"ticksAdvanced": ticks, "day": snap.day, "gameMinute": snap.game_minute, "pairs": pairs}
                 summary = f"Advanced simulation by {ticks} tick(s) to Day {snap.day} {snap.game_minute}m"
             elif action == "reset":
                 rreq = ResetRequest.model_validate(p)
                 if not rreq.confirm:
                     raise ValueError("Explicit confirm=true required to reset village")
-                snap = await sim.reset_world_async()
+                snap = await target.reset_world_async()
                 data = {"day": snap.day, "gameMinute": snap.game_minute}
                 summary = "Reset Willowbrook to Day 1 06:00"
             else:
@@ -692,7 +783,7 @@ def create_app(
                 content={
                     "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
                     "as_of_timestamp": datetime.now(tz=UTC).isoformat(),
-                    "detail": sim.cognitive.last_error or "Cognitive engine temporarily unavailable",
+                    "detail": target.cognitive.last_error or "Cognitive engine temporarily unavailable",
                 },
             )
         except KeyError as exc:
@@ -700,7 +791,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-        obs = sim.get_agent_observation()
+        obs = target.get_agent_observation()
         result = AgentActionResult(ok=True, action=action, summary=summary, data=data, observation=obs)
         return JSONResponse(status_code=status.HTTP_200_OK, content=result.model_dump(mode="json", by_alias=True))
 

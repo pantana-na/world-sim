@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import threading
 import time
 from collections import OrderedDict, deque
@@ -21,6 +22,7 @@ IAP_CERTS_JWK_URL = "https://www.gstatic.com/iap/verify/public_key-jwk"
 IAP_EXPECTED_ISSUER = "https://cloud.google.com/iap"
 IAP_JWK_CACHE_TTL_SEC = 3600.0
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+_WORLD_ID_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 
 
 class _CachedJwkTransport(google_transport.Request):
@@ -138,6 +140,42 @@ def resolve_authenticated_caller(request: Request) -> str:
     """FastAPI dependency enforcing Pattern 1B Direct Cloud Run IAP (`WAF-02`)."""
     client_host = request.client.host if request.client else None
     return authenticate_headers(request.headers, client_host=client_host)
+
+
+def assert_director_authorized(caller_email: str) -> None:
+    """Optional multi-player RBAC guard on Director endpoints (`DIRECTOR_ALLOWED_EMAILS`)."""
+    raw = os.getenv("DIRECTOR_ALLOWED_EMAILS", "").strip()
+    if not raw:
+        return
+    allowed = {entry.strip().lower() for entry in raw.split(",") if entry.strip()}
+    if not allowed:
+        return
+    if caller_email.strip().lower() not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Director controls are restricted to authorized accounts (DIRECTOR_ALLOWED_EMAILS).",
+        )
+
+
+def validate_sandbox_world_id(raw_world_id: str | None) -> str | None:
+    """Validate optional `?world_id=` / `X-World-Id` sandbox slug strictly (`SAIF-DMS`)."""
+    if raw_world_id is None:
+        return None
+    cleaned = raw_world_id.strip().lower()
+    if not cleaned or cleaned == "willowbrook-v1" or cleaned == "default":
+        return None
+    if not _WORLD_ID_SLUG_RE.match(cleaned):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid world_id slug (must match ^[a-z0-9][a-z0-9_-]{1,31}$).",
+        )
+    env_name = os.getenv("ENV", "").strip().lower()
+    if env_name == "prod":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Isolated sandbox worlds are disabled in production.",
+        )
+    return cleaned
 
 
 class SlidingWindowRateLimiter:

@@ -24,26 +24,37 @@ from world_sim.living_world import (
     apply_weather_shelter,
     build_agent_affordances,
     build_chronicle_edition,
+    canonical_pair,
     compute_weather_transition,
     create_initial_bulletin,
     create_initial_player_avatar,
     create_initial_quests,
     create_initial_relationships,
     create_scheduled_festival_event,
+    extract_overused_topics,
+    friendly_entity_name,
     maybe_apply_need_detour,
+    maybe_trade_between_villagers,
     new_id,
+    pick_freshness_hook,
+    produce_villager_work_item,
     seed_villager_inventories,
     tick_villager_needs,
+    upsert_villager_belief,
 )
 from world_sim.models import (
+    MAX_DIALOGUE_TURNS,
     ActivityType,
     AgentFeedbackItem,
     AgentFeedbackRequest,
+    AgentHistoryPayload,
     AgentObservation,
+    BeliefUpdate,
     BulletinPost,
     ChronicleEdition,
     CognitiveStatus,
     DialogueTurn,
+    EventProposal,
     GiftResponse,
     MemoryEntry,
     PlayerAvatarState,
@@ -56,6 +67,7 @@ from world_sim.models import (
     VillagerState,
     WeatherState,
     WeatherType,
+    WorldContextBrief,
     WorldEvent,
     WorldSnapshot,
     ZoneId,
@@ -109,6 +121,8 @@ class VillageSimulation:
         self._villager_active_day: dict[str, int] = {}
         self._memory_cache: dict[str, list[MemoryEntry]] = {}
         self._pending_replan_day: int | None = None
+        self._day_weather_counts: dict[WeatherType, int] = {}
+        self._villager_events_by_day: dict[int, int] = {}
         self.on_snapshot_updated: Callable[[WorldSnapshot], Awaitable[None]] | None = None
 
         loaded = self.repo.load_snapshot(self.world_id)
@@ -167,9 +181,151 @@ class VillageSimulation:
         except Exception:
             logger.debug("Feedback repository load skipped")
         self._last_planned_day = self.day
+        self._day_weather_counts[self.weather.condition] = 1
 
     def _total_minutes(self) -> int:
         return (self.day - 1) * 1440 + self.game_minute
+
+    def _find_relationship_edge(self, a: str, b: str) -> RelationshipEdge | None:
+        if a == b:
+            return None
+        s, t = canonical_pair(a, b)
+        for edge in self.relationships:
+            if edge.source_id == s and edge.target_id == t:
+                return edge
+        return None
+
+    def _build_world_context_locked(
+        self,
+        villager: VillagerState,
+        counterpart_id: str | None = None,
+    ) -> WorldContextBrief:
+        """Assemble live weather, events, gossip, beliefs, relationship & anti-repetition cues."""
+        villager_names = {v.id: v.name for v in self.villagers.values()}
+        active_evts = [
+            f"{e.title} ({ZONE_BY_ID[e.zone_id].name}): {e.description}"
+            for e in self.active_events
+            if e.active or (e.day == self.day and e.end_minute > self.game_minute)
+        ][-3:]
+        bulletins = [f"'{p.title}' — {p.body[:80]}" for p in self.bulletin_board[-3:]]
+        rel_summary: str | None = None
+        if counterpart_id and counterpart_id != villager.id:
+            edge = self._find_relationship_edge(villager.id, counterpart_id)
+            other_name = friendly_entity_name(counterpart_id, villager_names)
+            if edge is not None:
+                rel_summary = f"{other_name}: {edge.label} (affinity={edge.affinity}, trust={edge.trust})"
+            else:
+                rel_summary = f"{other_name}: Acquaintance (affinity=15, trust=30)"
+        n = villager.needs
+        needs_summary = f"energy={n.energy}/100, hunger={n.hunger}/100, social={n.social}/100, inspiration={n.inspiration}/100"
+        inv_parts = [
+            f"{qty} {ITEM_BY_ID[iid].name}" if iid in ITEM_BY_ID else f"{qty} {iid}"
+            for iid, qty in villager.inventory.items()
+            if qty > 0
+        ]
+        inv_summary = ", ".join(inv_parts[:4]) if inv_parts else None
+        belief_lines = [
+            f"[{('debunked' if b.debunked else ('verified' if b.verified else 'unverified'))}, "
+            f"conf={b.confidence:.1f}, from {friendly_entity_name(b.source, villager_names)}] {b.claim}"
+            for b in villager.beliefs[-4:]
+        ]
+        recent_own_lines = [
+            t.text for t in self._recent_dialogue if t.speaker_id == villager.id
+        ][-8:]
+        avoid_topics = extract_overused_topics(recent_own_lines, limit=5)
+        freshness_hook = pick_freshness_hook(
+            villager=villager,
+            weather=self.weather,
+            active_events=self.active_events,
+            bulletin_board=self.bulletin_board,
+            quests=self.quests,
+            turn_seed=len(self._recent_dialogue) + self.day + self.game_minute,
+        )
+        return WorldContextBrief(
+            weatherCondition=self.weather.condition.value,
+            weatherDescription=self.weather.description,
+            activeEvents=active_evts,
+            knownGossip=list(villager.known_gossip[-4:]),
+            bulletinHeadlines=bulletins,
+            relationshipSummary=rel_summary,
+            needsSummary=needs_summary,
+            beliefs=belief_lines,
+            avoidTopics=avoid_topics,
+            freshnessHook=freshness_hook,
+            inventorySummary=inv_summary,
+        )
+
+    def _apply_belief_update_locked(
+        self,
+        villager: VillagerState,
+        update: BeliefUpdate | None,
+        default_source: str,
+        cur_day: int,
+    ) -> None:
+        if update is None:
+            return
+        src = update.source or default_source
+        belief, debunked_source = upsert_villager_belief(
+            villager,
+            claim=update.claim,
+            source=src,
+            confidence=update.confidence,
+            verified=update.verified,
+            debunked=update.debunked,
+            day=cur_day,
+        )
+        status_tag = "Debunked" if belief.debunked else ("Verified" if belief.verified else "Rumor")
+        gossip_entry = f"{status_tag}: {belief.claim[:90]}"
+        if gossip_entry not in villager.known_gossip:
+            villager.known_gossip = [*villager.known_gossip, gossip_entry][-8:]
+        if debunked_source and debunked_source != villager.id:
+            # Caught spreading a false rumor — penalize trust & affinity toward the rumor source
+            target_id = "player" if debunked_source.lower() in ("player", "visitor") else debunked_source
+            if target_id == "player" or target_id in self.villagers:
+                adjust_relationship(
+                    self.relationships,
+                    villager.id,
+                    target_id,
+                    delta_affinity=-8,
+                    delta_trust=-10,
+                    gossip=f"Debunked false rumor: {belief.claim[:80]}",
+                )
+
+    def _try_create_villager_event_locked(
+        self,
+        proposer: VillagerState,
+        proposal: EventProposal | None,
+        cur_day: int,
+        cur_min: int,
+    ) -> WorldEvent | None:
+        """Accept a bounded villager-initiated world event (`<= 1` per day, SAIF-RAC validated)."""
+        if proposal is None:
+            return None
+        if self._villager_events_by_day.get(cur_day, 0) >= 1:
+            return None
+        start_min = max(cur_min, 480) if cur_min < 1260 else 540
+        target_day = cur_day if cur_min < 1260 else cur_day + 1
+        end_min = min(1440, start_min + proposal.duration_minutes)
+        evt = WorldEvent(
+            eventId=new_id("evt-npc"),
+            title=proposal.title[:100],
+            description=proposal.description[:240],
+            kind=proposal.kind,
+            zoneId=proposal.zone_id,
+            day=target_day,
+            startMinute=start_min,
+            endMinute=end_min,
+            createdBy=proposer.name,
+            active=(target_day == cur_day and start_min <= cur_min < end_min),
+        )
+        self._villager_events_by_day[cur_day] = self._villager_events_by_day.get(cur_day, 0) + 1
+        self.active_events = [*self.active_events[-7:], evt]
+        if evt.active:
+            for v in self.villagers.values():
+                if v.activity == ActivityType.SLEEPING or cur_min >= 1380:
+                    continue
+                v.known_gossip = [*v.known_gossip, f"{proposer.name} organized: {evt.title}"][-8:]
+        return evt
 
     def get_snapshot(self) -> WorldSnapshot:
         """Return in-memory WorldSnapshot without blocking on synchronous database I/O."""
@@ -313,6 +469,8 @@ class VillageSimulation:
         self.bulletin_board = create_initial_bulletin()
         self.quests = create_initial_quests(1)
         self.chronicle = []
+        self._day_weather_counts = {self.weather.condition: 1}
+        self._villager_events_by_day = {}
 
     def reset_world(self) -> WorldSnapshot:
         self._world_epoch += 1
@@ -394,6 +552,7 @@ class VillageSimulation:
         self.player_avatar.current_zone = find_zone_for_coord(nxt)
 
     def _on_day_rollover_locked(self, prev_day: int) -> None:
+        villager_names = {v.id: v.name for v in self.villagers.values()}
         edition = build_chronicle_edition(
             day=prev_day,
             weather=self.weather,
@@ -401,6 +560,8 @@ class VillageSimulation:
             active_events=list(self.active_events),
             relationships=self.relationships,
             bulletin_board=self.bulletin_board,
+            day_weather_counts=dict(self._day_weather_counts),
+            villager_names=villager_names,
         )
         self.chronicle = [*self.chronicle, edition][-10:]
         festival = create_scheduled_festival_event(self.day)
@@ -410,6 +571,7 @@ class VillageSimulation:
         if len(open_quests) < 2:
             self.quests = [*self.quests, *create_initial_quests(self.day)[:2]][-12:]
         self.weather = compute_weather_transition(self.day, self.game_minute)
+        self._day_weather_counts = {self.weather.condition: 1}
 
     def step_deterministic(self, ticks: int = 1, persist: bool = True) -> list[tuple[str, str]]:
         """Advance clock, schedules, living-world systems, and tile movement synchronously."""
@@ -437,9 +599,29 @@ class VillageSimulation:
 
             if self.game_minute >= self.weather.next_change_minute:
                 self.weather = compute_weather_transition(self.day, self.game_minute)
+            if self._subtick_counter % 16 == 0 and 360 <= self.game_minute <= 1320:
+                self._day_weather_counts[self.weather.condition] = (
+                    self._day_weather_counts.get(self.weather.condition, 0) + 1
+                )
 
             for evt in self.active_events:
+                was_active = evt.active
                 evt.active = evt.day == self.day and evt.start_minute <= self.game_minute < evt.end_minute
+                if evt.active and not was_active:
+                    # Scheduled event just started — invite awake villagers now!
+                    for v in self.villagers.values():
+                        if v.activity == ActivityType.SLEEPING or self.game_minute >= 1380:
+                            continue
+                        mut = ScheduleMutation(
+                            startMinute=self.game_minute,
+                            endMinute=min(1440, evt.end_minute),
+                            zoneId=evt.zone_id,
+                            activity=ActivityType.SOCIALIZING,
+                            description=f"Attending {evt.title} at {ZONE_BY_ID[evt.zone_id].name}",
+                            reason=f"World event: {evt.title}",
+                        )
+                        self._apply_villager_reaction_locked(v, "excited", mut, self.game_minute)
+                        v.known_gossip = [*v.known_gossip, f"Event: {evt.title} — {evt.description[:80]}"][-8:]
 
             for vid in list(self._bubble_ttl):
                 self._bubble_ttl[vid] -= 1
@@ -448,10 +630,13 @@ class VillageSimulation:
                     if vid in self.villagers:
                         self.villagers[vid].speech_bubble = None
 
+            now_total_step = self._total_minutes()
             for idx, villager in enumerate(self.villagers.values()):
                 if self._subtick_counter % 8 == 0:
                     tick_villager_needs(villager, self.speed)
-                    maybe_apply_need_detour(villager, self.game_minute)
+                    maybe_apply_need_detour(villager, self.game_minute, total_minute=now_total_step)
+                if self._subtick_counter % 64 == 0:
+                    produce_villager_work_item(villager)
                 if self.weather.condition in (WeatherType.RAIN, WeatherType.THUNDERSTORM):
                     apply_weather_shelter(villager, self.weather, self.game_minute)
                 if villager.current_zone == ZoneId.TOWN_SQUARE and villager.activity != ActivityType.SLEEPING:
@@ -588,24 +773,41 @@ class VillageSimulation:
 
         replanned: list[str] = []
         if active_copies and self.cognitive.cognitive_status == CognitiveStatus.ONLINE:
-            async def _plan_one(vid: str, vcopy: VillagerState) -> tuple[str, list[ScheduleBlock], str | None]:
+            async def _plan_one(
+                vid: str,
+                vcopy: VillagerState,
+            ) -> tuple[str, list[ScheduleBlock], str | None, EventProposal | None]:
                 base = self._baseline_schedules.get(vid, vcopy.schedule)
                 raw_mems = await self.list_memories_cached(vid, limit=30)
                 weighted = select_weighted_memories(raw_mems, current_day=new_day, current_minute=0, limit=8)
+                async with self._lock:
+                    wctx = self._build_world_context_locked(vcopy)
                 try:
                     plan = await self.cognitive.plan_next_day_schedule(
                         villager=vcopy,
                         memories=weighted,
                         baseline_schedule=base,
                         next_day=new_day,
+                        world_context=wctx,
                     )
                 except (CognitiveDegradedError, GuardrailBlockedError) as exc:
                     logger.warning("Next-day planning skipped safely for %s: %s", vid, exc)
                     plan = None
-                if plan and plan.blocks:
-                    normalized = normalize_daily_schedule(plan.blocks, base)
-                    return vid, normalized, plan.reflection
-                return vid, [b.model_copy(deep=True) for b in base], None
+                if plan is not None:
+                    normalized = (
+                        normalize_daily_schedule(plan.blocks, base)
+                        if plan.blocks
+                        else [b.model_copy(deep=True) for b in base]
+                    )
+                    return vid, normalized, plan.reflection, plan.proposed_event
+                # Grounded fallback consolidation: never leave an active villager with 0 coreMemories
+                prev_day_mems = [m for m in weighted if m.game_day == prev_day] or weighted
+                fallback_ref = (
+                    f"Remembered from yesterday: {prev_day_mems[0].summary[:160]}"
+                    if prev_day_mems
+                    else None
+                )
+                return vid, [b.model_copy(deep=True) for b in base], fallback_ref, None
 
             results = await asyncio.gather(
                 *(_plan_one(vid, vcopy) for vid, vcopy in active_copies.items()),
@@ -620,10 +822,14 @@ class VillageSimulation:
                     if isinstance(res, BaseException):
                         logger.warning("Next-day planner task failed: %s", res)
                         continue
-                    vid, new_sched, reflection = res
+                    vid, new_sched, reflection, proposed_evt = res
                     if vid in self.villagers:
                         self.villagers[vid].schedule = new_sched
                         self.villagers[vid].path = []
+                        if proposed_evt is not None:
+                            self._try_create_villager_event_locked(
+                                self.villagers[vid], proposed_evt, new_day, self.game_minute
+                            )
                         if reflection:
                             replanned.append(vid)
                             reflections_to_save.append((vid, reflection))
@@ -672,37 +878,87 @@ class VillageSimulation:
         self._active_tasks.add(task)
         task.add_done_callback(self._active_tasks.discard)
 
+    async def run_group_conversation(
+        self,
+        participant_ids: list[str],
+        turns: int = 4,
+    ) -> list[DialogueTurn]:
+        """Run a multi-party (3-4 villager) roundtable conversation during festivals, events, or bell gatherings."""
+        unique_ids = list(dict.fromkeys(participant_ids))[:4]
+        if len(unique_ids) < 2:
+            return []
+        capped_turns = max(len(unique_ids), min(MAX_DIALOGUE_TURNS, turns))
+        return await self._run_multi_npc_conversation(unique_ids, turns=capped_turns)
+
     async def run_npc_conversation(
         self,
         v1_id: str,
         v2_id: str,
         turns: int = NPC_CONVERSATION_TURNS,
     ) -> list[DialogueTurn]:
-        """Run a natural multi-turn NPC-to-NPC conversation via Gemini 4 Hydrogen."""
+        """Run a natural multi-turn NPC conversation (auto-expanding to 3-4 roundtable during gatherings)."""
+        participants = [v1_id, v2_id]
+        effective_turns = turns
         async with self._lock:
-            epoch = self._world_epoch
             v1 = self.villagers.get(v1_id)
             v2 = self.villagers.get(v2_id)
-            if not v1 or not v2:
-                return []
-            conv_id = f"conv-{uuid.uuid4().hex[:10]}"
-            v1.active_conversation_id = conv_id
-            v2.active_conversation_id = conv_id
-            v1.activity = ActivityType.SOCIALIZING
-            v2.activity = ActivityType.SOCIALIZING
-            v1.activity_label = f"Chatting with {v2.name}"
-            v2.activity_label = f"Chatting with {v1.name}"
+            if v1 and v2:
+                now_total = self._total_minutes()
+                is_gathering = any(e.active and e.zone_id == v1.current_zone for e in self.active_events) or (
+                    (now_total - self.player_avatar.last_bell_minute) <= 60
+                    and v1.current_zone == ZoneId.TOWN_SQUARE
+                )
+                if is_gathering:
+                    for other in self.villagers.values():
+                        if len(participants) >= 4:
+                            break
+                        if (
+                            other.id not in participants
+                            and other.current_zone == v1.current_zone
+                            and other.active_conversation_id is None
+                            and other.activity != ActivityType.SLEEPING
+                            and (now_total - other.last_conversation_minute) >= NPC_CONVERSATION_COOLDOWN_MINS
+                        ):
+                            participants.append(other.id)
+                            other.last_conversation_minute = now_total
+                    if len(participants) >= 3:
+                        effective_turns = min(MAX_DIALOGUE_TURNS, max(turns, len(participants)))
+        return await self._run_multi_npc_conversation(participants, turns=effective_turns)
 
+    async def _run_multi_npc_conversation(
+        self,
+        participant_ids: list[str],
+        turns: int = NPC_CONVERSATION_TURNS,
+    ) -> list[DialogueTurn]:
+        """Execute a 2-to-4 villager conversation with live world context, dynamic attitude, beliefs & trading."""
+        async with self._lock:
+            epoch = self._world_epoch
+            present = [self.villagers[pid] for pid in participant_ids if pid in self.villagers]
+            if len(present) < 2:
+                return []
+            active_ids = [v.id for v in present]
+            conv_id = f"conv-{uuid.uuid4().hex[:10]}"
+            all_names = [v.name for v in present]
+            for v in present:
+                others = [name for name in all_names if name != v.name]
+                v.active_conversation_id = conv_id
+                v.activity = ActivityType.SOCIALIZING
+                v.activity_label = f"Chatting with {', '.join(others)}"
+
+        v1_id, v2_id = active_ids[0], active_ids[1]
         produced: list[DialogueTurn] = []
         history: list[tuple[str, str]] = []
         try:
-            for turn_idx in range(turns):
+            for turn_idx in range(min(MAX_DIALOGUE_TURNS, max(1, turns))):
+                speaker_id = active_ids[turn_idx % len(active_ids)]
+                listener_id = active_ids[(turn_idx + 1) % len(active_ids)]
                 async with self._lock:
                     if self._world_epoch != epoch:
                         return []
-                    speaker_state = self.villagers[v1_id if turn_idx % 2 == 0 else v2_id].model_copy(deep=True)
-                    listener_state = self.villagers[v2_id if turn_idx % 2 == 0 else v1_id].model_copy(deep=True)
+                    speaker_state = self.villagers[speaker_id].model_copy(deep=True)
+                    listener_state = self.villagers[listener_id].model_copy(deep=True)
                     cur_day, cur_min = self.day, self.game_minute
+                    wctx = self._build_world_context_locked(speaker_state, counterpart_id=listener_id)
 
                 raw_memories = await self.list_memories_cached(speaker_state.id, limit=30)
                 memories = select_weighted_memories(raw_memories, current_day=cur_day, current_minute=cur_min, limit=5)
@@ -713,6 +969,8 @@ class VillageSimulation:
                     speaker_memories=memories,
                     game_day=cur_day,
                     game_minute=cur_min,
+                    world_context=wctx,
+                    group_names=all_names if len(active_ids) > 2 else None,
                 )
                 history.append((speaker_state.name, line))
                 turn = DialogueTurn(
@@ -738,6 +996,7 @@ class VillageSimulation:
                 await self._repo_call(self.repo.append_dialogue, self.world_id, turn)
 
             if produced:
+                trade_note: str | None = None
                 async with self._lock:
                     if self._world_epoch != epoch:
                         return []
@@ -747,29 +1006,33 @@ class VillageSimulation:
                     v1_copy = v1_cur.model_copy(deep=True) if v1_cur else None
                     v2_copy = v2_cur.model_copy(deep=True) if v2_cur else None
                     zone_name = ZONE_BY_ID[v1_cur.current_zone].name if v1_cur else "Willowbrook"
-                    self._villager_active_day[v1_id] = cur_day
-                    self._villager_active_day[v2_id] = cur_day
-                    if v1_cur:
-                        v1_cur.last_active_day = max(v1_cur.last_active_day, cur_day)
-                    if v2_cur:
-                        v2_cur.last_active_day = max(v2_cur.last_active_day, cur_day)
-                    gossip_line = f"{produced[-1].speaker_name}: {produced[-1].text[:110]}"
-                    adjust_relationship(
-                        self.relationships,
-                        v1_id,
-                        v2_id,
-                        delta_affinity=5,
-                        delta_trust=3,
-                        gossip=gossip_line,
+                    outcome_ctx = (
+                        self._build_world_context_locked(v1_cur, counterpart_id=v2_id) if v1_cur else None
                     )
-                    if v1_cur and v2_cur:
-                        for src, dst in ((v1_cur, v2_cur), (v2_cur, v1_cur)):
-                            if src.known_gossip:
-                                shared = src.known_gossip[-1]
-                                if shared not in dst.known_gossip:
-                                    dst.known_gossip = [*dst.known_gossip, shared][-8:]
+                    for pid in active_ids:
+                        self._villager_active_day[pid] = cur_day
+                        pcur = self.villagers.get(pid)
+                        if pcur:
+                            pcur.last_active_day = max(pcur.last_active_day, cur_day)
 
-                # Single dual-participant reaction call for mood + same-day schedule adaptation (ADR-07)
+                    # Propagate gossip & execute organic NPC-to-NPC goods trade
+                    if v1_cur and v2_cur:
+                        traded = maybe_trade_between_villagers(v1_cur, v2_cur)
+                        if traded is not None:
+                            giver_n, recv_n, item_n = traded
+                            trade_note = f"{giver_n} shared {item_n} with {recv_n}."
+                        for pid_a in active_ids:
+                            for pid_b in active_ids:
+                                if pid_a == pid_b:
+                                    continue
+                                src_v = self.villagers.get(pid_a)
+                                dst_v = self.villagers.get(pid_b)
+                                if src_v and dst_v and src_v.known_gossip:
+                                    shared = src_v.known_gossip[-1]
+                                    if shared not in dst_v.known_gossip:
+                                        dst_v.known_gossip = [*dst_v.known_gossip, shared][-8:]
+
+                # Single dual-participant reaction call for mood, attitude, beliefs, events & schedule adaptation
                 outcome = None
                 if v1_copy and v2_copy and self.cognitive.cognitive_status == CognitiveStatus.ONLINE:
                     try:
@@ -779,36 +1042,65 @@ class VillageSimulation:
                             history=history,
                             game_day=cur_day,
                             game_minute=cur_min,
+                            world_context=outcome_ctx,
                         )
                     except (CognitiveDegradedError, GuardrailBlockedError) as exc:
                         logger.warning("NPC outcome evaluation skipped safely (%s <-> %s): %s", v1_id, v2_id, exc)
 
                 adaptation_notes: list[tuple[str, str]] = []
-                if outcome is not None:
-                    async with self._lock:
-                        if self._world_epoch != epoch:
-                            return []
-                        cur_min = self.game_minute
+                async with self._lock:
+                    if self._world_epoch != epoch:
+                        return []
+                    cur_min = self.game_minute
+                    aff_delta = 4
+                    trust_delta = 2
+                    if outcome is not None and (outcome.affinity_delta != 0 or outcome.trust_delta != 0):
+                        aff_delta = outcome.affinity_delta
+                        trust_delta = outcome.trust_delta
+                    gossip_line = trade_note or f"{produced[-1].speaker_name}: {produced[-1].text[:110]}"
+                    for i_idx in range(len(active_ids)):
+                        for j_idx in range(i_idx + 1, len(active_ids)):
+                            adjust_relationship(
+                                self.relationships,
+                                active_ids[i_idx],
+                                active_ids[j_idx],
+                                delta_affinity=aff_delta,
+                                delta_trust=trust_delta,
+                                gossip=gossip_line,
+                            )
+                    if outcome is not None:
                         if v1_id in self.villagers:
                             adapted1, note1 = self._apply_villager_reaction_locked(
                                 self.villagers[v1_id], outcome.v1_mood, outcome.v1_schedule_change, cur_min
                             )
                             if adapted1 and note1:
                                 adaptation_notes.append((v1_id, note1))
+                            self._apply_belief_update_locked(
+                                self.villagers[v1_id], outcome.v1_belief_update, v2_id, cur_day
+                            )
+                            if outcome.proposed_event is not None:
+                                self._try_create_villager_event_locked(
+                                    self.villagers[v1_id], outcome.proposed_event, cur_day, cur_min
+                                )
                         if v2_id in self.villagers:
                             adapted2, note2 = self._apply_villager_reaction_locked(
                                 self.villagers[v2_id], outcome.v2_mood, outcome.v2_schedule_change, cur_min
                             )
                             if adapted2 and note2:
                                 adaptation_notes.append((v2_id, note2))
+                            self._apply_belief_update_locked(
+                                self.villagers[v2_id], outcome.v2_belief_update, v1_id, cur_day
+                            )
 
                 digest_text = format_conversation_memory(
                     zone_name=zone_name,
                     turns=[(t.speaker_name, t.text) for t in produced],
-                    max_len=440,
+                    max_len=400,
                 )
+                if trade_note:
+                    digest_text = f"{digest_text} {trade_note}"
                 safe_summary = inspect_for_memory_poisoning(digest_text)
-                for participant_id in (v1_id, v2_id):
+                for participant_id in active_ids:
                     await self.append_memory_cached(
                         MemoryEntry(
                             memoryId=f"mem-{uuid.uuid4().hex[:10]}",
@@ -834,19 +1126,18 @@ class VillageSimulation:
                         )
                     )
         except (CognitiveDegradedError, GuardrailBlockedError) as exc:
-            logger.warning("NPC conversation stopped safely (%s <-> %s): %s", v1_id, v2_id, exc)
+            logger.warning("NPC conversation stopped safely (%s): %s", ", ".join(active_ids), exc)
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("Unexpected error during NPC conversation (%s <-> %s)", v1_id, v2_id)
+            logger.exception("Unexpected error during NPC conversation (%s)", ", ".join(active_ids))
         finally:
             snap_to_save: WorldSnapshot | None = None
             async with self._lock:
                 if self._world_epoch == epoch:
-                    if v1_id in self.villagers:
-                        self.villagers[v1_id].active_conversation_id = None
-                    if v2_id in self.villagers:
-                        self.villagers[v2_id].active_conversation_id = None
+                    for pid in active_ids:
+                        if pid in self.villagers:
+                            self.villagers[pid].active_conversation_id = None
                     snap_to_save = self.get_snapshot()
             if snap_to_save is not None:
                 try:
@@ -875,6 +1166,7 @@ class VillageSimulation:
                 if other.id != villager.id and other.current_zone == villager.current_zone
             ]
             cur_day, cur_min = self.day, self.game_minute
+            wctx = self._build_world_context_locked(villager, counterpart_id="player")
 
         raw_memories = await self.list_memories_cached(villager_id, limit=30)
         memories = select_weighted_memories(raw_memories, current_day=cur_day, current_minute=cur_min, limit=8)
@@ -886,6 +1178,7 @@ class VillageSimulation:
             game_day=cur_day,
             game_minute=cur_min,
             caller_email=caller_email,
+            world_context=wctx,
         )
         reply_text = reaction.reply
 
@@ -931,14 +1224,25 @@ class VillageSimulation:
                         live_v, reaction.mood, reaction.schedule_change, self.game_minute
                     )
                     applied_mood = live_v.mood
+                    if reaction.affinity_delta != 0 or reaction.trust_delta != 0:
+                        d_aff = reaction.affinity_delta
+                        d_trust = reaction.trust_delta
+                    else:
+                        d_aff = 6 if schedule_adapted else 4
+                        d_trust = 4
                     adjust_relationship(
                         self.relationships,
                         "player",
                         villager_id,
-                        delta_affinity=6 if schedule_adapted else 4,
-                        delta_trust=4,
+                        delta_affinity=d_aff,
+                        delta_trust=d_trust,
                         gossip=f"Chatted with visitor: {reply_text[:100]}",
                     )
+                    self._apply_belief_update_locked(live_v, reaction.belief_update, "player", cur_day)
+                    if reaction.proposed_event is not None:
+                        self._try_create_villager_event_locked(
+                            live_v, reaction.proposed_event, cur_day, self.game_minute
+                        )
                     live_v.needs.social = min(100, live_v.needs.social + 10)
                 snap_to_save = self.get_snapshot()
 
@@ -1194,7 +1498,7 @@ class VillageSimulation:
         async with self._lock:
             post = BulletinPost(
                 postId=new_id("post"),
-                author=caller_email.split("@")[0][:60] or "Visitor",
+                author=friendly_entity_name(caller_email)[:60],
                 title=safe_title[:80],
                 body=safe_body[:280],
                 zoneId=zone_id,
@@ -1222,28 +1526,37 @@ class VillageSimulation:
         duration_minutes: int,
         weather_override: WeatherType | None,
         caller_email: str,
+        start_minute: int | None = None,
+        scheduled_day: str = "current",
     ) -> WorldEvent:
-        """Director control: inject a SAIF-guarded world event and adapt nearby awake villager schedules."""
+        """Director control: inject an immediate or scheduled SAIF-guarded world event."""
         safe_title = inspect_for_memory_poisoning(before_agent_callback(title, caller_email=caller_email).sanitized_text)
         safe_desc = inspect_for_memory_poisoning(
             before_agent_callback(description, caller_email=caller_email).sanitized_text
         )
         async with self._lock:
             cur_min = self.game_minute
+            target_day = self.day + 1 if scheduled_day == "next" else self.day
+            eff_start = cur_min if start_minute is None else max(0, min(1439, start_minute))
+            if target_day == self.day and start_minute is not None and eff_start < cur_min:
+                target_day = self.day + 1
+            eff_end = min(1440, eff_start + duration_minutes)
+            is_active_now = target_day == self.day and eff_start <= cur_min < eff_end
+
             evt = WorldEvent(
                 eventId=new_id("evt"),
                 title=safe_title[:100],
                 description=safe_desc[:240],
                 kind=kind,  # type: ignore[arg-type]
                 zoneId=zone_id,
-                day=self.day,
-                startMinute=cur_min,
-                endMinute=min(1440, cur_min + duration_minutes),
-                createdBy=caller_email.split("@")[0][:60] or "Director",
-                active=True,
+                day=target_day,
+                startMinute=eff_start,
+                endMinute=eff_end,
+                createdBy=friendly_entity_name(caller_email)[:60],
+                active=is_active_now,
             )
             self.active_events = [*self.active_events[-7:], evt]
-            if weather_override is not None:
+            if weather_override is not None and is_active_now:
                 temp, w_desc = WEATHER_DESCRIPTIONS[weather_override]
                 self.weather = WeatherState(
                     condition=weather_override,
@@ -1252,24 +1565,43 @@ class VillageSimulation:
                     changedAtMinute=cur_min,
                     nextChangeMinute=min(1440, cur_min + duration_minutes),
                 )
-            for v in self.villagers.values():
-                if v.activity == ActivityType.SLEEPING or cur_min >= 1380:
-                    continue
-                if weather_override in (WeatherType.RAIN, WeatherType.THUNDERSTORM):
-                    apply_weather_shelter(v, self.weather, cur_min)
-                else:
+            if is_active_now:
+                for v in self.villagers.values():
+                    if v.activity == ActivityType.SLEEPING or cur_min >= 1380:
+                        continue
+                    if weather_override in (WeatherType.RAIN, WeatherType.THUNDERSTORM):
+                        apply_weather_shelter(v, self.weather, cur_min)
+                    else:
+                        mutation = ScheduleMutation(
+                            startMinute=cur_min,
+                            endMinute=min(1440, cur_min + min(duration_minutes, 120)),
+                            zoneId=zone_id,
+                            activity=ActivityType.SOCIALIZING,
+                            description=f"Attending {evt.title} at {ZONE_BY_ID[zone_id].name}",
+                            reason=f"World event: {evt.title}",
+                        )
+                        self._apply_villager_reaction_locked(v, "excited", mutation, cur_min)
+                        v.speech_bubble = f"{evt.title}! Heading to {ZONE_BY_ID[zone_id].name}!"[:200]
+                        self._bubble_ttl[v.id] = 12
+                    v.known_gossip = [*v.known_gossip, f"Event: {evt.title} — {evt.description[:80]}"][-8:]
+            elif target_day == self.day and eff_start > cur_min:
+                # Pre-schedule awake/future attendance for later today without disturbing sleep now
+                for v in self.villagers.values():
+                    if eff_start < 360 or eff_start >= 1350:
+                        continue
                     mutation = ScheduleMutation(
-                        startMinute=cur_min,
-                        endMinute=min(1440, cur_min + min(duration_minutes, 120)),
+                        startMinute=eff_start,
+                        endMinute=min(1440, eff_start + min(duration_minutes, 120)),
                         zoneId=zone_id,
                         activity=ActivityType.SOCIALIZING,
-                        description=f"Attending {evt.title} at {ZONE_BY_ID[zone_id].name}",
-                        reason=f"World event: {evt.title}",
+                        description=f"Planned: {evt.title} at {ZONE_BY_ID[zone_id].name}",
+                        reason=f"Scheduled event: {evt.title}",
                     )
-                    self._apply_villager_reaction_locked(v, "excited", mutation, cur_min)
-                    v.speech_bubble = f"{evt.title}! Heading to {ZONE_BY_ID[zone_id].name}!"[:200]
-                    self._bubble_ttl[v.id] = 12
-                v.known_gossip = [*v.known_gossip, f"Event: {evt.title} — {evt.description[:80]}"][-8:]
+                    self._apply_villager_reaction_locked(v, None, mutation, cur_min)
+                    v.known_gossip = [
+                        *v.known_gossip,
+                        f"Upcoming Event ({self._format_hhmm(eff_start)}): {evt.title}",
+                    ][-8:]
             snap = self.get_snapshot()
         await self._repo_call(self.repo.save_snapshot, snap)
         await self._notify_snapshot(snap)
@@ -1348,18 +1680,39 @@ class VillageSimulation:
         return item
 
     def get_agent_observation(self) -> AgentObservation:
-        """Build complete headless observation bundle with exact legal affordances for external AI agents."""
+        """Build complete headless observation bundle with Manhattan distances & legal affordances."""
         snap = self.get_snapshot()
         px, py = snap.player_avatar.position.x, snap.player_avatar.position.y
-        nearby = [
-            v.id
+        distances = {
+            v.id: abs(v.position.x - px) + abs(v.position.y - py)
             for v in snap.villagers
-            if abs(v.position.x - px) + abs(v.position.y - py) <= 5
-        ]
+        }
+        nearby = [vid for vid, dist in distances.items() if dist <= 5]
+        sleeping = [v.id for v in snap.villagers if v.activity == ActivityType.SLEEPING]
         return AgentObservation(
             apiVersion="2.0",
             snapshot=snap,
             itemCatalog=list(ITEM_CATALOG),
             nearbyVillagerIds=nearby,
+            villagerDistances=distances,
+            sleepingVillagerIds=sleeping,
             affordances=build_agent_affordances(snap, nearby),
+        )
+
+    def get_agent_history(self) -> AgentHistoryPayload:
+        """Export structured dialogue, adapted schedules, events, beliefs & Chronicle for 1-click analysis."""
+        snap = self.get_snapshot()
+        return AgentHistoryPayload(
+            worldId=snap.world_id,
+            day=snap.day,
+            gameMinute=snap.game_minute,
+            dialogue=list(snap.recent_dialogue),
+            activeEvents=list(snap.active_events),
+            chronicle=list(snap.chronicle),
+            relationships=list(snap.relationships),
+            adaptedSchedules={
+                v.id: [b for b in v.schedule if b.is_adapted] for v in snap.villagers
+            },
+            beliefsByVillager={v.id: list(v.beliefs) for v in snap.villagers},
+            coreMemoriesByVillager={v.id: list(v.core_memories) for v in snap.villagers},
         )

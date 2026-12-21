@@ -100,12 +100,72 @@ class ScheduleMutation(BaseModel):
         return self
 
 
+class VillagerBelief(BaseModel):
+    """Structured rumor/claim held by a villager with source provenance and fact-check status."""
+
+    belief_id: str = Field(alias="beliefId", min_length=1, max_length=64)
+    claim: str = Field(min_length=1, max_length=200)
+    source: str = Field(default="player", min_length=1, max_length=64)
+    confidence: float = Field(default=0.6, ge=0.0, le=1.0)
+    verified: bool = False
+    debunked: bool = False
+    day: int = Field(default=1, ge=1)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class BeliefUpdate(BaseModel):
+    """Advisory belief creation or verification/debunk update returned by Gemini 4."""
+
+    claim: str = Field(min_length=1, max_length=200)
+    source: str = Field(default="player", min_length=1, max_length=64)
+    confidence: float = Field(default=0.6, ge=0.0, le=1.0)
+    verified: bool = False
+    debunked: bool = False
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class EventProposal(BaseModel):
+    """Advisory bounded villager-initiated world event proposed by Gemini 4 (SAIF-RAC validated)."""
+
+    title: str = Field(min_length=1, max_length=100)
+    description: str = Field(min_length=1, max_length=240)
+    kind: Literal["FESTIVAL", "MERCHANT", "RUMOR", "DIRECTOR"] = "FESTIVAL"
+    zone_id: ZoneId = Field(alias="zoneId", default=ZoneId.TOWN_SQUARE)
+    duration_minutes: int = Field(alias="durationMinutes", default=90, ge=30, le=180)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class WorldContextBrief(BaseModel):
+    """Compact live world context injected into Gemini 4 cognitive prompts (v2.1 P0)."""
+
+    weather_condition: str = Field(alias="weatherCondition", default="SUNNY")
+    weather_description: str = Field(alias="weatherDescription", default="")
+    active_events: list[str] = Field(alias="activeEvents", default_factory=list)
+    known_gossip: list[str] = Field(alias="knownGossip", default_factory=list)
+    bulletin_headlines: list[str] = Field(alias="bulletinHeadlines", default_factory=list)
+    relationship_summary: str | None = Field(alias="relationshipSummary", default=None)
+    needs_summary: str | None = Field(alias="needsSummary", default=None)
+    beliefs: list[str] = Field(default_factory=list)
+    avoid_topics: list[str] = Field(alias="avoidTopics", default_factory=list)
+    freshness_hook: str | None = Field(alias="freshnessHook", default=None)
+    inventory_summary: str | None = Field(alias="inventorySummary", default=None)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
 class ConversationReaction(BaseModel):
-    """Structured single-call Gemini 4 Player-to-NPC reaction (reply + optional mood/schedule change)."""
+    """Structured single-call Gemini 4 Player-to-NPC reaction (reply + mood, attitude, beliefs & plan)."""
 
     reply: str = Field(min_length=1, max_length=400)
     mood: str | None = Field(default=None, max_length=32)
     schedule_change: ScheduleMutation | None = Field(alias="scheduleChange", default=None)
+    affinity_delta: int = Field(alias="affinityDelta", default=0, ge=-15, le=15)
+    trust_delta: int = Field(alias="trustDelta", default=0, ge=-10, le=10)
+    belief_update: BeliefUpdate | None = Field(alias="beliefUpdate", default=None)
+    proposed_event: EventProposal | None = Field(alias="proposedEvent", default=None)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -117,6 +177,11 @@ class NpcConversationOutcome(BaseModel):
     v1_schedule_change: ScheduleMutation | None = Field(alias="v1ScheduleChange", default=None)
     v2_mood: str | None = Field(alias="v2Mood", default=None, max_length=32)
     v2_schedule_change: ScheduleMutation | None = Field(alias="v2ScheduleChange", default=None)
+    affinity_delta: int = Field(alias="affinityDelta", default=0, ge=-15, le=15)
+    trust_delta: int = Field(alias="trustDelta", default=0, ge=-10, le=10)
+    v1_belief_update: BeliefUpdate | None = Field(alias="v1BeliefUpdate", default=None)
+    v2_belief_update: BeliefUpdate | None = Field(alias="v2BeliefUpdate", default=None)
+    proposed_event: EventProposal | None = Field(alias="proposedEvent", default=None)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -126,6 +191,7 @@ class NextDaySchedulePlan(BaseModel):
 
     blocks: list[ScheduleBlock] = Field(default_factory=list, max_length=16)
     reflection: str = Field(min_length=1, max_length=240)
+    proposed_event: EventProposal | None = Field(alias="proposedEvent", default=None)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -308,6 +374,8 @@ class VillagerState(BaseModel):
     needs: VillagerNeeds = Field(default_factory=VillagerNeeds)
     inventory: dict[str, int] = Field(default_factory=dict)
     known_gossip: list[str] = Field(alias="knownGossip", default_factory=list, max_length=8)
+    beliefs: list[VillagerBelief] = Field(default_factory=list, max_length=12)
+    last_hunger_detour_minute: int = Field(alias="lastHungerDetourMinute", default=-1000)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -475,6 +543,8 @@ class WorldEventRequest(BaseModel):
     zone_id: ZoneId = Field(alias="zoneId", default=ZoneId.TOWN_SQUARE)
     duration_minutes: int = Field(alias="durationMinutes", default=120, ge=30, le=360)
     weather_override: WeatherType | None = Field(alias="weatherOverride", default=None)
+    start_minute: int | None = Field(alias="startMinute", default=None, ge=0, le=1439)
+    scheduled_day: Literal["current", "next"] = Field(alias="scheduledDay", default="current")
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -519,7 +589,30 @@ class AgentObservation(BaseModel):
     snapshot: WorldSnapshot
     item_catalog: list[VillageItemSpec] = Field(alias="itemCatalog", default_factory=list)
     nearby_villager_ids: list[str] = Field(alias="nearbyVillagerIds", default_factory=list)
+    villager_distances: dict[str, int] = Field(alias="villagerDistances", default_factory=dict)
+    sleeping_villager_ids: list[str] = Field(alias="sleepingVillagerIds", default_factory=list)
     affordances: list[AgentAffordance] = Field(default_factory=list)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class AgentHistoryPayload(BaseModel):
+    """Structured telemetry export bundle for 1-click live playtest analysis (`GET /api/v1/agent/history`)."""
+
+    world_id: str = Field(alias="worldId")
+    day: int = Field(ge=1)
+    game_minute: int = Field(alias="gameMinute", ge=0, le=1439)
+    dialogue: list[DialogueTurn] = Field(default_factory=list)
+    active_events: list[WorldEvent] = Field(alias="activeEvents", default_factory=list)
+    chronicle: list[ChronicleEdition] = Field(default_factory=list)
+    relationships: list[RelationshipEdge] = Field(default_factory=list)
+    adapted_schedules: dict[str, list[ScheduleBlock]] = Field(alias="adaptedSchedules", default_factory=dict)
+    beliefs_by_villager: dict[str, list[VillagerBelief]] = Field(alias="beliefsByVillager", default_factory=dict)
+    core_memories_by_villager: dict[str, list[str]] = Field(alias="coreMemoriesByVillager", default_factory=dict)
+    exported_at: str = Field(
+        alias="exportedAt",
+        default_factory=lambda: datetime.now(tz=UTC).isoformat(),
+    )
 
     model_config = ConfigDict(populate_by_name=True)
 

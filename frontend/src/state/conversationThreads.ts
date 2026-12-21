@@ -114,3 +114,42 @@ export function getReplyTargetForThread(
   if (p2 === 'player') return p1;
   return p1;
 }
+
+export function searchConversationThreads(
+  threads: ConversationThread[],
+  query: string,
+  nameById?: ReadonlyMap<string, string>,
+): ConversationThread[] {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return threads;
+  return threads.filter((thread) => {
+    const namesMatch = thread.participantIds.some((pid) => {
+      const display = (nameById?.get(pid) ?? pid).toLowerCase();
+      return display.includes(normalized) || pid.toLowerCase().includes(normalized);
+    });
+    if (namesMatch) return true;
+    return thread.turns.some(
+      (turn) =>
+        turn.text.toLowerCase().includes(normalized) ||
+        turn.speakerName.toLowerCase().includes(normalized),
+    );
+  });
+}
+
+export function manhattanDistance(
+  a: { x: number; y: number },
+  b: { x: number; y: number },
+): number {
+  return Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+}
+
+export function countUnreadTurns(
+  transcript: DialogueTurn[],
+  lastSeenTurnId: string | null,
+): number {
+  if (transcript.length === 0) return 0;
+  if (!lastSeenTurnId) return transcript.length;
+  const idx = transcript.findIndex((t) => t.turnId === lastSeenTurnId);
+  if (idx === -1) return transcript.length;
+  return Math.max(0, transcript.length - 1 - idx);
+}

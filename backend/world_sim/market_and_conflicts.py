@@ -40,15 +40,15 @@ from world_sim.models import (
 
 
 def award_craft_xp(villager: VillagerState, delta_xp: int = 1) -> str:
-    """v2.11 BUG-V210-02: Calibrated 10-day mastery curve (JOURNEYMAN>=6, MASTER>=16, GRANDMASTER>=28)."""
+    """v2.12 BUG-V212-01: Calibrated mastery curve (JOURNEYMAN>=8, MASTER>=20, GRANDMASTER>=40)."""
     if delta_xp > 0:
         villager.craft_xp = max(0, villager.craft_xp + delta_xp)
     xp = villager.craft_xp
-    if xp >= 28:
+    if xp >= 40:
         villager.craft_mastery_tier = "GRANDMASTER"
-    elif xp >= 16:
+    elif xp >= 20:
         villager.craft_mastery_tier = "MASTER"
-    elif xp >= 6:
+    elif xp >= 8:
         villager.craft_mastery_tier = "JOURNEYMAN"
     else:
         villager.craft_mastery_tier = "APPRENTICE"
@@ -752,7 +752,7 @@ def settle_villager_meal(
                 )
                 villager.gold = new_b_gold
                 nora.gold = new_s_gold
-                award_craft_xp(nora, 2 if steward_policy_code == "ARTISAN_APPRENTICE_GRANT" else 1)
+                award_craft_xp(nora, 1)
                 if villager.inventory.get("hearth_stew", 0) > 0:
                     villager.inventory["hearth_stew"] -= 1
                     if villager.inventory["hearth_stew"] <= 0:
@@ -833,7 +833,7 @@ def settle_villager_meal(
     )
     villager.gold = new_b_gold
     host.gold = new_s_gold
-    award_craft_xp(host, 2 if steward_policy_code == "ARTISAN_APPRENTICE_GRANT" else 1)
+    award_craft_xp(host, 1)
     # Immediately consume the purchased meal
     if villager.inventory.get(meal_id, 0) > 0:
         villager.inventory[meal_id] -= 1
@@ -1094,16 +1094,17 @@ def create_emergent_conflict(
 
 
 def archive_stale_emergent_conflicts(conflicts: list[VillageConflict], current_day: int) -> list[VillageConflict]:
-    """Keep all `MAJOR` civic conflicts permanently and archive resolved `EMERGENT` disputes after 2 days."""
-    kept: list[VillageConflict] = []
+    """Keep ALL `MAJOR` civic conflicts permanently (BUG-V212-02) and archive resolved `EMERGENT` disputes after 2 days."""
+    majors: list[VillageConflict] = []
+    emergents: list[VillageConflict] = []
     for c in conflicts:
         if c.scope == "MAJOR":
-            kept.append(c)
+            majors.append(c)
         elif c.status == "RESOLVED" and c.resolved_day is not None and (current_day - c.resolved_day) >= 2:
             continue
         else:
-            kept.append(c)
-    return kept[-6:]
+            emergents.append(c)
+    return [*majors, *emergents[-3:]]
 
 
 def summarize_market_for_prompt(market: MarketState) -> str:
@@ -2266,7 +2267,10 @@ def maybe_issue_or_repay_community_loan(
             )
             borrower.reputation = clamp_need(borrower.reputation + 4)
             lender.reputation = clamp_need(lender.reputation + 2)
-            return f"{borrower.name} repaid {loan.amount_gold}g community loan to {lender.name}."
+            repay_note = f"{borrower.name} repaid {loan.amount_gold}g community loan to {lender.name}."
+            borrower.known_gossip = [*borrower.known_gossip, repay_note][-8:]
+            lender.known_gossip = [*lender.known_gossip, repay_note][-8:]
+            return repay_note
 
     # 2. Issue bounded (<= 2 active) 20g neighbor aid loan when someone dips < 35g & a friend holds >= 115g!
     active_loans = [ln for ln in loans if ln.status == "ACTIVE"]
@@ -2315,5 +2319,8 @@ def maybe_issue_or_repay_community_loan(
                 gossip=f"Extended a {amount}g zero-interest community loan to {borrower.name}",
             )
             lender.reputation = clamp_need(lender.reputation + 3)
-            return f"{lender.name} extended a {amount}g community loan to {borrower.name}."
+            loan_note = f"{lender.name} extended a {amount}g zero-interest community loan to {borrower.name}."
+            borrower.known_gossip = [*borrower.known_gossip, loan_note][-8:]
+            lender.known_gossip = [*lender.known_gossip, loan_note][-8:]
+            return loan_note
     return None

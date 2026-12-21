@@ -123,12 +123,12 @@ def test_traveling_caravan_factcheck_board_mastery_curve_and_centered_moods() ->
     )
     assert sum(1 for b in sim.bulletin_board if b.post_id.startswith("post-factcheck-")) == 1
 
-    # 3. Calibrated v2.11 mastery curve (JOURNEYMAN>=6, MASTER>=16, GRANDMASTER>=28)
+    # 3. Calibrated v2.12 mastery curve (JOURNEYMAN>=8, MASTER>=20, GRANDMASTER>=40)
     clara.craft_xp = 0
-    assert award_craft_xp(clara, 5) == "APPRENTICE"
+    assert award_craft_xp(clara, 7) == "APPRENTICE"
     assert award_craft_xp(clara, 1) == "JOURNEYMAN"
-    assert award_craft_xp(clara, 10) == "MASTER"
-    assert award_craft_xp(clara, 12) == "GRANDMASTER"
+    assert award_craft_xp(clara, 12) == "MASTER"
+    assert award_craft_xp(clara, 20) == "GRANDMASTER"
 
     # 4. Centered emotion baseline keeps peaceful steady villagers in content/hopeful (not proud!)
     clara.emotion_valence = 15

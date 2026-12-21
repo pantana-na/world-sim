@@ -26,7 +26,7 @@ def test_meal_craft_xp_and_active_steward_policies() -> None:
     owen.gold = 90
     owen.current_zone = ZoneId.BAKERY
 
-    # BUG-V211-01: MEAL sales award +1 craft XP (+1 bonus under ARTISAN_APPRENTICE_GRANT -> +2!)
+    # BUG-V211-01 & BUG-V212-01: MEAL sales award +1 base XP (no Steward doubling on routine meals!)
     settle_villager_meal(
         villager=owen,
         villagers=sim.villagers,
@@ -35,7 +35,7 @@ def test_meal_craft_xp_and_active_steward_policies() -> None:
         game_minute=720,
         steward_policy_code="ARTISAN_APPRENTICE_GRANT",
     )
-    assert clara.craft_xp == 2
+    assert clara.craft_xp == 1
 
     # FAIR_TRADE_REBATE moderates market prices cleanly within [minPrice, maxPrice]
     recompute_market_prices(sim.market, sim.villagers, sim.weather, sim.active_events)
@@ -108,6 +108,8 @@ def test_day7_harvest_fair_birthdays_and_community_loans() -> None:
     assert issue_msg is not None and "community loan" in issue_msg
     assert len(sim.community_loans) == 1 and sim.community_loans[0].status == "ACTIVE"
     assert owen.gold == 40
+    assert any("community loan" in g for g in owen.known_gossip)
+    assert any("community loan" in g for g in mei.known_gossip)
     assert sim.player_avatar.gold + sum(v.gold for v in sim.villagers.values()) == total_before
 
     # Auto-repay once Owen earns >= 85g
@@ -121,5 +123,36 @@ def test_day7_harvest_fair_birthdays_and_community_loans() -> None:
     )
     assert repay_msg is not None and "repaid" in repay_msg
     assert sim.community_loans[0].status == "REPAID"
+    assert any("repaid" in g for g in mei.known_gossip)
     assert owen.gold == 75
     assert sim.player_avatar.gold + sum(v.gold for v in sim.villagers.values()) == total_before_repay
+
+
+def test_bug_v212_02_archive_never_evicts_major_conflicts() -> None:
+    from world_sim.market_and_conflicts import archive_stale_emergent_conflicts
+    from world_sim.models import VillageConflict
+
+    sim = VillageSimulation(repository=SqliteWorldRepository(":memory:"))
+    assert len([c for c in sim.conflicts if c.scope == "MAJOR"]) == 3
+    for i in range(5):
+        sim.conflicts.append(
+            VillageConflict(
+                conflictId=f"em-extra-{i}",
+                scope="EMERGENT",
+                title=f"Emergent Row {i}",
+                description="Test emergent row.",
+                category="PRICING",
+                sideALabel="A",
+                sideBLabel="B",
+                sideAIds=["clara-baker"],
+                sideBIds=["bram-blacksmith"],
+                tension=55,
+                status="ACTIVE",
+                createdDay=5,
+            )
+        )
+    archived = archive_stale_emergent_conflicts(sim.conflicts, current_day=8)
+    majors = [c for c in archived if c.scope == "MAJOR"]
+    emergents = [c for c in archived if c.scope == "EMERGENT"]
+    assert len(majors) == 3
+    assert len(emergents) == 3

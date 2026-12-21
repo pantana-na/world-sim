@@ -583,6 +583,13 @@ sequenceDiagram
   - **Implementation:** Added `HarvestFairResult` & `run_seasonal_harvest_fair` (Day 7 `14:00` crowning Culinary & Artisan Champions with blue ribbons, `+6` rep & `+18` valence), `maybe_celebrate_villager_birthday` (unique Celebration Day 1..10 per villager with organic friend craft gifts & Town Board wishes), and `CommunityLoan` (`maybe_issue_or_repay_community_loan` issuing zero-interest `20g` neighbor loans `< 35g` auto-repaid `>= 85g` with exact `1,025g` conservation), surfaced cleanly in the Village HUD.
   - **Unit & Property-Based Tests (`tests/unit/test_v212_harvest_fair_birthdays_loans_and_steward_fx.py`, `tests/property/test_v212_loans_and_fair_pbt.py`):** Verified `166/166` Python Unit/PBT + `23/23` Frontend Vitest/`fast-check` PBT + `6/6 + 2/2 + 2/2` Evals + `10/10` WAF/SAIF strict.
 
+### Completed Bug-Fix-Only Stabilization Pass (`v2.12.1` — Branch `fix/sim-loop-v2.12-bugfixes`)
+- **Bugs Fixed (Zero New Features):**
+  1. **`BUG-V212-01` (Mastery Curve & Meal XP Calibration):** Kept routine `MEAL` sales at `+1` base craft XP (reserving Steward `ARTISAN_APPRENTICE_GRANT` `+1` bonus strictly for `NPC_TRADE` & `WHOLESALE` craft orders) and calibrated thresholds to `JOURNEYMAN >= 8 / MASTER >= 20 / GRANDMASTER >= 40`.
+  2. **`BUG-V212-02` (`MAJOR` Conflict Preservation):** Fixed `archive_stale_emergent_conflicts` so all `MAJOR` civic conflicts are always preserved while capping only `EMERGENT` rows (`[*majors, *emergents[-3:]]`).
+  3. **`BUG-V212-03` (Community Micro-Loan Prompt Grounding):** Appended issued and repaid community loan notes to both lender and borrower `known_gossip` so Gemini 4 villagers naturally remember and thank neighbors for zero-interest aid.
+  - **Verification:** `167/167` Python Unit + Hypothesis PBT + `23/23` Frontend Vitest/`fast-check` + `6/6 + 2/2 + 2/2` Evals + `10/10` WAF/SAIF strict.
+
 ### Queued Hardening Increment (`v1.3` — Pending `GATE_2A_PRE_CODE`)
 - **Step 1 (`WAF-01`, `SAIF-EDH`):** Implement `backend/world_sim/telemetry.py` (W3C `traceparent` / `X-Cloud-Trace-Context` OTel middleware + DLP-safe `CloudJsonLogFormatter` + `X-Trace-Id` header).
   - **Unit Tests:** Verify `traceparent` extraction, JSON Cloud Logging schema, `X-Trace-Id` header, and PII scrubbing.

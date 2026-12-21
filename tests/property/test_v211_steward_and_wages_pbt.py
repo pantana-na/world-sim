@@ -61,16 +61,16 @@ def test_pbt_steward_election_always_tallies_all_villagers(reps: list[int], endo
 
 
 @settings(max_examples=40)
-@given(xp=st.integers(min_value=0, max_value=60))
+@given(xp=st.integers(min_value=0, max_value=70))
 def test_pbt_mastery_thresholds_exact(xp: int) -> None:
     v = create_initial_villagers()[0]
     v.craft_xp = 0
     tier = award_craft_xp(v, xp)
-    if xp >= 28:
+    if xp >= 40:
         assert tier == "GRANDMASTER"
-    elif xp >= 16:
+    elif xp >= 20:
         assert tier == "MASTER"
-    elif xp >= 6:
+    elif xp >= 8:
         assert tier == "JOURNEYMAN"
     else:
         assert tier == "APPRENTICE"

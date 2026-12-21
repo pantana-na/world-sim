@@ -24,6 +24,7 @@ from world_sim.models import (
     StanceShift,
     TradeTransaction,
     VillageConflict,
+    VillageQuest,
     VillagerState,
     VillagerWant,
     WeatherState,
@@ -1354,6 +1355,7 @@ def maybe_evaluate_organic_stance_shift(
 _EATERY_SUPPLIERS: dict[str, tuple[str, ...]] = {
     "clara-baker": (
         "tariq-farmer",
+        "bram-blacksmith",
         "darius-carpenter",
         "elena-tailor",
         "mei-herbalist",
@@ -1362,12 +1364,17 @@ _EATERY_SUPPLIERS: dict[str, tuple[str, ...]] = {
     "nora-innkeeper": (
         "mateo-fisher",
         "bram-blacksmith",
+        "mei-herbalist",
         "owen-librarian",
         "tariq-farmer",
         "priya-potter",
         "elena-tailor",
     ),
 }
+
+_STORM_RUSH_ITEMS: frozenset[str] = frozenset(
+    {"iron_hinges", "oak_planks", "linen_cloaks", "glazed_lanterns", "chamomile_tea"}
+)
 
 
 def run_eatery_wholesale_orders(
@@ -1378,16 +1385,17 @@ def run_eatery_wholesale_orders(
     relationships: list[RelationshipEdge],
     day: int,
     game_minute: int,
+    weather_condition: WeatherType | None = None,
 ) -> list[str]:
-    """v2.7 BUG-V26-01: Recycle surplus Bakery/Inn meal revenue (>= 130g) into artisan supply orders!"""
+    """v2.8: Recycle surplus Bakery/Inn meal revenue (>= 130g) into all 8 artisan shops + Storm Rush priority!"""
     from world_sim.civic_dynamics import evaluate_trade_relationship_policy
 
+    is_storm = weather_condition in (WeatherType.RAIN, WeatherType.THUNDERSTORM)
     notes: list[str] = []
     for buyer_id, supplier_ids in _EATERY_SUPPLIERS.items():
         buyer = villagers.get(buyer_id)
         if buyer is None or buyer.gold < 130:
             continue
-        # Prioritize cash-strapped artisan suppliers with surplus signature goods (>= 2)
         eligible: list[VillagerState] = []
         for sid in supplier_ids:
             sup = villagers.get(sid)
@@ -1395,7 +1403,14 @@ def run_eatery_wholesale_orders(
             if sup is None or not sig or sup.inventory.get(sig, 0) < 2:
                 continue
             eligible.append(sup)
-        eligible.sort(key=lambda s: (s.gold, -s.inventory.get(VILLAGER_SIGNATURE_ITEM.get(s.id, ""), 0)))
+        # Prioritize storm-rush repair/warmth items during storms, and always favor lowest-cash artisans!
+        eligible.sort(
+            key=lambda s: (
+                0 if (is_storm and VILLAGER_SIGNATURE_ITEM.get(s.id, "") in _STORM_RUSH_ITEMS and s.gold < 80) else 1,
+                s.gold,
+                -s.inventory.get(VILLAGER_SIGNATURE_ITEM.get(s.id, ""), 0),
+            )
+        )
 
         orders_placed = 0
         for sup in eligible:
@@ -1524,3 +1539,123 @@ def maybe_post_villager_town_notice(
             del bulletin_board[:-14]
         return post
     return None
+
+
+def maybe_spawn_reconciliation_quest_and_thaw(
+    *,
+    villagers: dict[str, VillagerState],
+    relationships: list[RelationshipEdge],
+    conflicts: list[VillageConflict],
+    quests: list[VillageQuest],
+    active_events: list[WorldEvent],
+    day: int,
+) -> tuple[VillageQuest | None, int]:
+    """v2.8: Spawn bounded Peace-Offering Reconciliation Quests for HOSTILE pairs & festival thaw after vote."""
+    has_active_festival = any(e.active and e.kind in ("FESTIVAL", "MERCHANT") for e in active_events)
+    active_opposing: set[frozenset[str]] = set()
+    for c in conflicts:
+        if c.status in ("ACTIVE", "ESCALATING"):
+            for a in c.side_a_ids:
+                for b in c.side_b_ids:
+                    if a != b:
+                        active_opposing.add(frozenset((a, b)))
+
+    thawed = 0
+    if has_active_festival:
+        for edge in relationships:
+            if edge.affinity <= -35 and frozenset((edge.source_id, edge.target_id)) not in active_opposing:
+                adjust_relationship(
+                    relationships,
+                    edge.source_id,
+                    edge.target_id,
+                    delta_affinity=8,
+                    delta_trust=5,
+                    gossip="Shared festival fellowship softened old grudges",
+                )
+                thawed += 1
+
+    active_recon = [
+        q for q in quests if q.status in ("OPEN", "ACTIVE") and q.quest_id.startswith("quest-peace-")
+    ]
+    if len(active_recon) >= 2:
+        return None, thawed
+
+    for edge in relationships:
+        if edge.affinity > -35:
+            continue
+        if edge.source_id not in villagers or edge.target_id not in villagers:
+            continue
+        qid = f"quest-peace-{edge.source_id[:5]}-{edge.target_id[:5]}"
+        if any(q.quest_id == qid for q in quests):
+            continue
+        va = villagers[edge.source_id]
+        vb = villagers[edge.target_id]
+        reward_item = VILLAGER_SIGNATURE_ITEM.get(va.id, "chamomile_tea")
+        quest = VillageQuest(
+            questId=qid,
+            title=f"Broker Peace: {va.name} & {vb.name}",
+            description=(
+                f"Tensions hit an embargo between {va.name} and {vb.name} ({edge.affinity}). "
+                f"Deliver Calming Chamomile Tea to {vb.name} to mend their rift and restore village trade!"
+            ),
+            giverId=va.id,
+            targetVillagerId=vb.id,
+            requiredItemId="chamomile_tea",
+            rewardItemId=reward_item,
+            status="OPEN",
+            createdDay=day,
+        )
+        quests.append(quest)
+        if len(quests) > 12:
+            del quests[:-12]
+        return quest, thawed
+    return None, thawed
+
+
+def maybe_award_seasonal_craft_champion(
+    *,
+    villagers: dict[str, VillagerState],
+    market: MarketState,
+    bulletin_board: list[BulletinPost],
+    day: int,
+    game_minute: int,
+) -> str | None:
+    """v2.8: On Day 5 & Day 10, celebrate Willowbrook's Artisan of the Season with reputation & mood boost."""
+    if day not in (5, 10) or not villagers:
+        return None
+    post_id = f"post-champion-d{day}"
+    if any(p.post_id == post_id for p in bulletin_board):
+        return None
+
+    sales_by_seller: dict[str, int] = {}
+    for tx in market.trade_ledger:
+        if tx.seller_id in villagers:
+            sales_by_seller[tx.seller_id] = sales_by_seller.get(tx.seller_id, 0) + 1
+
+    winner = max(
+        villagers.values(),
+        key=lambda v: (sales_by_seller.get(v.id, 0) * 12 + v.reputation + v.gold // 10, v.id),
+    )
+    winner.reputation = clamp_need(winner.reputation + 15)
+    winner.emotion_valence = min(100, max(winner.emotion_valence + 25, 45))
+    if winner.needs.hunger > 18 and winner.needs.energy > 18:
+        winner.mood = "proud"
+    summary = (
+        f"Seasonal Craft Fair Champion (Day {day}): {winner.name} ({winner.role}) "
+        f"honored for outstanding craft & trade (reputation {winner.reputation}/100)!"
+    )
+    bulletin_board.append(
+        BulletinPost(
+            postId=post_id,
+            author="Willowbrook Civic Council",
+            title=f"🏆 Artisan of the Season: {winner.name}!",
+            body=summary,
+            zoneId=ZoneId.TOWN_SQUARE,
+            day=day,
+            gameMinute=game_minute,
+            readBy=[winner.id],
+        )
+    )
+    if len(bulletin_board) > 14:
+        del bulletin_board[:-14]
+    return summary

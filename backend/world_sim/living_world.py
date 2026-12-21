@@ -326,8 +326,11 @@ def upsert_villager_belief(
     return created, debunked_source
 
 
-def produce_villager_work_item(villager: VillagerState) -> str | None:
-    """Craft/harvest 1 unit of a villager's signature item during WORKING blocks (bounded <= 8)."""
+def produce_villager_work_item(
+    villager: VillagerState,
+    weather_condition: WeatherType | None = None,
+) -> str | None:
+    """Craft/harvest 1 unit (+1 weather-driven bonus when stock <= 4) during WORKING blocks (bounded <= 8)."""
     if villager.activity != ActivityType.WORKING or villager.current_zone != villager.work_zone:
         return None
     item_id = VILLAGER_SIGNATURE_ITEM.get(villager.id)
@@ -336,7 +339,22 @@ def produce_villager_work_item(villager: VillagerState) -> str | None:
     cur_qty = villager.inventory.get(item_id, 0)
     if cur_qty >= MAX_VILLAGER_ITEM_STOCK:
         return None
-    villager.inventory[item_id] = cur_qty + 1
+    bonus = 0
+    if cur_qty <= 4 and weather_condition is not None:
+        if weather_condition in (WeatherType.SUNNY, WeatherType.BREEZY) and villager.id in (
+            "tariq-farmer",
+            "mateo-fisher",
+            "mei-herbalist",
+        ):
+            bonus = 1
+        elif weather_condition in (WeatherType.RAIN, WeatherType.THUNDERSTORM) and villager.id in (
+            "bram-blacksmith",
+            "darius-carpenter",
+            "elena-tailor",
+            "priya-potter",
+        ):
+            bonus = 1
+    villager.inventory[item_id] = min(MAX_VILLAGER_ITEM_STOCK, cur_qty + 1 + bonus)
     return item_id
 
 

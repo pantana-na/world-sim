@@ -65,10 +65,12 @@ from world_sim.market_and_conflicts import (
     decay_market_demand,
     evaluate_villager_wants,
     execute_coin_trade,
+    maybe_award_seasonal_craft_champion,
     maybe_evaluate_organic_stance_shift,
     maybe_npc_market_trade,
     maybe_post_villager_town_notice,
     maybe_spawn_emergent_world_conflict,
+    maybe_spawn_reconciliation_quest_and_thaw,
     recompute_market_prices,
     run_eatery_wholesale_orders,
     seed_villager_economy_and_wants,
@@ -904,7 +906,7 @@ class VillageSimulation:
                     )
                     self._last_meal_minute[villager.id] = now_total_step
                 if prod_due:
-                    produce_villager_work_item(villager)
+                    produce_villager_work_item(villager, weather_condition=self.weather.condition)
                     evaluate_villager_wants(villager, self.conflicts, self.day)
                     same_zone_ids = [o.id for o in by_zone.get(villager.current_zone, []) if o.id != villager.id]
                     compute_holistic_emotion(
@@ -1012,6 +1014,7 @@ class VillageSimulation:
                     relationships=self.relationships,
                     day=self.day,
                     game_minute=self.game_minute,
+                    weather_condition=self.weather.condition,
                 )
                 maybe_post_villager_town_notice(
                     villagers=self.villagers,
@@ -1021,6 +1024,22 @@ class VillageSimulation:
                     day=self.day,
                     game_minute=self.game_minute,
                 )
+                maybe_spawn_reconciliation_quest_and_thaw(
+                    villagers=self.villagers,
+                    relationships=self.relationships,
+                    conflicts=self.conflicts,
+                    quests=self.quests,
+                    active_events=self.active_events,
+                    day=self.day,
+                )
+                if self.day in (5, 10) and self.game_minute >= 1080:
+                    maybe_award_seasonal_craft_champion(
+                        villagers=self.villagers,
+                        market=self.market,
+                        bulletin_board=self.bulletin_board,
+                        day=self.day,
+                        game_minute=self.game_minute,
+                    )
 
             # v2.4: Overnight sleep guard — block initiating NPC small talk during quiet night hours (23:15-05:30)!
             is_quiet_night = self.game_minute >= 1395 or self.game_minute < 330

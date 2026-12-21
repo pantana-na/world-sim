@@ -73,13 +73,46 @@ Every free-text input (`chat`, `gift.note`, `bulletin`, `world/events`, and `age
 
 ---
 
-## 4. Quickstart: Python External AI Player & QA Tester Loop
+## 4. Authenticating External AI Agents to Live Direct Cloud Run IAP (`gcloud auth application-default login`)
+
+Direct Cloud Run IAP (`--iap`) rejects raw user OAuth tokens (`401 Invalid JWT audience`), and instead uses Google Cloud's official **Zero-Key Service Account Signed JWT** flow (`IAM Credentials API :signJwt`) backed by your `gcloud auth application-default login` ADC credentials:
+
+- **Provisioned Agent Service Account (Terraform):** `sa-world-sim-agent-nonprod@world-sim-np-202612.iam.gserviceaccount.com` (granted `roles/iap.httpsResourceAccessor` + `roles/run.invoker`, with `roles/iam.serviceAccountTokenCreator` granted strictly to authorized IAP principals — zero static JSON keys).
+- **Required `aud` Claim for Direct Cloud Run IAP:** `https://<YOUR_CLOUD_RUN_HOST>/*` (note the trailing `/*` wildcard so one signed JWT authorizes all `/api/v1/*` paths!).
 
 ```python
+import json, time, urllib.request
+import google.auth, google.auth.transport.requests
 import httpx
 
-BASE = "http://127.0.0.1:8000"  # Or Cloud Run URL with Authorization: Bearer <ID_TOKEN>
-client = httpx.Client(base_url=BASE, timeout=15.0)
+BASE = "https://world-sim-gateway-nonprod-xgj5z7s6ha-as.a.run.app"
+SA = "sa-world-sim-agent-nonprod@world-sim-np-202612.iam.gserviceaccount.com"
+PROJECT_ID = "world-sim-np-202612"
+
+def mint_iap_jwt_via_adc() -> str:
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    creds.refresh(google.auth.transport.requests.Request())
+    now = int(time.time())
+    payload = {"iss": SA, "sub": SA, "aud": f"{BASE}/*", "iat": now, "exp": now + 3600}
+    req = urllib.request.Request(
+        f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{SA}:signJwt",
+        data=json.dumps({"payload": json.dumps(payload)}).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {creds.token}",
+            "Content-Type": "application/json",
+            "x-goog-user-project": PROJECT_ID,
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))["signedJwt"]
+
+# For local dev (ENV=local), omit Authorization header and use BASE = "http://127.0.0.1:8000"
+client = httpx.Client(
+    base_url=BASE,
+    headers={"Authorization": f"Bearer {mint_iap_jwt_via_adc()}"},
+    timeout=30.0,
+)
 
 # 1. Observe the full world & legal affordances
 obs = client.get("/api/v1/agent/observation").json()
@@ -96,7 +129,6 @@ print("Gift result:", gift["summary"])
 
 # 3. Trigger a rainstorm and verify outdoor villagers shelter indoors
 client.post("/api/v1/agent/act", json={"action": "set_weather", "params": {"condition": "RAIN"}}).raise_for_status()
-after_rain = client.get("/api/v1/agent/observation").json()
 
 # 4. File a structured bug report or feature suggestion directly into Willowbrook
 fb = client.post(

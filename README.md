@@ -43,7 +43,9 @@ cd frontend && npm run test && npm run build
 ```
 
 ## Governance & Specifications
+- **Unified Feature SDD:** [`specs/features/SPEC-20261221-WORLD-SIM-UNIFIED.md`](./specs/features/SPEC-20261221-WORLD-SIM-UNIFIED.md)
+- **Re-Baselined System Spec:** [`specs/baseline/world-sim-baseline.md`](./specs/baseline/world-sim-baseline.md)
+- **WAF & SAIF 2.0 Review:** [`docs/waf-saif-review_world-sim.md`](./docs/waf-saif-review_world-sim.md)
 - **Architecture:** [`docs/world-sim-architecture.md`](./docs/world-sim-architecture.md) & [`docs/world-sim-architecture.html`](./docs/world-sim-architecture.html)
-- **Feature SDD:** [`specs/features/SPEC-20261207-VILLAGE-SIM.md`](./specs/features/SPEC-20261207-VILLAGE-SIM.md)
-- **Progress Report:** [`specs/plan/PROGRESS_REPORT_20261207.md`](./specs/plan/PROGRESS_REPORT_20261207.md)
+- **Progress Report:** [`specs/plan/PROGRESS_REPORT_20261221.md`](./specs/plan/PROGRESS_REPORT_20261221.md)
 - **Security Audit:** [`docs/codemender-audit-20261207.md`](./docs/codemender-audit-20261207.md)

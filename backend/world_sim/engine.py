@@ -67,8 +67,10 @@ from world_sim.market_and_conflicts import (
     execute_coin_trade,
     maybe_evaluate_organic_stance_shift,
     maybe_npc_market_trade,
+    maybe_post_villager_town_notice,
     maybe_spawn_emergent_world_conflict,
     recompute_market_prices,
+    run_eatery_wholesale_orders,
     seed_villager_economy_and_wants,
     settle_villager_meal,
     summarize_conflicts_for_villager,
@@ -1002,6 +1004,23 @@ class VillageSimulation:
                     self._emergent_conflicts_by_day[self.day] = (
                         self._emergent_conflicts_by_day.get(self.day, 0) + 1
                     )
+                # v2.7: Recycle surplus Bakery/Inn meal coins to artisan shops & let villagers post organic notices!
+                run_eatery_wholesale_orders(
+                    villagers=self.villagers,
+                    market=self.market,
+                    conflicts=self.conflicts,
+                    relationships=self.relationships,
+                    day=self.day,
+                    game_minute=self.game_minute,
+                )
+                maybe_post_villager_town_notice(
+                    villagers=self.villagers,
+                    market=self.market,
+                    conflicts=self.conflicts,
+                    bulletin_board=self.bulletin_board,
+                    day=self.day,
+                    game_minute=self.game_minute,
+                )
 
             # v2.4: Overnight sleep guard — block initiating NPC small talk during quiet night hours (23:15-05:30)!
             is_quiet_night = self.game_minute >= 1395 or self.game_minute < 330
@@ -1777,8 +1796,9 @@ class VillageSimulation:
                 villager_id,
                 delta_affinity=18 if is_fav else 10,
                 delta_trust=8,
-                gossip=f"Received {item_spec.name} from the visitor!",
+                gossip=f"Received {item_spec.name} from Rowan!",
             )
+            self.player_avatar.reputation = min(100, self.player_avatar.reputation + 2)
             if v.needs.hunger > 18 and v.needs.energy > 18:
                 v.mood = "delighted" if is_fav else "grateful"
             v.needs.social = min(100, v.needs.social + 15)
@@ -1869,6 +1889,7 @@ class VillageSimulation:
                 delta_trust=12,
                 gossip=f"Rowan completed errand: {quest.title}",
             )
+            self.player_avatar.reputation = min(100, self.player_avatar.reputation + 6)
             q_copy = quest.model_copy(deep=True)
             inv_copy = dict(self.player_avatar.inventory)
             snap = self.get_snapshot()
@@ -2275,6 +2296,18 @@ class VillageSimulation:
                 relationships=self.relationships,
                 villagers=self.villagers,
                 active_events=self.active_events,
+                day=self.day,
+                game_minute=self.game_minute,
+            )
+            if result.get("flipFlopPenaltyApplied"):
+                self.player_avatar.reputation = max(0, self.player_avatar.reputation - 10)
+            elif stance == "compromise":
+                self.player_avatar.reputation = min(100, self.player_avatar.reputation + 5)
+            maybe_post_villager_town_notice(
+                villagers=self.villagers,
+                market=self.market,
+                conflicts=self.conflicts,
+                bulletin_board=self.bulletin_board,
                 day=self.day,
                 game_minute=self.game_minute,
             )

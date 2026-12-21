@@ -1138,7 +1138,9 @@ def execute_conflict_lobbying_or_town_vote(
     else:
         winner = "compromise"
         conflict.winning_side = "compromise"
-        apply_conflict_tension_delta(conflict, delta=-20, day=day, note=f"Town Council Compromise: {note}")
+        # v2.7 BUG-V26-02: Cool formal Town Council compromises cleanly to <= 28 (so 5-5 ties at 100 don't bounce back!)
+        conflict.tension = min(28, max(0, conflict.tension - 20))
+        conflict.resolution_note = f"Town Council Compromise: {note}"[:200]
         conflict.status = "COMPROMISED"
         conflict.resolved_day = day
         conflict.policy_effect = f"Balanced compromise adopted ({tallies['compromise']} compromise, {tallies['side_a']}A/{tallies['side_b']}B)"

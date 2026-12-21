@@ -252,6 +252,7 @@ export interface VillagerState {
   coreMemories?: string[];
   needs?: VillagerNeeds;
   gold?: number;
+  reputation?: number;
   inventory?: Record<string, number>;
   knownGossip?: string[];
   beliefs?: VillagerBelief[];

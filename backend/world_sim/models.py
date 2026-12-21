@@ -218,9 +218,9 @@ class TradeTransaction(BaseModel):
     seller_id: str = Field(alias="sellerId", min_length=1, max_length=64)
     item_id: str = Field(alias="itemId", min_length=1, max_length=48)
     quantity: int = Field(ge=1, default=1)
-    unit_price: int = Field(alias="unitPrice", ge=1)
-    total_gold: int = Field(alias="totalGold", ge=1)
-    kind: Literal["NPC_TRADE", "MEAL", "PLAYER_BUY", "PLAYER_SELL"] = "NPC_TRADE"
+    unit_price: int = Field(alias="unitPrice", ge=0)
+    total_gold: int = Field(alias="totalGold", ge=0)
+    kind: Literal["NPC_TRADE", "MEAL", "PLAYER_BUY", "PLAYER_SELL", "WHOLESALE", "BARTER"] = "NPC_TRADE"
     note: str | None = Field(default=None, max_length=180)
 
     model_config = ConfigDict(populate_by_name=True)
@@ -475,6 +475,7 @@ class PlayerAvatarState(BaseModel):
     current_zone: ZoneId = Field(alias="currentZone", default=ZoneId.TOWN_SQUARE)
     facing: Literal["up", "down", "left", "right"] = "down"
     gold: int = Field(default=100, ge=0)
+    reputation: int = Field(default=65, ge=0, le=100)
     inventory: dict[str, int] = Field(default_factory=dict)
     last_bell_minute: int = Field(alias="lastBellMinute", default=-1000)
 
@@ -528,6 +529,7 @@ class VillagerState(BaseModel):
     core_memories: list[str] = Field(alias="coreMemories", default_factory=list, max_length=12)
     needs: VillagerNeeds = Field(default_factory=VillagerNeeds)
     gold: int = Field(default=80, ge=0)
+    reputation: int = Field(default=65, ge=0, le=100)
     inventory: dict[str, int] = Field(default_factory=dict)
     known_gossip: list[str] = Field(alias="knownGossip", default_factory=list, max_length=8)
     beliefs: list[VillagerBelief] = Field(default_factory=list, max_length=12)

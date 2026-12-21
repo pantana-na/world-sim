@@ -14,6 +14,7 @@ from world_sim.living_world import (
     friendly_entity_name,
 )
 from world_sim.models import (
+    BulletinPost,
     ConflictProposal,
     GoalUpdate,
     MarketPriceEntry,
@@ -28,6 +29,7 @@ from world_sim.models import (
     WeatherState,
     WeatherType,
     WorldEvent,
+    ZoneId,
 )
 
 BASE_ITEM_PRICES: dict[str, int] = {
@@ -739,6 +741,34 @@ def settle_villager_meal(
     price_entry = market.prices.get(meal_id)
     meal_price = price_entry.current_price if price_entry else BASE_ITEM_PRICES.get(meal_id, 10)
     if villager.gold < meal_price:
+        # v2.7 Barter Swap: if cash-tight villager carries >= 2 of their signature craft good, swap 1 for a hot meal!
+        sig = VILLAGER_SIGNATURE_ITEM.get(villager.id)
+        if sig and sig != meal_id and villager.inventory.get(sig, 0) >= 2 and host.inventory.get(meal_id, 0) >= 1:
+            villager.inventory[sig] -= 1
+            host.inventory[meal_id] -= 1
+            if host.inventory[meal_id] <= 0:
+                del host.inventory[meal_id]
+            host.inventory[sig] = min(MAX_VILLAGER_ITEM_STOCK, host.inventory.get(sig, 0) + 1)
+            barter_tx = TradeTransaction(
+                txId=_new_id("tx"),
+                day=day,
+                gameMinute=game_minute,
+                buyerId=villager.id,
+                sellerId=host.id,
+                itemId=meal_id,
+                quantity=1,
+                unitPrice=0,
+                totalGold=0,
+                kind="BARTER",
+                note=f"{villager.name} bartered 1x {ITEM_BY_ID[sig].name} for a hot meal from {host.name}",
+            )
+            market.trade_ledger.append(barter_tx)
+            if len(market.trade_ledger) > 40:
+                del market.trade_ledger[:-40]
+            villager.needs.hunger = clamp_need(villager.needs.hunger + 44)
+            villager.reputation = clamp_need(villager.reputation + 1)
+            host.reputation = clamp_need(host.reputation + 1)
+            return f"{villager.name} bartered 1x {ITEM_BY_ID[sig].name} with {host.name} for a hot meal."
         villager.needs.hunger = clamp_need(villager.needs.hunger + 34)
         return f"{villager.name} cooked a simple home meal to save coins."
 
@@ -1315,3 +1345,182 @@ def maybe_evaluate_organic_stance_shift(
                     ),
                 )
     return False
+
+
+# =============================================================================
+# v2.7: Bakery & Inn Wholesale Artisan Restock + Organic Villager Town Notices
+# =============================================================================
+
+_EATERY_SUPPLIERS: dict[str, tuple[str, ...]] = {
+    "clara-baker": (
+        "tariq-farmer",
+        "darius-carpenter",
+        "elena-tailor",
+        "mei-herbalist",
+        "priya-potter",
+    ),
+    "nora-innkeeper": (
+        "mateo-fisher",
+        "bram-blacksmith",
+        "owen-librarian",
+        "tariq-farmer",
+        "priya-potter",
+        "elena-tailor",
+    ),
+}
+
+
+def run_eatery_wholesale_orders(
+    *,
+    villagers: dict[str, VillagerState],
+    market: MarketState,
+    conflicts: list[VillageConflict],
+    relationships: list[RelationshipEdge],
+    day: int,
+    game_minute: int,
+) -> list[str]:
+    """v2.7 BUG-V26-01: Recycle surplus Bakery/Inn meal revenue (>= 130g) into artisan supply orders!"""
+    from world_sim.civic_dynamics import evaluate_trade_relationship_policy
+
+    notes: list[str] = []
+    for buyer_id, supplier_ids in _EATERY_SUPPLIERS.items():
+        buyer = villagers.get(buyer_id)
+        if buyer is None or buyer.gold < 130:
+            continue
+        # Prioritize cash-strapped artisan suppliers with surplus signature goods (>= 2)
+        eligible: list[VillagerState] = []
+        for sid in supplier_ids:
+            sup = villagers.get(sid)
+            sig = VILLAGER_SIGNATURE_ITEM.get(sid)
+            if sup is None or not sig or sup.inventory.get(sig, 0) < 2:
+                continue
+            eligible.append(sup)
+        eligible.sort(key=lambda s: (s.gold, -s.inventory.get(VILLAGER_SIGNATURE_ITEM.get(s.id, ""), 0)))
+
+        orders_placed = 0
+        for sup in eligible:
+            if buyer.gold < 110 or orders_placed >= 2:
+                break
+            sig = VILLAGER_SIGNATURE_ITEM[sup.id]
+            spec = ITEM_BY_ID[sig]
+            price_entry = market.prices.get(sig)
+            raw_price = price_entry.current_price if price_entry else BASE_ITEM_PRICES.get(sig, 12)
+            allowed, unit_price, _reason = evaluate_trade_relationship_policy(
+                buyer_id=buyer.id,
+                seller_id=sup.id,
+                item_id=sig,
+                base_unit_price=raw_price,
+                conflicts=conflicts,
+                relationships=relationships,
+                is_player_trade=False,
+            )
+            if not allowed or buyer.gold < unit_price:
+                continue
+            new_b_gold, new_s_gold, _tx = execute_coin_trade(
+                market=market,
+                buyer_id=buyer.id,
+                buyer_gold=buyer.gold,
+                buyer_inv=buyer.inventory,
+                seller_id=sup.id,
+                seller_gold=sup.gold,
+                seller_inv=sup.inventory,
+                item_id=sig,
+                quantity=1,
+                day=day,
+                game_minute=game_minute,
+                kind="WHOLESALE",
+                unit_price_override=unit_price,
+                note=f"{buyer.name} placed wholesale supply order for {spec.name} from {sup.name}",
+            )
+            buyer.gold = new_b_gold
+            sup.gold = new_s_gold
+            # Consume kitchen/upkeep supply into shop operations so pantry never overflows stock cap
+            if buyer.inventory.get(sig, 0) > 3:
+                buyer.inventory[sig] -= 1
+            buyer.reputation = clamp_need(buyer.reputation + 1)
+            sup.reputation = clamp_need(sup.reputation + 1)
+            orders_placed += 1
+            notes.append(f"{buyer.name} ordered {spec.name} from {sup.name} ({unit_price}g).")
+    return notes
+
+
+def maybe_post_villager_town_notice(
+    *,
+    villagers: dict[str, VillagerState],
+    market: MarketState,
+    conflicts: list[VillageConflict],
+    bulletin_board: list[BulletinPost],
+    day: int,
+    game_minute: int,
+) -> BulletinPost | None:
+    """v2.7: Allow villagers to organically post trade ads & civic reactions (capped <= 2/day village-wide)."""
+    organic_today = sum(
+        1 for p in bulletin_board if p.day == day and p.post_id.startswith("post-villager-")
+    )
+    if organic_today >= 2:
+        return None
+
+    # 1. Recently resolved Town Council Vote civic reaction notice
+    for c in conflicts:
+        if c.status in ("RESOLVED", "COMPROMISED") and c.resolved_day == day and c.policy_effect:
+            post_id = f"post-villager-vote-{c.conflict_id[-6:]}-d{day}"
+            if any(p.post_id == post_id for p in bulletin_board):
+                continue
+            author_id = (c.side_a_ids[0] if c.winning_side == "side_a" and c.side_a_ids else (
+                c.side_b_ids[0] if c.winning_side == "side_b" and c.side_b_ids else (
+                    c.side_a_ids[0] if c.side_a_ids else None
+                )
+            ))
+            author = villagers.get(author_id or "")
+            if author is None:
+                continue
+            post = BulletinPost(
+                postId=post_id,
+                author=f"{author.name} ({author.role})",
+                title=f"Civic Update: {c.title[:48]}",
+                body=f"The Village Council has spoken: {c.policy_effect}. Let us keep Willowbrook thriving together.",
+                zoneId=ZoneId.TOWN_SQUARE,
+                day=day,
+                gameMinute=game_minute,
+                readBy=[author.id],
+            )
+            bulletin_board.append(post)
+            if len(bulletin_board) > 14:
+                del bulletin_board[:-14]
+            return post
+
+    # 2. Artisan Shop Trade Ad when holding abundant signature stock (>= 7) and low cash (<= 55g)
+    candidates = [
+        v
+        for v in villagers.values()
+        if v.gold <= 55 and v.inventory.get(VILLAGER_SIGNATURE_ITEM.get(v.id, ""), 0) >= 7
+    ]
+    candidates.sort(key=lambda v: v.gold)
+    for v in candidates:
+        sig = VILLAGER_SIGNATURE_ITEM.get(v.id)
+        if not sig or sig not in ITEM_BY_ID:
+            continue
+        post_id = f"post-villager-ad-{v.id[:6]}-d{day}"
+        if any(p.post_id == post_id for p in bulletin_board):
+            continue
+        spec = ITEM_BY_ID[sig]
+        price_entry = market.prices.get(sig)
+        price = price_entry.current_price if price_entry else BASE_ITEM_PRICES.get(sig, 12)
+        post = BulletinPost(
+            postId=post_id,
+            author=f"{v.name} ({v.role})",
+            title=f"Shop Special: Fresh {spec.name} ({price}g)",
+            body=(
+                f"Plenty of fresh {spec.name} ready today ({v.inventory.get(sig, 0)} in stock at {price}g). "
+                f"Stop by or barter fair craft goods!"
+            ),
+            zoneId=ZoneId.TOWN_SQUARE,
+            day=day,
+            gameMinute=game_minute,
+            readBy=[v.id],
+        )
+        bulletin_board.append(post)
+        if len(bulletin_board) > 14:
+            del bulletin_board[:-14]
+        return post
+    return None

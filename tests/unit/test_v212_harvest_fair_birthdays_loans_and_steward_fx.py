@@ -211,3 +211,26 @@ def test_bug_v2121_01_active_loan_pinned_in_world_context_and_v2121_02_sleep_hun
     sim.step_deterministic(ticks=1, persist=False)
     assert bram.needs.hunger >= 25
 
+
+def test_all_ten_villagers_resting_and_working_targets_inside_40x30_zone_bounds() -> None:
+    from world_sim.models import ActivityType
+    from world_sim.village_map import ZONE_BY_ID
+
+    sim = VillageSimulation(repository=SqliteWorldRepository(":memory:"))
+    vlist = list(sim.villagers.values())
+    assert len(vlist) == 10
+    for idx, v in enumerate(vlist):
+        for act in (ActivityType.SLEEPING, ActivityType.WORKING):
+            blk = next(b for b in v.schedule if b.activity == act)
+            target = sim._pick_zone_target_tile(blk.zone_id, idx)
+            bounds = ZONE_BY_ID[blk.zone_id].bounds
+            assert bounds["x"] <= target.x < bounds["x"] + bounds["width"], (
+                f"{v.name} {act} x={target.x} outside {blk.zone_id} {bounds}"
+            )
+            assert bounds["y"] <= target.y < bounds["y"] + bounds["height"], (
+                f"{v.name} {act} y={target.y} outside {blk.zone_id} {bounds}"
+            )
+            assert sim.vmap.walkable[target.y][target.x] is True
+            assert sim.vmap.layers["roofs"][target.y][target.x] == -1
+
+

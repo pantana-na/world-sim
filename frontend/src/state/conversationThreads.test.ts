@@ -167,10 +167,10 @@ describe('conversationThreads property-based tests (fast-check)', () => {
   it('manhattanDistance is always non-negative and symmetric', () => {
     fc.assert(
       fc.property(
-        fc.integer({ min: 0, max: 31 }),
-        fc.integer({ min: 0, max: 23 }),
-        fc.integer({ min: 0, max: 31 }),
-        fc.integer({ min: 0, max: 23 }),
+        fc.integer({ min: 0, max: 39 }),
+        fc.integer({ min: 0, max: 29 }),
+        fc.integer({ min: 0, max: 39 }),
+        fc.integer({ min: 0, max: 29 }),
         (x1, y1, x2, y2) => {
           const d1 = manhattanDistance({ x: x1, y: y1 }, { x: x2, y: y2 });
           const d2 = manhattanDistance({ x: x2, y: y2 }, { x: x1, y: y1 });

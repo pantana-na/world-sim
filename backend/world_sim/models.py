@@ -291,6 +291,8 @@ class WorldContextBrief(BaseModel):
     market_summary: str | None = Field(alias="marketSummary", default=None)
     emotion_summary: str | None = Field(alias="emotionSummary", default=None)
     active_consequences: list[str] = Field(alias="activeConsequences", default_factory=list)
+    reputation_summary: str | None = Field(alias="reputationSummary", default=None)
+    active_projects: list[str] = Field(alias="activeProjects", default_factory=list)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -573,6 +575,31 @@ class MemoryEntry(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+class CooperativeProject(BaseModel):
+    """v2.9 Cooperative Village Guild Project pooling craft goods & construction wages."""
+
+    project_id: str = Field(alias="projectId", min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=100)
+    description: str = Field(min_length=1, max_length=240)
+    target_points: int = Field(alias="targetPoints", ge=1, default=8)
+    progress_points: int = Field(alias="progressPoints", ge=0, default=0)
+    required_items: list[str] = Field(alias="requiredItems", default_factory=list)
+    lead_builder_id: str = Field(alias="leadBuilderId", min_length=1, max_length=64)
+    contributors: list[str] = Field(default_factory=list)
+    status: Literal["ACTIVE", "COMPLETED"] = "ACTIVE"
+    completed_day: int | None = Field(alias="completedDay", default=None)
+    reward_buff: str = Field(alias="rewardBuff", default="+10 village civic pride & trade harmony")
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class ProjectContributeRequest(BaseModel):
+    item_id: str | None = Field(alias="itemId", default=None, max_length=48)
+    gold_amount: int = Field(alias="goldAmount", default=0, ge=0, le=100)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
 class WorldSnapshot(BaseModel):
     world_id: str = Field(alias="worldId", default="willowbrook-v1")
     day: int = Field(ge=1, default=1)
@@ -595,6 +622,7 @@ class WorldSnapshot(BaseModel):
     recent_feedback: list[AgentFeedbackItem] = Field(alias="recentFeedback", default_factory=list)
     market: MarketState = Field(default_factory=MarketState)
     conflicts: list[VillageConflict] = Field(default_factory=list)
+    projects: list[CooperativeProject] = Field(default_factory=list)
     day_weather_counts: dict[str, int] = Field(alias="dayWeatherCounts", default_factory=dict)
 
     model_config = ConfigDict(populate_by_name=True)

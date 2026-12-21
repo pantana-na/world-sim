@@ -736,6 +736,24 @@ export function App() {
     }
   }
 
+  async function contributeProject(
+    projectId: string,
+    payload: { goldAmount?: number; itemId?: string },
+  ): Promise<void> {
+    const res = await fetch(`/api/v1/world/projects/${projectId}/contribute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const body = await safeJson(res);
+    if (res.ok) {
+      soundRef.current?.playChime(body.completedNow ? 988 : 740);
+      setActionToast(String(body.note ?? '🏗️ Contributed to village guild project!'));
+    } else {
+      setActionToast(String(body.detail ?? 'Project contribution failed'));
+    }
+  }
+
   async function submitMarketTrade(side: 'buy' | 'sell'): Promise<void> {
     const res = await fetch(`/api/v1/world/market/${side}`, {
       method: 'POST',
@@ -818,6 +836,8 @@ export function App() {
   const activeWorldEvent = state.snapshot?.activeEvents?.find((e) => e.active) ?? null;
   const playerInv = state.snapshot?.playerAvatar?.inventory ?? {};
   const playerGold = state.snapshot?.playerAvatar?.gold ?? 100;
+  const playerReputation = state.snapshot?.playerAvatar?.reputation ?? 50;
+  const projects = state.snapshot?.projects ?? [];
   const market = state.snapshot?.market;
   const conflicts = state.snapshot?.conflicts ?? [];
   const activeConflictCount = conflicts.filter(
@@ -867,6 +887,9 @@ export function App() {
           )}
           <span className="gold-pill" title="Your village coin wallet">
             💰 {playerGold}g
+          </span>
+          <span className="gold-pill" title="Rowan's village credibility & reputation (0–100)">
+            ⭐ {playerReputation}
           </span>
         </div>
 
@@ -1514,6 +1537,9 @@ export function App() {
                     </h2>
                     <div className="row-gap-tight">
                       <span className="gold-pill-sm">💰 {selectedVillager.gold ?? 80}g</span>
+                      <span className="gold-pill-sm" title="Village Reputation (0–100)">
+                        ⭐ {selectedVillager.reputation ?? 50}
+                      </span>
                       <span className="mood">{selectedVillager.mood}</span>
                       <button
                         type="button"
@@ -2078,6 +2104,75 @@ export function App() {
                       })
                     )}
                   </div>
+                  {projects.length > 0 && (
+                    <>
+                      <h3 className="section-gap">🏗️ Cooperative Guild Projects</h3>
+                      <div className="stack-list">
+                        {projects.map((p) => {
+                          const pct = Math.min(
+                            100,
+                            Math.round((p.progressPoints / Math.max(1, p.targetPoints)) * 100),
+                          );
+                          const matchingItem = p.requiredItems.find(
+                            (iid) => (playerInv[iid] ?? 0) > 0,
+                          );
+                          return (
+                            <div key={p.projectId} className="turn">
+                              <div className="row-between">
+                                <strong>{p.title}</strong>
+                                <span
+                                  className={
+                                    p.status === 'COMPLETED' ? 'belief-tag verified' : 'mood'
+                                  }
+                                >
+                                  {p.progressPoints}/{p.targetPoints} ({p.status})
+                                </span>
+                              </div>
+                              <div className="bar-track">
+                                <div className="bar-fill" style={{ width: `${pct}%` }} />
+                              </div>
+                              <p>{p.description}</p>
+                              <span className="muted">
+                                Lead: {villagerNameById.get(p.leadBuilderId) ?? p.leadBuilderId} •
+                                Materials:{' '}
+                                {p.requiredItems
+                                  .map((iid) => itemNameById.get(iid)?.name ?? iid)
+                                  .join(', ')}
+                              </span>
+                              {p.status !== 'COMPLETED' && (
+                                <div className="row-gap">
+                                  <button
+                                    type="button"
+                                    className="btn primary"
+                                    disabled={playerGold < 15}
+                                    onClick={() =>
+                                      void contributeProject(p.projectId, { goldAmount: 15 })
+                                    }
+                                  >
+                                    🪙 Fund 15g
+                                  </button>
+                                  {matchingItem && (
+                                    <button
+                                      type="button"
+                                      className="btn"
+                                      onClick={() =>
+                                        void contributeProject(p.projectId, {
+                                          itemId: matchingItem,
+                                        })
+                                      }
+                                    >
+                                      📦 Supply{' '}
+                                      {itemNameById.get(matchingItem)?.name ?? matchingItem}
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
                   <h3 className="section-gap">Village Quests</h3>
                   <div className="stack-list">
                     {(state.snapshot?.quests ?? []).map((q) => (

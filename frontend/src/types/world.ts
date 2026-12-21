@@ -198,6 +198,7 @@ export interface PlayerAvatarState {
   currentZone: ZoneId;
   facing: 'up' | 'down' | 'left' | 'right';
   gold?: number;
+  reputation?: number;
   inventory: Record<string, number>;
   lastBellMinute: number;
 }
@@ -284,6 +285,20 @@ export interface MemoryEntry {
   createdAt: string;
 }
 
+export interface CooperativeProject {
+  projectId: string;
+  title: string;
+  description: string;
+  targetPoints: number;
+  progressPoints: number;
+  requiredItems: string[];
+  leadBuilderId: string;
+  contributors: string[];
+  status: 'ACTIVE' | 'COMPLETED';
+  completedDay?: number | null;
+  rewardBuff: string;
+}
+
 export interface WorldSnapshot {
   worldId: string;
   day: number;
@@ -303,6 +318,7 @@ export interface WorldSnapshot {
   recentFeedback?: AgentFeedbackItem[];
   market?: MarketState;
   conflicts?: VillageConflict[];
+  projects?: CooperativeProject[];
 }
 
 export interface ZoneMetadata {

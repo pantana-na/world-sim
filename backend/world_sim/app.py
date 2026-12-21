@@ -41,6 +41,7 @@ from world_sim.models import (
     PlayerChatRequest,
     PlayerChatResponse,
     PlayerMoveRequest,
+    ProjectContributeRequest,
     ResetRequest,
     WeatherState,
     WeatherUpdateRequest,
@@ -979,6 +980,27 @@ def create_app(
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @app.post("/api/v1/world/projects/{project_id}/contribute", tags=["World"])
+    async def contribute_world_project(
+        request: Request,
+        project_id: str,
+        body: ProjectContributeRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        target = _resolve_sim(request)
+        try:
+            res = await target.contribute_project_async(
+                project_id=project_id,
+                item_id=body.item_id,
+                gold_amount=body.gold_amount,
+                caller_email=caller,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return JSONResponse(status_code=status.HTTP_200_OK, content=res)
 
     @app.get("/api/v1/tts/voices", tags=["Voice & Audio"])
     async def get_tts_voices(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:

@@ -146,6 +146,8 @@ export class VillageSoundscape {
   private musicEnabled = true;
   private sfxEnabled = true;
   private voiceEnabled = true;
+  private musicVolume = 0.24;
+  private sfxVolume = 0.85;
 
   private musicGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
@@ -267,6 +269,20 @@ export class VillageSoundscape {
     this.sfxEnabled = on;
     this.applySpatialMix();
     this.publishState();
+  }
+
+  public setMusicVolume(level: number): void {
+    this.musicVolume = Math.max(0, Math.min(1, level)) * 0.4;
+    if (this.musicGain && this.ctx && this.enabled && this.musicEnabled) {
+      this.musicGain.gain.setTargetAtTime(this.ttsPlaying ? this.musicVolume * 0.35 : this.musicVolume, this.ctx.currentTime, 0.15);
+    }
+  }
+
+  public setSfxVolume(level: number): void {
+    this.sfxVolume = Math.max(0, Math.min(1, level));
+    if (this.sfxGain && this.ctx) {
+      this.sfxGain.gain.setTargetAtTime(this.sfxVolume, this.ctx.currentTime, 0.15);
+    }
   }
 
   public skipTrack(): MusicTrackSpec {

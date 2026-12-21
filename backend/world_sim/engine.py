@@ -59,9 +59,11 @@ from world_sim.market_and_conflicts import (
     archive_stale_emergent_conflicts,
     compute_opposing_faction_friction,
     consume_villager_daily_items,
+    contribute_to_project,
     create_emergent_conflict,
     create_initial_conflicts,
     create_initial_market,
+    create_initial_projects,
     decay_market_demand,
     evaluate_villager_wants,
     execute_coin_trade,
@@ -71,6 +73,7 @@ from world_sim.market_and_conflicts import (
     maybe_post_villager_town_notice,
     maybe_spawn_emergent_world_conflict,
     maybe_spawn_reconciliation_quest_and_thaw,
+    maybe_villager_contribute_to_project,
     recompute_market_prices,
     run_eatery_wholesale_orders,
     seed_villager_economy_and_wants,
@@ -90,6 +93,7 @@ from world_sim.models import (
     ChronicleEdition,
     CognitiveStatus,
     ConflictProposal,
+    CooperativeProject,
     DialogueTurn,
     EventProposal,
     GiftResponse,
@@ -191,6 +195,9 @@ class VillageSimulation:
             self.conflicts: list[VillageConflict] = (
                 list(loaded.conflicts) if loaded.conflicts else create_initial_conflicts()
             )
+            self.projects: list[CooperativeProject] = (
+                list(loaded.projects) if loaded.projects else create_initial_projects()
+            )
             for k, v_cnt in (loaded.day_weather_counts or {}).items():
                 try:
                     self._day_weather_counts[WeatherType(k)] = int(v_cnt)
@@ -228,6 +235,7 @@ class VillageSimulation:
             self.recent_feedback = []
             self.market = create_initial_market(self.villagers)
             self.conflicts = create_initial_conflicts()
+            self.projects = create_initial_projects()
             align_relationships_with_conflicts(self.relationships, self.conflicts)
             self.repo.save_snapshot(self.get_snapshot())
         try:
@@ -327,6 +335,25 @@ class VillageSimulation:
             if c.active_consequences and (villager.id in c.side_a_ids or villager.id in c.side_b_ids or c.is_open_conflict):
                 consequences.extend(c.active_consequences[:2])
         consequences.extend(self.market.active_modifiers[:2])
+
+        def _cred_tier(score: int) -> str:
+            if score >= 75:
+                return "Trusted Pillar"
+            if score >= 45:
+                return "Steady Neighbor"
+            return "Low-Credibility / Skeptical"
+
+        rep_parts = [f"Your reputation={villager.reputation}/100 ({_cred_tier(villager.reputation)})"]
+        if counterpart_id == "player":
+            pr = self.player_avatar.reputation
+            rep_parts.append(f"Rowan credibility={pr}/100 ({_cred_tier(pr)})")
+        elif counterpart_id and counterpart_id in self.villagers:
+            cr = self.villagers[counterpart_id].reputation
+            rep_parts.append(f"{self.villagers[counterpart_id].name} credibility={cr}/100 ({_cred_tier(cr)})")
+        project_lines = [
+            f"{p.title} ({p.progress_points}/{p.target_points} pts, {p.status})"
+            for p in self.projects
+        ]
         return WorldContextBrief(
             weatherCondition=self.weather.condition.value,
             weatherDescription=self.weather.description,
@@ -346,6 +373,8 @@ class VillageSimulation:
             marketSummary=summarize_market_for_prompt(self.market),
             emotionSummary=emotion_summary,
             activeConsequences=consequences[:4],
+            reputationSummary="; ".join(rep_parts),
+            activeProjects=project_lines,
         )
 
     def _apply_conflict_updates_locked(
@@ -397,8 +426,12 @@ class VillageSimulation:
         if gossip_entry not in villager.known_gossip:
             villager.known_gossip = [*villager.known_gossip, gossip_entry][-8:]
         if debunked_source and debunked_source != villager.id:
-            # Caught spreading a false rumor — penalize trust & affinity toward the rumor source
-            target_id = "player" if debunked_source.lower() in ("player", "visitor") else debunked_source
+            # Caught spreading a false rumor — penalize trust, affinity & credibility/reputation!
+            target_id = "player" if debunked_source.lower() in ("player", "visitor", "rowan") else debunked_source
+            if target_id == "player":
+                self.player_avatar.reputation = max(0, self.player_avatar.reputation - 8)
+            elif target_id in self.villagers:
+                self.villagers[target_id].reputation = max(0, self.villagers[target_id].reputation - 8)
             if target_id == "player" or target_id in self.villagers:
                 adjust_relationship(
                     self.relationships,
@@ -491,6 +524,7 @@ class VillageSimulation:
             recentFeedback=list(self.recent_feedback[:30]),
             market=self.market.model_copy(deep=True),
             conflicts=list(self.conflicts),
+            projects=list(self.projects),
             dayWeatherCounts={k.value: v for k, v in self._day_weather_counts.items()},
         )
 
@@ -704,6 +738,7 @@ class VillageSimulation:
                     )
                     self.conflicts = fallback_conflicts
                 self._last_reset_conflict_titles = {c.title for c in self.conflicts}
+                self.projects = create_initial_projects()
                 align_relationships_with_conflicts(self.relationships, self.conflicts)
                 sync_conflict_crisis_and_consequences(
                     conflicts=self.conflicts,
@@ -1031,6 +1066,15 @@ class VillageSimulation:
                     quests=self.quests,
                     active_events=self.active_events,
                     day=self.day,
+                )
+                maybe_villager_contribute_to_project(
+                    projects=self.projects,
+                    villagers=self.villagers,
+                    relationships=self.relationships,
+                    active_events=self.active_events,
+                    bulletin_board=self.bulletin_board,
+                    day=self.day,
+                    game_minute=self.game_minute,
                 )
                 if self.day in (5, 10) and self.game_minute >= 1080:
                     maybe_award_seasonal_craft_champion(
@@ -2347,6 +2391,46 @@ class VillageSimulation:
         await self._repo_call(self.repo.save_snapshot, snap)
         await self._notify_snapshot(snap)
         return result
+
+    async def contribute_project_async(
+        self,
+        *,
+        project_id: str,
+        item_id: str | None = None,
+        gold_amount: int = 0,
+        caller_email: str = "",
+    ) -> dict[str, Any]:
+        """Allow Rowan to contribute craft goods or construction wages to a Cooperative Guild Project."""
+        _ = caller_email
+        async with self._lock:
+            proj = next((p for p in self.projects if p.project_id == project_id), None)
+            if proj is None:
+                raise KeyError(f"Unknown project_id: {project_id}")
+            new_gold, res = contribute_to_project(
+                project=proj,
+                contributor_id="player",
+                contributor_gold=self.player_avatar.gold,
+                contributor_inv=self.player_avatar.inventory,
+                villagers=self.villagers,
+                relationships=self.relationships,
+                active_events=self.active_events,
+                bulletin_board=self.bulletin_board,
+                day=self.day,
+                game_minute=self.game_minute,
+                item_id=item_id,
+                gold_amount=gold_amount,
+            )
+            self.player_avatar.gold = new_gold
+            self.player_avatar.reputation = min(100, self.player_avatar.reputation + 5)
+            snap = self.get_snapshot()
+        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._notify_snapshot(snap)
+        return {
+            **res,
+            "playerGold": snap.player_avatar.gold,
+            "playerReputation": snap.player_avatar.reputation,
+            "playerInventory": dict(snap.player_avatar.inventory),
+        }
 
     def get_agent_history(self) -> AgentHistoryPayload:
         """Export structured dialogue, adapted schedules, market, conflicts, beliefs & Chronicle."""

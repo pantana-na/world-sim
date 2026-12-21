@@ -16,6 +16,7 @@ from world_sim.living_world import (
 from world_sim.models import (
     BulletinPost,
     ConflictProposal,
+    CooperativeProject,
     GoalUpdate,
     MarketPriceEntry,
     MarketState,
@@ -1659,3 +1660,222 @@ def maybe_award_seasonal_craft_champion(
     if len(bulletin_board) > 14:
         del bulletin_board[:-14]
     return summary
+
+
+# =============================================================================
+# v2.9: Cooperative Village Guild Projects (Exact Coin Conservation + Civic Buffs)
+# =============================================================================
+
+
+def create_initial_projects() -> list[CooperativeProject]:
+    """Seed 2 cooperative village landmark builds pooling craft goods & artisan wages."""
+    return [
+        CooperativeProject(
+            projectId="proj-creek-bridge",
+            title="Willow Creek Footbridge Restoration",
+            description=(
+                "Pool Seasoned Oak Planks, Forged Iron Hinges, or construction wages with Darius & Bram "
+                "to rebuild the scenic Willow Creek footbridge."
+            ),
+            targetPoints=8,
+            progressPoints=0,
+            requiredItems=["oak_planks", "iron_hinges"],
+            leadBuilderId="darius-carpenter",
+            contributors=[],
+            status="ACTIVE",
+            rewardBuff="Village Dedication Festival, +8 reputation & +10 grudge thaw",
+        ),
+        CooperativeProject(
+            projectId="proj-square-canopy",
+            title="Starlight Square Lantern Canopy",
+            description=(
+                "Pool Glazed Clay Lanterns, Woven Linen Cloaks, or artisan wages with Priya & Elena "
+                "to string a weatherproof lantern canopy across Town Square."
+            ),
+            targetPoints=8,
+            progressPoints=0,
+            requiredItems=["glazed_lanterns", "linen_cloaks"],
+            leadBuilderId="priya-potter",
+            contributors=[],
+            status="ACTIVE",
+            rewardBuff="Evening Square Festival, +8 reputation & +10 grudge thaw",
+        ),
+    ]
+
+
+def contribute_to_project(
+    *,
+    project: CooperativeProject,
+    contributor_id: str,
+    contributor_gold: int,
+    contributor_inv: dict[str, int],
+    villagers: dict[str, VillagerState],
+    relationships: list[RelationshipEdge],
+    active_events: list[WorldEvent],
+    bulletin_board: list[BulletinPost],
+    day: int,
+    game_minute: int,
+    item_id: str | None = None,
+    gold_amount: int = 0,
+) -> tuple[int, dict[str, object]]:
+    """Apply a material or wage contribution to a CooperativeProject with strict gold conservation."""
+    if project.status == "COMPLETED":
+        raise ValueError(f"Project '{project.title}' is already completed")
+
+    points_added = 0
+    new_gold = contributor_gold
+    desc_parts: list[str] = []
+
+    if item_id:
+        if item_id not in project.required_items:
+            raise ValueError(f"{item_id} is not needed for {project.title} (needs {project.required_items})")
+        if contributor_inv.get(item_id, 0) <= 0:
+            raise ValueError(f"Insufficient {ITEM_BY_ID[item_id].name} to contribute")
+        contributor_inv[item_id] -= 1
+        if contributor_inv[item_id] <= 0:
+            del contributor_inv[item_id]
+        points_added += 2
+        desc_parts.append(f"1x {ITEM_BY_ID[item_id].name}")
+
+    if gold_amount > 0:
+        if new_gold < gold_amount:
+            raise ValueError(f"Insufficient gold ({new_gold}g < {gold_amount}g)")
+        # Pay construction wages directly to the project's lead artisan builder (exact coin conservation!)
+        lead = villagers.get(project.lead_builder_id)
+        if lead is not None and lead.id != contributor_id:
+            new_gold -= gold_amount
+            lead.gold += gold_amount
+            points_added += max(1, gold_amount // 15)
+            desc_parts.append(f"{gold_amount}g builder wages to {lead.name}")
+        else:
+            raise ValueError("Lead builder must contribute craft materials rather than paying themselves")
+
+    if points_added <= 0:
+        raise ValueError("Provide either a required itemId or positive goldAmount")
+
+    project.progress_points = min(project.target_points, project.progress_points + points_added)
+    cname = friendly_entity_name(contributor_id, {vid: v.name for vid, v in villagers.items()})
+    if cname not in project.contributors:
+        project.contributors.append(cname)
+    if contributor_id in villagers:
+        villagers[contributor_id].reputation = clamp_need(villagers[contributor_id].reputation + 4)
+
+    just_completed = False
+    if project.progress_points >= project.target_points:
+        just_completed = True
+        project.status = "COMPLETED"
+        project.completed_day = day
+        # Dedication Festival + village-wide reputation, mood & grudge thaw!
+        active_events.append(
+            WorldEvent(
+                eventId=_new_id(f"evt-proj-d{day}"),
+                title=f"Grand Opening: {project.title}",
+                description=f"Willowbrook celebrates completing {project.title} thanks to {', '.join(project.contributors[:5])}!",
+                kind="FESTIVAL",
+                zoneId=ZoneId.TOWN_SQUARE,
+                day=day,
+                startMinute=game_minute,
+                endMinute=min(1440, game_minute + 90),
+                createdBy="village-guild",
+                active=True,
+            )
+        )
+        bulletin_board.append(
+            BulletinPost(
+                postId=f"post-project-{project.project_id[-6:]}-d{day}",
+                author="Willowbrook Guild Council",
+                title=f"🏗️ Landmark Completed: {project.title}!",
+                body=f"Contributors ({', '.join(project.contributors[:6])}) completed {project.title}! {project.reward_buff}.",
+                zoneId=ZoneId.TOWN_SQUARE,
+                day=day,
+                gameMinute=game_minute,
+                readBy=[],
+            )
+        )
+        if len(bulletin_board) > 14:
+            del bulletin_board[:-14]
+        for v in villagers.values():
+            v.reputation = clamp_need(v.reputation + 8)
+            v.emotion_valence = min(100, v.emotion_valence + 15)
+            if v.needs.hunger > 18 and v.needs.energy > 18:
+                v.mood = "proud"
+        for edge in relationships:
+            if edge.affinity < 0:
+                adjust_relationship(
+                    relationships,
+                    edge.source_id,
+                    edge.target_id,
+                    delta_affinity=10,
+                    delta_trust=6,
+                    gossip=f"United celebrating {project.title}",
+                )
+
+    return new_gold, {
+        "project": project.model_dump(mode="json", by_alias=True),
+        "pointsAdded": points_added,
+        "summary": f"{cname} contributed {' & '.join(desc_parts)} to {project.title}.",
+        "completed": just_completed,
+    }
+
+
+def maybe_villager_contribute_to_project(
+    *,
+    projects: list[CooperativeProject],
+    villagers: dict[str, VillagerState],
+    relationships: list[RelationshipEdge],
+    active_events: list[WorldEvent],
+    bulletin_board: list[BulletinPost],
+    day: int,
+    game_minute: int,
+) -> str | None:
+    """Allow hopeful villagers with surplus materials or cash (>= 125g) to organically build village landmarks."""
+    if game_minute < 480 or game_minute > 1200:
+        return None
+    active = [p for p in projects if p.status == "ACTIVE"]
+    if not active:
+        return None
+    proj = active[0]
+    # Prefer material contribution first from a villager holding >= 4 of a required item
+    for v in villagers.values():
+        if v.emotion_valence < 0:
+            continue
+        for req_item in proj.required_items:
+            if v.inventory.get(req_item, 0) >= 4:
+                new_g, info = contribute_to_project(
+                    project=proj,
+                    contributor_id=v.id,
+                    contributor_gold=v.gold,
+                    contributor_inv=v.inventory,
+                    villagers=villagers,
+                    relationships=relationships,
+                    active_events=active_events,
+                    bulletin_board=bulletin_board,
+                    day=day,
+                    game_minute=game_minute,
+                    item_id=req_item,
+                )
+                v.gold = new_g
+                return str(info["summary"])
+    # Otherwise, a flush villager (>= 125g, not the lead builder) funds 15g in construction wages!
+    flush = sorted(
+        [v for v in villagers.values() if v.gold >= 125 and v.id != proj.lead_builder_id and v.emotion_valence >= 0],
+        key=lambda x: -x.gold,
+    )
+    if flush:
+        donor = flush[0]
+        new_g, info = contribute_to_project(
+            project=proj,
+            contributor_id=donor.id,
+            contributor_gold=donor.gold,
+            contributor_inv=donor.inventory,
+            villagers=villagers,
+            relationships=relationships,
+            active_events=active_events,
+            bulletin_board=bulletin_board,
+            day=day,
+            game_minute=game_minute,
+            gold_amount=15,
+        )
+        donor.gold = new_g
+        return str(info["summary"])
+    return None

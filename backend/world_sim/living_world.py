@@ -589,8 +589,16 @@ def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
         if n.hunger > SLEEP_HUNGER_FLOOR:
             n.hunger = max(SLEEP_HUNGER_FLOOR, n.hunger - max(1, step // 4))
     elif villager.activity == ActivityType.EATING:
-        n.hunger = clamp_need(n.hunger + step * 14)
-        n.energy = clamp_need(n.energy + step * 2)
+        # v2.14 BUG-V213-06: Broke villagers carrying no food don't magically recover +70 free hunger during EATING!
+        has_food = any(
+            villager.inventory.get(fid, 0) > 0
+            for fid in ("hearth_stew", "river_trout", "rosemary_sourdough", "wild_berries")
+        )
+        can_afford_meal = has_food or villager.gold >= 10 or (
+            villager.id in ("nora-innkeeper", "clara-baker") and villager.current_zone == villager.work_zone
+        )
+        n.hunger = clamp_need(n.hunger + step * (14 if can_afford_meal else 4))
+        n.energy = clamp_need(n.energy + step * (2 if can_afford_meal else 1))
     elif villager.activity == ActivityType.SOCIALIZING:
         n.social = clamp_need(n.social + step * 4)
         n.inspiration = clamp_need(n.inspiration + max(1, step))
@@ -609,11 +617,17 @@ def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
         n.energy = clamp_need(n.energy - max(1, step // 4))
         n.hunger = clamp_need(n.hunger - (step // 4))
 
-    # v2.10 BUG-V29-03: Immediate physiological mood sync prevents hungry-yet-positive lag between 8m & 60m ticks!
+    # v2.10/v2.14: Immediate physiological mood sync prevents hungry/exhausted-yet-positive lag!
     if n.hunger <= 20 and villager.mood.lower() not in {
         "hungry", "exhausted", "angry", "frustrated", "bitter", "stressed", "defiant", "guarded", "tense",
     }:
         villager.mood = "hungry"
+        villager.emotion_valence = min(villager.emotion_valence, -15)
+    elif n.energy <= 20 and villager.activity != ActivityType.SLEEPING and villager.mood.lower() not in {
+        "hungry", "exhausted", "angry", "frustrated", "bitter", "stressed", "defiant", "guarded", "tense",
+    }:
+        villager.mood = "exhausted"
+        villager.emotion_valence = min(villager.emotion_valence, -12)
 
 
 def maybe_apply_need_detour(
@@ -842,19 +856,22 @@ def build_chronicle_edition(
     day_weather_counts: dict[WeatherType, int] | None = None,
     villager_names: dict[str, str] | None = None,
     extra_highlights: list[str] | None = None,
+    day_dialogue_count: int | None = None,
 ) -> ChronicleEdition:
-    """Synthesize the deterministic morning edition of The Willowbrook Chronicle (v2.2 day-filtered)."""
-    # Only include events that actually occurred on `day` (never future scheduled events!)
+    """Synthesize the deterministic morning edition of The Willowbrook Chronicle (v2.14 day-filtered)."""
+    # Only include events & dialogue that actually occurred on `day` (never ring-buffer cap 40!)
     day_events = [e for e in active_events if e.day == day]
+    day_turns = [t for t in recent_dialogue if t.game_day in (None, day)]
+    day_bulletins = [p for p in bulletin_board if p.day == day]
     highlights: list[str] = []
     if day_events:
         top_evt = day_events[-1]
         highlights.append(f"Village Event: {top_evt.title} at {ZONE_BY_ID[top_evt.zone_id].name}.")
-    if recent_dialogue:
-        sample = recent_dialogue[-1]
+    if day_turns:
+        sample = day_turns[-1]
         highlights.append(f"Overheard: {friendly_entity_name(sample.speaker_name, villager_names)} said \"{sample.text[:90]}\"")
-    if bulletin_board:
-        latest_post = bulletin_board[-1]
+    if day_bulletins or bulletin_board:
+        latest_post = (day_bulletins or bulletin_board)[-1]
         author_label = friendly_entity_name(latest_post.author, villager_names)
         highlights.append(f"Bulletin Notice: \"{latest_post.title}\" posted by {author_label}.")
     strongest = sorted(relationships, key=lambda e: e.affinity, reverse=True)
@@ -869,7 +886,7 @@ def build_chronicle_edition(
         if extra and extra not in highlights:
             highlights.append(extra[:180])
     if not highlights:
-        highlights.append("A peaceful day unfolded across Willowbrook's eight quarters.")
+        highlights.append("A peaceful day unfolded across Willowbrook's twelve quarters.")
 
     # Select dominant/notable daytime weather instead of midnight snapshot weather
     dominant_condition = weather.condition
@@ -887,13 +904,15 @@ def build_chronicle_edition(
         if day_events
         else f"Day {day} Edition: Market Trade, Village Debates & Daily Life"
     )
-    dialogue_count = len(recent_dialogue)
-    notice_count = len(bulletin_board)
+    dialogue_count = int(day_dialogue_count) if day_dialogue_count is not None else len(day_turns)
+    notice_count = len(day_bulletins)
+    active_notice_count = len(bulletin_board)
     exchange_word = "exchange" if dialogue_count == 1 else "exchanges"
-    notice_word = "notice" if notice_count == 1 else "notices"
+    active_notice_word = "notice" if active_notice_count == 1 else "notices"
     summary = (
         f"Yesterday brought {dominant_condition.lower()} skies ({dominant_temp}C), "
-        f"{dialogue_count} recorded {exchange_word}, and {notice_count} active town {notice_word}."
+        f"{dialogue_count} recorded {exchange_word}, {notice_count} new posted, and "
+        f"{active_notice_count} active town {active_notice_word}."
     )
     return ChronicleEdition(
         day=day,

@@ -258,6 +258,8 @@ def _format_world_context_block(world_context: WorldContextBrief | None) -> str:
     ]
     if world_context.gold_balance is not None:
         lines.append(f"Wallet Gold: {world_context.gold_balance}g")
+    if world_context.wealth_standing_summary:
+        lines.append(f"Economic Standing & Inequality: {world_context.wealth_standing_summary}")
     if world_context.market_summary:
         lines.append(f"Live Market Prices: {world_context.market_summary}")
     if world_context.core_interests:
@@ -786,8 +788,28 @@ class VillageCognitiveClient:
         actor_ids: list[str] | None = None,
         day: int | None = None,
         game_minute: int | None = None,
+        timeout_override: float | None = None,
+        max_output_tokens_override: int | None = None,
     ) -> str:
         started_mono = time.monotonic()
+        effective_cfg = (
+            ModelRuntimeConfig(
+                model_id=self.config.model_id,
+                location=self.config.location,
+                thinking_level=self.config.thinking_level,
+                project_id=self.config.project_id,
+                max_output_tokens=(
+                    max_output_tokens_override if max_output_tokens_override is not None else self.config.max_output_tokens
+                ),
+                timeout_sec=timeout_override or self.config.timeout_sec,
+                max_retries=self.config.max_retries,
+                max_llm_calls=self.config.max_llm_calls,
+                max_concurrent_requests=self.config.max_concurrent_requests,
+            )
+            if (max_output_tokens_override is not None or timeout_override is not None)
+            else self.config
+        )
+        effective_timeout = timeout_override if timeout_override is not None else self.config.timeout_sec
         # Point 2 guardrail runs BEFORE acquiring HALF_OPEN probe slot (R-01)
         safe_prompt = before_model_callback(user_prompt).sanitized_text
         if not self.circuit_breaker.allow_request():
@@ -808,7 +830,7 @@ class VillageCognitiveClient:
 
         def _invoke_with_usage() -> tuple[str, dict[str, int | None] | None]:
             _LAST_USAGE_TLS.usage = None
-            out = self._generate_fn(self.config, system_prompt, safe_prompt)
+            out = self._generate_fn(effective_cfg, system_prompt, safe_prompt)
             return out, _pop_last_token_usage()
 
         last_exc: Exception | None = None
@@ -822,7 +844,7 @@ class VillageCognitiveClient:
                     try:
                         raw, last_usage = await asyncio.wait_for(
                             asyncio.to_thread(_invoke_with_usage),
-                            timeout=self.config.timeout_sec,
+                            timeout=effective_timeout,
                         )
                         # Point 4 guardrail: outbound DLP + URL blocklist
                         cleaned = after_model_callback(raw).sanitized_text
@@ -1127,6 +1149,8 @@ class VillageCognitiveClient:
                 actor_ids=list(villagers.keys()),
                 day=1,
                 game_minute=360,
+                timeout_override=18.0,
+                max_output_tokens_override=2560,
             )
             return _extract_json_dict(raw)
         except (CognitiveDegradedError, GuardrailBlockedError, Exception) as exc:
@@ -1184,6 +1208,8 @@ class VillageCognitiveClient:
             actor_ids=[villager.id],
             day=next_day,
             game_minute=0,
+            timeout_override=18.0,
+            max_output_tokens_override=2048,
         )
         return parse_next_day_schedule_plan(raw)
 
@@ -1223,8 +1249,11 @@ class VillageCognitiveClient:
             f"Intent: {CanonicalIntent.NPC_TO_NPC_DIALOGUE.value}\n"
             f"Speaker: {speaker.name} ({speaker.role}) — {speaker.personality}\n"
             "Ground your line in the live weather, market prices, your wallet gold, persistent Core Interests, active conflicts, and relationship. "
-            "Do NOT default to bland politeness: if you and the listener sit on opposite sides of an active conflict or disagree on fair prices, "
-            "debate honestly, haggle firmly, or propose a realistic compromise. If you share goals, cooperate or form an alliance. "
+            "Do NOT default to bland politeness: match your exact tone to your relationship tier, emotional valence, "
+            "economic strain, and active conflicts. If marked HOSTILE/EMBARGOED, be terse, guarded, or blunt and refuse "
+            "favors or casual warmth; if RIVAL or opposing on an active conflict, press your grievance or haggle sharply; "
+            "if financially struggling while talking to a much wealthier neighbor, let that pressure color your words; "
+            "if valence is deeply negative (<= -30), sound irritable or weary even with friends; if allied and calm, cooperate. "
             "Never claim it is sunny during rain/thunderstorm. Keep each line fresh and avoid repeating recent phrases."
         )
         group_line = (

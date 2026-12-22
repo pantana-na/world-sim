@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from agents.village_agent.agent import CognitiveDegradedError, VillageCognitiveClient
 from agents.village_agent.guardrails import GuardrailBlockedError
 from world_sim.audit_log import DetailedAuditLogger, build_default_audit_logger, build_noop_audit_logger
-from world_sim.engine import VillageSimulation
+from world_sim.engine import ActionLimitExceededError, VillageSimulation
 from world_sim.living_world import ITEM_CATALOG
 from world_sim.models import (
     AgentActionRequest,
@@ -314,6 +314,37 @@ def create_app(
             "img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' ws: wss:; frame-ancestors 'none';",
         )
         return response
+
+    @app.exception_handler(ActionLimitExceededError)
+    async def _action_limit_exception_handler(request: Request, exc: ActionLimitExceededError) -> JSONResponse:
+        if sim.audit.enabled:
+            sim.audit.record_event(
+                category="player_interaction",
+                event_type="action_limit_reached",
+                actor_ids=["player"],
+                summary=f"Blocked {exc.action} ({exc.used}/{exc.limit}) on {request.url.path}",
+                payload={
+                    "action": exc.action,
+                    "used": exc.used,
+                    "limit": exc.limit,
+                    "resetsOnDay": exc.resets_on_day,
+                    "path": request.url.path,
+                },
+                day=sim.day,
+                game_minute=sim.game_minute,
+                speed=sim.speed,
+            )
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={
+                "error": "DAILY_ACTION_LIMIT_REACHED",
+                "action": exc.action,
+                "used": exc.used,
+                "limit": exc.limit,
+                "resetsOnDay": exc.resets_on_day,
+                "detail": exc.detail,
+            },
+        )
 
     @app.exception_handler(Exception)
     async def _safe_exception_handler(_request: Any, exc: Exception) -> JSONResponse:

@@ -447,8 +447,8 @@ def align_relationships_with_conflicts(
     relationships: list[RelationshipEdge],
     conflicts: list[VillageConflict],
 ) -> None:
-    """v2.5: Ensure starting/reset affinities align with MAJOR conflicts (opponents cool, allies warm)."""
-    opposing_pairs: set[tuple[str, str]] = set()
+    """v2.5/v2.14: Align starting/reset affinities with MAJOR conflicts (opponents strained/Rival, allies warm)."""
+    opposing_counts: dict[tuple[str, str], int] = {}
     allied_pairs: set[tuple[str, str]] = set()
     for c in conflicts:
         if c.status in ("RESOLVED", "COMPROMISED"):
@@ -456,33 +456,43 @@ def align_relationships_with_conflicts(
         for a in c.side_a_ids:
             for b in c.side_b_ids:
                 if a != b:
-                    opposing_pairs.add(canonical_pair(a, b))
+                    pair = canonical_pair(a, b)
+                    opposing_counts[pair] = opposing_counts.get(pair, 0) + 1
         for side in (c.side_a_ids, c.side_b_ids):
             for i, a in enumerate(side):
                 for b in side[i + 1 :]:
                     if a != b:
                         allied_pairs.add(canonical_pair(a, b))
 
-    # Opposing pairs take precedence over incidental allies: never start opposing faction members as Friends!
-    for a, b in opposing_pairs:
+    opposing_pairs = set(opposing_counts.keys())
+    # Opposing pairs take precedence: 1 conflict -> gently strained (0), 2+ conflicts -> Rival (-14)
+    for pair, count in opposing_counts.items():
+        a, b = pair
+        target_aff = -14 if count >= 2 else 0
+        target_trust = 18 if count >= 2 else 24
         edge = _find_edge(relationships, a, b)
         if edge is not None:
-            if edge.affinity > 18:
+            if edge.affinity > target_aff:
                 adjust_relationship(
-                    relationships, a, b, delta_affinity=12 - edge.affinity, delta_trust=28 - edge.trust
+                    relationships, a, b, delta_affinity=target_aff - edge.affinity, delta_trust=target_trust - edge.trust
                 )
         else:
             adjust_relationship(
-                relationships, a, b, delta_affinity=-3, delta_trust=-2, gossip="Standing on opposite sides of a village dispute"
+                relationships,
+                a,
+                b,
+                delta_affinity=target_aff - 15,
+                delta_trust=target_trust - 30,
+                gossip="Standing on opposite sides of a village dispute",
             )
     for a, b in allied_pairs - opposing_pairs:
         edge = _find_edge(relationships, a, b)
         if edge is None:
             adjust_relationship(
-                relationships, a, b, delta_affinity=33, delta_trust=25, gossip="Shared civic interests in Willowbrook"
+                relationships, a, b, delta_affinity=23, delta_trust=18, gossip="Shared civic interests in Willowbrook"
             )
-        elif edge.affinity < 45:
-            adjust_relationship(relationships, a, b, delta_affinity=48 - edge.affinity, delta_trust=10)
+        elif edge.affinity < 38:
+            adjust_relationship(relationships, a, b, delta_affinity=38 - edge.affinity, delta_trust=8)
 
 
 # =============================================================================
@@ -498,6 +508,8 @@ def compute_holistic_emotion(
     recent_event_valence: int = 0,
     llm_mood_hint: str | None = None,
     weather_condition: str | None = None,
+    villager_median_gold: float | None = None,
+    nearby_villager_golds: dict[str, int] | None = None,
 ) -> tuple[str, int, list[str]]:
     """Derive balanced mood, valence (-100..+100), and drivers via mean-reverting equilibrium (no -100 spiral!)."""
     drivers: list[str] = []
@@ -527,6 +539,25 @@ def compute_holistic_emotion(
         target += 5
     elif weather_condition in ("RAIN", "THUNDERSTORM"):
         target -= 12
+
+    # 1b. v2.14 Relative wealth-standing & inequality pressure (Req 8)
+    med_g = float(villager_median_gold) if villager_median_gold and villager_median_gold > 0 else 85.0
+    if villager.gold <= 20 or villager.gold < med_g * 0.30:
+        target -= 18
+        drivers.append(f"Severe financial strain ({villager.gold}g)")
+    elif villager.gold < 35 or villager.gold < med_g * 0.50:
+        target -= 10
+        drivers.append(f"Tight on coins ({villager.gold}g)")
+    elif villager.gold >= 150 or villager.gold >= med_g * 1.75:
+        target += 8
+        drivers.append(f"Financially secure ({villager.gold}g)")
+
+    if nearby_villager_golds and villager.gold < 50:
+        for other_id, other_gold in nearby_villager_golds.items():
+            if other_id != villager.id and other_gold >= max(120, villager.gold * 2.5):
+                target -= 6
+                drivers.append(f"Wealth gap envy near {friendly_entity_name(other_id)}")
+                break
 
     # 2. Objective progress & frustration
     frustrated_wants = [w for w in villager.wants if w.status == "FRUSTRATED"]
@@ -586,6 +617,9 @@ def compute_holistic_emotion(
     blended = int(round(villager.emotion_valence * 0.55 + target * 0.45)) + int(recent_event_valence)
     if n.hunger <= 20:
         blended = min(blended, -15)
+    if n.energy <= 20 and villager.activity != ActivityType.SLEEPING:
+        # v2.14 BUG-V213-03: Never show mood='exhausted' with positive emotionValence!
+        blended = min(blended, -12)
     elif near_hostile and worst_conflict and worst_conflict.tension >= OPEN_CONFLICT_TENSION_THRESHOLD:
         blended = min(blended, -35)
     valence = max(-100, min(100, blended))
@@ -620,6 +654,9 @@ def compute_holistic_emotion(
         hint_is_negative = clean_hint in NEGATIVE_MOODS or clean_hint in {"annoyed", "skeptical", "concerned", "wary", "tired"}
         if (valence <= -8 and hint_is_negative) or (valence >= 8 and not hint_is_negative):
             mood = clean_hint
+        elif hint_is_negative and recent_event_valence <= -12 and valence <= 5:
+            mood = clean_hint
+            valence = min(valence, -4)
 
     villager.emotion_valence = valence
     villager.mood = mood
@@ -841,43 +878,50 @@ def sync_conflict_crisis_and_consequences(
         if c.status in ("RESOLVED", "COMPROMISED"):
             c.crisis_level = "NORMAL"
             c.is_open_conflict = False
+            c.open_conflict_since_day = None
         elif c.tension >= OPEN_CONFLICT_TENSION_THRESHOLD:
             c.crisis_level = "OPEN_CONFLICT"
             c.is_open_conflict = True
             c.status = "ESCALATING"
+            if c.open_conflict_since_day is None:
+                c.open_conflict_since_day = day
         elif c.tension >= 75:
             c.crisis_level = "ESCALATING"
             c.is_open_conflict = False
+            c.open_conflict_since_day = None
         elif c.tension >= 55:
             c.crisis_level = "TENSE"
             c.is_open_conflict = False
+            c.open_conflict_since_day = None
         else:
             c.crisis_level = "NORMAL"
             c.is_open_conflict = False
+            c.open_conflict_since_day = None
 
         conseqs: list[str] = []
         if c.is_open_conflict:
             conseqs.append("🚨 OPEN CONFLICT: Faction-wide trade embargo active between Side A and Side B")
             conseqs.append("📈 +25% Crisis Supply Shock on disputed village goods")
             market_mods.append(f"🚨 Crisis Shock (+25%): {c.title[:40]}")
-            # v2.5: Opposing sides in OPEN_CONFLICT fracture immediately out of Friend/Acquaintance (<= -2)!
+            # v2.14 BUG-V213-02: Gently pull opposing pairs down into RIVAL (-28 floor) rather than slamming
+            # straight past RIVAL to -45 HOSTILE; actual chats, friction, embargoes & debt push across -35!
             for a in c.side_a_ids:
                 for b in c.side_b_ids:
                     if a == b:
                         continue
                     edge = _find_edge(relationships, a, b)
-                    if edge is None or edge.affinity > -2:
+                    if edge is None or edge.affinity > -4:
                         cur_a = edge.affinity if edge else 15
                         adjust_relationship(
                             relationships,
                             a,
                             b,
-                            delta_affinity=(-2 - cur_a),
-                            delta_trust=-8,
+                            delta_affinity=(-4 - cur_a),
+                            delta_trust=-6,
                             gossip=f"Fractured bond during OPEN CONFLICT: {c.title[:60]}",
                         )
-                    elif edge.affinity > -45:
-                        adjust_relationship(relationships, a, b, delta_affinity=-4, delta_trust=-2)
+                    elif edge.affinity > -28:
+                        adjust_relationship(relationships, a, b, delta_affinity=-2, delta_trust=-1)
             # Auto-spawn Public Showdown event once upon crossing into OPEN_CONFLICT!
             showdown_id = f"evt-crisis-{c.conflict_id}-d{day}"
             if not was_open and not any(e.event_id == showdown_id for e in active_events):
@@ -932,9 +976,15 @@ def sync_conflict_crisis_and_consequences(
             t_name = friendly_entity_name(edge.target_id)
             market_mods.append(f"🚫 Hostile Embargo: {s_name} ↔ {t_name} ({edge.affinity})")
             if edge.source_id in villagers and edge.target_id != "player" and not hostile_posted_today:
-                # v2.6: Cap to at most 1 warning bulletin per pair every 4 days AND 1 village-wide per day!
+                # v2.14 BUG-V213-07: Deduplicate by target_id across a 3-day window so the board isn't spammed!
                 post_id = f"post-hostile-{edge.source_id[:6]}-{edge.target_id[:6]}-w{day // 4}"
-                if not any(p.post_id == post_id for p in bulletin_board):
+                target_recently_warned = any(
+                    p.post_id.startswith("post-hostile-")
+                    and (day - p.day) < 3
+                    and f"Against {t_name}" in p.title
+                    for p in bulletin_board
+                )
+                if not target_recently_warned and not any(p.post_id == post_id for p in bulletin_board):
                     hostile_posted_today = True
                     bulletin_board.append(
                         BulletinPost(
@@ -1491,3 +1541,102 @@ def run_village_steward_election(
     if len(bulletin_board) > 14:
         del bulletin_board[:-14]
     return term
+
+
+def maybe_run_autonomous_town_vote(
+    *,
+    conflicts: list[VillageConflict],
+    relationships: list[RelationshipEdge],
+    villagers: dict[str, VillagerState],
+    active_events: list[WorldEvent],
+    bulletin_board: list[BulletinPost],
+    alliances: list[AlliancePact] | None,
+    steward: StewardTerm | None,
+    day: int,
+    game_minute: int,
+    last_autonomous_vote_day: int | None,
+) -> tuple[VillageConflict | None, dict[str, Any] | None]:
+    """v2.14 BUG-V213-02: Autonomously convene a Town Council vote when a crisis lingers >= 2 days at OPEN_CONFLICT.
+
+    Capped at 1 autonomous vote per in-game day so locked-at-100 crises reach binding resolutions
+    without player intervention, while applying realistic losing-faction resentment.
+    """
+    if game_minute < 660 or game_minute > 1200 or not villagers:
+        return None, None
+    if last_autonomous_vote_day is not None and last_autonomous_vote_day >= day:
+        return None, None
+
+    eligible = [
+        c
+        for c in conflicts
+        if c.status in ("ACTIVE", "ESCALATING")
+        and (
+            (c.open_conflict_since_day is not None and (day - c.open_conflict_since_day) >= 2)
+            or (c.open_conflict_since_day is None and c.tension >= 95 and (day - c.created_day) >= 3)
+        )
+    ]
+    if not eligible:
+        return None, None
+    eligible.sort(key=lambda c: (c.open_conflict_since_day or c.created_day, -c.tension, c.conflict_id))
+    target = eligible[0]
+
+    convener = (
+        villagers.get(steward.steward_id)
+        if steward and steward.steward_id in villagers
+        else max(villagers.values(), key=lambda v: (v.reputation, v.gold, v.id))
+    )
+    convener_name = convener.name if convener else "Village Council"
+    res = execute_conflict_lobbying_or_town_vote(
+        conflict=target,
+        stance="compromise",
+        note=f"Autonomous Town Council vote convened by {convener_name}",
+        relationships=relationships,
+        villagers=villagers,
+        active_events=active_events,
+        day=day,
+        game_minute=game_minute,
+        alliances=alliances,
+    )
+    # Rowan did not trigger this vote; do not mark Rowan as mediator
+    target.player_side = None
+    target.open_conflict_since_day = None
+
+    # Losing-faction resentment so decisive votes leave realistic lingering tension
+    if target.winning_side in ("side_a", "side_b"):
+        winners = target.side_a_ids if target.winning_side == "side_a" else target.side_b_ids
+        losers = target.side_b_ids if target.winning_side == "side_a" else target.side_a_ids
+        for lid in losers:
+            lv = villagers.get(lid)
+            if lv is not None:
+                lv.emotion_valence = max(-100, lv.emotion_valence - 12)
+                if lv.needs.hunger > 20 and lv.needs.energy > 20 and lv.emotion_valence <= -18:
+                    lv.mood = "bitter" if lv.emotion_valence <= -40 else "frustrated"
+            for wid in winners:
+                if lid != wid:
+                    adjust_relationship(
+                        relationships,
+                        lid,
+                        wid,
+                        delta_affinity=-5,
+                        delta_trust=-3,
+                        gossip=f"Resentful after losing council vote on {target.title[:50]}",
+                    )
+
+    bulletin_board.append(
+        BulletinPost(
+            postId=_uid(f"post-autovote-d{day}"),
+            author=f"{convener_name} (Town Council)",
+            title=f"🏛️ Council Vote: {target.title[:48]}",
+            body=(
+                f"{convener_name} convened an emergency Town Council vote after days of deadlock. "
+                f"Result: {target.policy_effect or target.status}."
+            ),
+            zoneId=ZoneId.TOWN_SQUARE,
+            day=day,
+            gameMinute=game_minute,
+            readBy=[convener.id] if convener else [],
+        )
+    )
+    if len(bulletin_board) > 14:
+        del bulletin_board[:-14]
+    return target, res

@@ -263,6 +263,7 @@ class VillageConflict(BaseModel):
     vote_tallies: dict[str, int] = Field(alias="voteTallies", default_factory=dict)
     votes_by_villager: dict[str, str] = Field(alias="votesByVillager", default_factory=dict)
     last_player_lobby_day: int | None = Field(alias="lastPlayerLobbyDay", default=None)
+    open_conflict_since_day: int | None = Field(alias="openConflictSinceDay", default=None)
     created_day: int = Field(alias="createdDay", ge=1, default=1)
     resolved_day: int | None = Field(alias="resolvedDay", default=None)
     resolution_note: str | None = Field(alias="resolutionNote", default=None, max_length=200)
@@ -296,6 +297,7 @@ class WorldContextBrief(BaseModel):
     alliance_summary: str | None = Field(alias="allianceSummary", default=None)
     craft_mastery_summary: str | None = Field(alias="craftMasterySummary", default=None)
     steward_summary: str | None = Field(alias="stewardSummary", default=None)
+    wealth_standing_summary: str | None = Field(alias="wealthStandingSummary", default=None)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -485,6 +487,8 @@ class PlayerAvatarState(BaseModel):
     reputation: int = Field(default=65, ge=0, le=100)
     inventory: dict[str, int] = Field(default_factory=dict)
     last_bell_minute: int = Field(alias="lastBellMinute", default=-1000)
+    daily_action_day: int = Field(alias="dailyActionDay", default=1, ge=1)
+    daily_action_counts: dict[str, int] = Field(alias="dailyActionCounts", default_factory=dict)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -547,6 +551,8 @@ class VillagerState(BaseModel):
     core_interests: list[str] = Field(alias="coreInterests", default_factory=list, max_length=4)
     wants: list[VillagerWant] = Field(default_factory=list, max_length=6)
     last_hunger_detour_minute: int = Field(alias="lastHungerDetourMinute", default=-1000)
+    daily_action_day: int = Field(alias="dailyActionDay", default=1, ge=1)
+    daily_action_counts: dict[str, int] = Field(alias="dailyActionCounts", default_factory=dict)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -558,6 +564,7 @@ class DialogueTurn(BaseModel):
     speaker_name: str = Field(alias="speakerName", min_length=1)
     listener_id: str = Field(alias="listenerId", min_length=1)
     text: str = Field(min_length=1, max_length=600)
+    game_day: int | None = Field(alias="gameDay", default=None)
     game_minute: int = Field(alias="gameMinute", ge=0, le=1439)
     created_at: str = Field(
         alias="createdAt",
@@ -646,7 +653,9 @@ class CommunityLoan(BaseModel):
     lender_id: str = Field(alias="lenderId", min_length=1, max_length=64)
     borrower_id: str = Field(alias="borrowerId", min_length=1, max_length=64)
     amount_gold: int = Field(alias="amountGold", ge=1, le=50, default=20)
+    interest_gold: int = Field(alias="interestGold", ge=0, le=20, default=0)
     issued_day: int = Field(alias="issuedDay", ge=1, default=1)
+    overdue_warned_day: int | None = Field(alias="overdueWarnedDay", default=None)
     repaid_day: int | None = Field(alias="repaidDay", default=None)
     status: Literal["ACTIVE", "REPAID"] = "ACTIVE"
 
@@ -704,6 +713,9 @@ class WorldSnapshot(BaseModel):
     community_loans: list[CommunityLoan] = Field(alias="communityLoans", default_factory=list)
     harvest_fair: HarvestFairResult | None = Field(alias="harvestFair", default=None)
     day_weather_counts: dict[str, int] = Field(alias="dayWeatherCounts", default_factory=dict)
+    day_dialogue_count: int = Field(alias="dayDialogueCount", default=0, ge=0)
+    last_autonomous_vote_day: int | None = Field(alias="lastAutonomousVoteDay", default=None)
+    player_daily_action_limits: dict[str, int] = Field(alias="playerDailyActionLimits", default_factory=dict)
 
     model_config = ConfigDict(populate_by_name=True)
 

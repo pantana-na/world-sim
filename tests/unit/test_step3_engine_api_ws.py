@@ -112,9 +112,10 @@ def test_player_chat_ok_pii_redaction_idempotency_pij_block_degraded_and_rate_li
     # Unknown villager -> 404
     assert client.post("/api/v1/villagers/no-such/chat", json={"message": "hi"}).status_code == 404
 
-    # HTTP 429 rate limit enforced after 10 messages in 60s window (F-13)
-    rl_client, _ = _make_client(failing_llm=False)
+    # HTTP 429 rate limit enforced after 10 messages in 60s window (F-13); advance in-game day so v2.14 daily quota doesn't fire first
+    rl_client, rl_sim = _make_client(failing_llm=False)
     for i in range(10):
+        rl_sim.day = i + 1
         resp = rl_client.post(
             "/api/v1/villagers/clara-baker/chat",
             json={"message": f"Hi #{i}"},

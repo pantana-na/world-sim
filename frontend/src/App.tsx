@@ -642,6 +642,8 @@ export function App() {
     const body = await safeJson(res);
     if (res.ok) {
       setActionToast(`🔔 Town Bell rang! Summoned ${String(body.gatheredCount ?? 0)} villagers to Town Square.`);
+    } else {
+      setActionToast(String(body.detail ?? 'Could not ring Town Bell'));
     }
   }
 
@@ -673,6 +675,9 @@ export function App() {
     });
     if (res.ok) {
       setActionToast(`${WEATHER_ICON[condition]} Weather changed to ${condition}`);
+    } else {
+      const err = await safeJson(res);
+      setActionToast(String(err.detail ?? 'Could not change weather'));
     }
   }
 

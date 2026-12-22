@@ -11,6 +11,7 @@ from world_sim.living_world import (
     MAX_VILLAGER_ITEM_STOCK,
     VILLAGER_SIGNATURE_ITEM,
     adjust_relationship,
+    canonical_pair,
     clamp_need,
     friendly_entity_name,
 )
@@ -655,11 +656,22 @@ def maybe_npc_market_trade(
             seller.gold = new_s_gold
             award_craft_xp(seller, 2 if steward_policy_code == "ARTISAN_APPRENTICE_GRANT" else 1)
 
-            # Competing berry demand escalates berry supply conflict slightly when Clara or Nora buys out scarce berries
-            if item_id == "wild_berries" and seller.inventory.get("wild_berries", 0) <= 2:
+            # v2.14: Scarce-item purchase escalates matching dynamic PRICING/RESOURCE conflict (fixes stale ID)
+            if seller.inventory.get(item_id, 0) <= 2:
                 for c in conflicts:
-                    if c.conflict_id == "conflict-major-berries":
-                        apply_conflict_tension_delta(c, delta=5, day=day)
+                    if c.status not in ("ACTIVE", "ESCALATING"):
+                        continue
+                    if c.category in ("PRICING", "RESOURCE"):
+                        low_text = f"{c.title} {c.description}".lower()
+                        relevant = (
+                            spec.name.lower() in low_text
+                            or item_id.replace("_", " ") in low_text
+                            or seller.id in c.side_a_ids
+                            or seller.id in c.side_b_ids
+                        )
+                        if relevant:
+                            apply_conflict_tension_delta(c, delta=4, day=day)
+                            break
             return f"{buyer.name} paid {seller.name} {unit_price}g for {spec.name}.", False
     return None, False
 
@@ -723,15 +735,28 @@ def settle_villager_meal(
     day: int,
     game_minute: int,
     steward_policy_code: str | None = None,
+    relationships: list[RelationshipEdge] | None = None,
 ) -> str | None:
-    """When EATING at Bakery or Inn, buy hot evening Inn stew or bakery loaf, or eat carried stock."""
+    """When EATING at Bakery or Inn, buy hot evening Inn stew or bakery loaf, or eat carried stock.
+
+    v2.14: Respects hostile embargoes (<= -35) on meal service and reduces unpaid scrap meals to +18 hunger
+    (with -6 valence) so poverty visibly drives hunger & emotional distress instead of free full meals.
+    """
+    _ = steward_policy_code
+
+    def _is_hostile(a: str, b: str) -> bool:
+        if not relationships or a == b:
+            return False
+        s, t = canonical_pair(a, b)
+        return any(e.source_id == s and e.target_id == t and e.affinity <= -35 for e in relationships)
+
     prefer_hot_inn_dinner = (
         (villager.current_zone.value == "inn" or game_minute >= 1020)
         and villager.id != "nora-innkeeper"
     )
     if prefer_hot_inn_dinner:
         nora = villagers.get("nora-innkeeper")
-        if nora is not None and nora.inventory.get("hearth_stew", 0) > 0:
+        if nora is not None and not _is_hostile(villager.id, nora.id) and nora.inventory.get("hearth_stew", 0) > 0:
             price_entry = market.prices.get("hearth_stew")
             stew_price = price_entry.current_price if price_entry else BASE_ITEM_PRICES["hearth_stew"]
             if villager.gold >= stew_price + 10:
@@ -769,13 +794,27 @@ def settle_villager_meal(
             villager.needs.hunger = clamp_need(villager.needs.hunger + 44)
             return f"{villager.name} ate {ITEM_BY_ID[food_id].name} from stock."
 
-    # Option 2: buy a fresh meal from Nora (Inn) or Clara (Bakery)
-    host_id, meal_id = (
-        ("clara-baker", "rosemary_sourdough")
+    # Option 2: buy a fresh meal from Nora (Inn) or Clara (Bakery), falling back to alternate eatery if hostile
+    candidates = (
+        [("clara-baker", "rosemary_sourdough"), ("nora-innkeeper", "hearth_stew")]
         if villager.current_zone.value == "bakery"
-        else ("nora-innkeeper", "hearth_stew")
+        else [("nora-innkeeper", "hearth_stew"), ("clara-baker", "rosemary_sourdough")]
     )
+    host_id, meal_id = candidates[0]
     host = villagers.get(host_id)
+    if host is not None and host.id != villager.id and _is_hostile(villager.id, host.id):
+        alt_id, alt_meal = candidates[1]
+        alt_host = villagers.get(alt_id)
+        if alt_host is not None and alt_host.id != villager.id and not _is_hostile(villager.id, alt_host.id):
+            host_id, meal_id, host = alt_id, alt_meal, alt_host
+        elif alt_host is not None and alt_host.id != villager.id and _is_hostile(villager.id, alt_host.id):
+            villager.needs.hunger = clamp_need(villager.needs.hunger + 16)
+            villager.emotion_valence = max(-100, villager.emotion_valence - 8)
+            villager.emotion_drivers = [
+                "Refused meal service (hostile embargo)",
+                *[d for d in villager.emotion_drivers if "Refused meal" not in d],
+            ][:4]
+            return f"{villager.name} was refused service due to hostile embargoes and scraped together a meager meal."
     if host is None or host.id == villager.id:
         villager.needs.hunger = clamp_need(villager.needs.hunger + 38)
         return None
@@ -813,8 +852,14 @@ def settle_villager_meal(
             villager.reputation = clamp_need(villager.reputation + 1)
             host.reputation = clamp_need(host.reputation + 1)
             return f"{villager.name} bartered 1x {ITEM_BY_ID[sig].name} with {host.name} for a hot meal."
-        villager.needs.hunger = clamp_need(villager.needs.hunger + 34)
-        return f"{villager.name} cooked a simple home meal to save coins."
+        # v2.14 BUG-V213-06: Broke villager gets only a meager scrap/foraged meal (+18, -6 valence)
+        villager.needs.hunger = clamp_need(villager.needs.hunger + 18)
+        villager.emotion_valence = max(-100, villager.emotion_valence - 6)
+        villager.emotion_drivers = [
+            f"Could not afford {ITEM_BY_ID[meal_id].name} ({villager.gold}g)",
+            *[d for d in villager.emotion_drivers if "Could not afford" not in d],
+        ][:4]
+        return f"{villager.name} could not afford {ITEM_BY_ID[meal_id].name} ({meal_price}g) and ate meager scraps from the home pantry."
 
     new_b_gold, new_s_gold, _tx = execute_coin_trade(
         market=market,
@@ -1221,7 +1266,7 @@ def compute_opposing_faction_friction(
         return 0, 0, None
     worst_conflict: VillageConflict | None = None
     for c in conflicts:
-        if c.status not in ("ACTIVE", "ESCALATING") or c.tension < 65:
+        if c.status not in ("ACTIVE", "ESCALATING") or c.tension < 55:
             continue
         opposing = (v1_id in c.side_a_ids and v2_id in c.side_b_ids) or (
             v1_id in c.side_b_ids and v2_id in c.side_a_ids
@@ -1232,7 +1277,7 @@ def compute_opposing_faction_friction(
         return 0, 0, None
     if worst_conflict.tension >= 75:
         return -6, -4, f"Clashed over {worst_conflict.title} (tension {worst_conflict.tension})"
-    return -3, -2, f"Tense debate over {worst_conflict.title}"
+    return -2, -1, f"Tense debate over {worst_conflict.title}"
 
 
 def maybe_spawn_emergent_world_conflict(
@@ -1242,14 +1287,15 @@ def maybe_spawn_emergent_world_conflict(
     conflicts: list[VillageConflict],
     day: int,
     emergent_created_today: int,
+    loans: list[CommunityLoan] | None = None,
 ) -> VillageConflict | None:
-    """Deterministically spawn bounded `EMERGENT` economic disputes (`<=1/day`, max 2 active) from live shocks."""
+    """Deterministically spawn bounded `EMERGENT` economic disputes (`<=1/day`, max 3 active) from live shocks."""
     if emergent_created_today >= 1:
         return None
     active_emergent = [
         c for c in conflicts if c.scope == "EMERGENT" and c.status in ("ACTIVE", "ESCALATING")
     ]
-    if len(active_emergent) >= 2:
+    if len(active_emergent) >= 3:
         return None
     existing_titles = {c.title.lower() for c in conflicts}
     # v2.6 BUG-V25-02: Deduplicate active emergent conflicts by participant-pair overlap!
@@ -1303,15 +1349,15 @@ def maybe_spawn_emergent_world_conflict(
                 emergent_created_today=emergent_created_today,
             )
 
-    # Trigger B: Severe wealth-gap dispute (richest >= 165g vs poorest <= 30g)
+    # Trigger B: Wealth-gap dispute (richest >= 140g & poorest <= 40g, or ratio >= 3.5x with poorest <= 45g)
     if len(villagers) >= 2:
         richest = max(villagers.values(), key=lambda x: x.gold)
         poorest = min(villagers.values(), key=lambda x: x.gold)
+        gap_ratio = richest.gold / max(1, poorest.gold)
         gap_title = "Village Fair-Trade & Credit Dispute"
         if (
-            richest.gold >= 165
-            and poorest.gold <= 30
-            and richest.id != poorest.id
+            richest.id != poorest.id
+            and ((richest.gold >= 140 and poorest.gold <= 40) or (gap_ratio >= 3.5 and poorest.gold <= 45))
             and gap_title.lower() not in existing_titles
             and frozenset((richest.id, poorest.id)) not in active_em_pairs
         ):
@@ -1319,7 +1365,7 @@ def maybe_spawn_emergent_world_conflict(
                 title=gap_title,
                 description=(
                     f"{poorest.name} ({poorest.gold}g) questions whether {richest.name}'s strong coin reserves "
-                    f"({richest.gold}g) are squeezing smaller shops out of Town Square trade."
+                    f"({richest.gold}g, {gap_ratio:.1f}x gap) are squeezing smaller shops out of Town Square trade."
                 ),
                 category="RESOURCE",
                 sideALabel="Fair-Trade Relief",
@@ -1334,6 +1380,38 @@ def maybe_spawn_emergent_world_conflict(
                 valid_villager_ids=valid_ids,
                 emergent_created_today=emergent_created_today,
             )
+
+    # Trigger C: Overdue debt dispute when an active loan stays unpaid >= 3 days
+    for ln in loans or []:
+        if ln.status != "ACTIVE" or (day - ln.issued_day) < 3:
+            continue
+        lender = villagers.get(ln.lender_id)
+        borrower = villagers.get(ln.borrower_id)
+        if not lender or not borrower or frozenset((lender.id, borrower.id)) in active_em_pairs:
+            continue
+        debt_title = f"Overdue Loan Row: {lender.name} & {borrower.name}"
+        if debt_title.lower() in existing_titles:
+            continue
+        owed = ln.amount_gold + ln.interest_gold
+        proposal = ConflictProposal(
+            title=debt_title,
+            description=(
+                f"{lender.name} demands repayment of an overdue {owed}g loan from {borrower.name} "
+                f"(issued Day {ln.issued_day}), while {borrower.name} asks for grace."
+            ),
+            category="PRICING",
+            sideALabel="Enforce Prompt Repayment",
+            sideBLabel="Grant Hardship Grace",
+            otherVillagerId=borrower.id,
+        )
+        return create_emergent_conflict(
+            conflicts=conflicts,
+            proposer_id=lender.id,
+            proposal=proposal,
+            day=day,
+            valid_villager_ids=valid_ids,
+            emergent_created_today=emergent_created_today,
+        )
     return None
 
 
@@ -1449,12 +1527,24 @@ def run_eatery_wholesale_orders(
             if sup is None or not sig or sup.inventory.get(sig, 0) < 2:
                 continue
             eligible.append(sup)
-        # Prioritize storm-rush repair/warmth items during storms, and always favor lowest-cash artisans!
+        # v2.14 Req 8: Rank by storm-rush urgency, relationship/affinity, price, stock & mastery (NOT s.gold charity!)
+        def _sup_affinity(sid: str, bid: str = buyer.id) -> int:
+            s, t = canonical_pair(bid, sid)
+            for e in relationships:
+                if e.source_id == s and e.target_id == t:
+                    return e.affinity
+            return 15
+
         eligible.sort(
             key=lambda s: (
-                0 if (is_storm and VILLAGER_SIGNATURE_ITEM.get(s.id, "") in _STORM_RUSH_ITEMS and s.gold < 80) else 1,
-                s.gold,
+                0 if (is_storm and VILLAGER_SIGNATURE_ITEM.get(s.id, "") in _STORM_RUSH_ITEMS) else 1,
+                -_sup_affinity(s.id),
                 -s.inventory.get(VILLAGER_SIGNATURE_ITEM.get(s.id, ""), 0),
+                market.prices[VILLAGER_SIGNATURE_ITEM[s.id]].current_price
+                if VILLAGER_SIGNATURE_ITEM.get(s.id, "") in market.prices
+                else BASE_ITEM_PRICES.get(VILLAGER_SIGNATURE_ITEM.get(s.id, ""), 12),
+                -s.craft_xp,
+                s.id,
             )
         )
 
@@ -2279,15 +2369,19 @@ def maybe_issue_or_repay_community_loan(
     day: int,
 ) -> str | None:
     """v2.12 FEAT-V212-3: Cooperative 20g zero-interest neighbor micro-loans preserving exact 1,025g conservation."""
-    # 1. Auto-repay active loans once borrower recovers >= 85g!
+    # 1. Auto-repay active loans once borrower recovers >= 85g! (Late fee +3g if overdue >= 3 days.)
     for loan in loans:
         if loan.status != "ACTIVE":
             continue
         borrower = villagers.get(loan.borrower_id)
         lender = villagers.get(loan.lender_id)
-        if borrower and lender and borrower.gold >= 85 and borrower.gold >= loan.amount_gold:
-            borrower.gold -= loan.amount_gold
-            lender.gold += loan.amount_gold
+        age_days = max(0, day - loan.issued_day)
+        if age_days >= 3 and loan.interest_gold == 0:
+            loan.interest_gold = 3
+        repay_total = loan.amount_gold + loan.interest_gold
+        if borrower and lender and borrower.gold >= max(85, repay_total) and borrower.gold >= repay_total:
+            borrower.gold -= repay_total
+            lender.gold += repay_total
             loan.status = "REPAID"
             loan.repaid_day = day
             adjust_relationship(
@@ -2296,14 +2390,31 @@ def maybe_issue_or_repay_community_loan(
                 borrower.id,
                 delta_affinity=6,
                 delta_trust=8,
-                gossip=f"Repaid {loan.amount_gold}g community loan in full",
+                gossip=f"Repaid {repay_total}g community loan in full",
             )
             borrower.reputation = clamp_need(borrower.reputation + 4)
             lender.reputation = clamp_need(lender.reputation + 2)
-            repay_note = f"{borrower.name} repaid {loan.amount_gold}g community loan to {lender.name}."
+            fee_note = f" (incl. {loan.interest_gold}g late fee)" if loan.interest_gold > 0 else ""
+            repay_note = f"{borrower.name} repaid {repay_total}g{fee_note} community loan to {lender.name}."
             borrower.known_gossip = [*borrower.known_gossip, repay_note][-8:]
             lender.known_gossip = [*lender.known_gossip, repay_note][-8:]
             return repay_note
+        if borrower and lender and age_days >= 3 and loan.overdue_warned_day != day:
+            loan.overdue_warned_day = day
+            adjust_relationship(
+                relationships,
+                lender.id,
+                borrower.id,
+                delta_affinity=-4,
+                delta_trust=-5,
+                gossip=f"Overdue {repay_total}g loan ({age_days} days unpaid)",
+            )
+            borrower.emotion_valence = max(-100, borrower.emotion_valence - 6)
+            lender.emotion_valence = max(-100, lender.emotion_valence - 5)
+            overdue_note = f"Overdue debt: {borrower.name} still owes {lender.name} {repay_total}g (day {age_days})."
+            borrower.known_gossip = [*borrower.known_gossip, overdue_note][-8:]
+            lender.known_gossip = [*lender.known_gossip, overdue_note][-8:]
+            return overdue_note
 
     # 2. Issue bounded (<= 2 active) 20g neighbor aid loan when someone dips < 35g & a friend holds >= 115g!
     active_loans = [ln for ln in loans if ln.status == "ACTIVE"]
@@ -2357,3 +2468,83 @@ def maybe_issue_or_repay_community_loan(
             lender.known_gossip = [*lender.known_gossip, loan_note][-8:]
             return loan_note
     return None
+
+
+_UPKEEP_SUPPLIER_MAP: dict[str, tuple[str, str]] = {
+    "clara-baker": ("darius-carpenter", "oven firewood"),
+    "nora-innkeeper": ("darius-carpenter", "hearth timber"),
+    "tariq-farmer": ("bram-blacksmith", "plow & tool sharpening"),
+    "mateo-fisher": ("elena-tailor", "net twine & sailcloth"),
+    "darius-carpenter": ("bram-blacksmith", "saw-blade honing"),
+    "bram-blacksmith": ("tariq-farmer", "charcoal & straw"),
+    "priya-potter": ("darius-carpenter", "kiln kindling"),
+    "elena-tailor": ("mei-herbalist", "botanical dye roots"),
+    "mei-herbalist": ("priya-potter", "clay tincture jars"),
+    "owen-librarian": ("priya-potter", "reading lamp oil & clay"),
+}
+
+
+def apply_daily_upkeep_and_shocks(
+    *,
+    villagers: dict[str, VillagerState],
+    weather_condition: WeatherType,
+    day: int,
+    bulletin_board: list[BulletinPost],
+) -> list[str]:
+    """v2.14 Req 8: Closed-loop daily shop upkeep (4g) & storm-damage repairs (10g) preserving exact gold sum."""
+    notes: list[str] = []
+    fee = 4
+    for vid in sorted(villagers.keys()):
+        v = villagers[vid]
+        pair = _UPKEEP_SUPPLIER_MAP.get(vid)
+        if not pair:
+            continue
+        sup_id, label = pair
+        sup = villagers.get(sup_id)
+        if sup is None or sup.id == v.id:
+            continue
+        if v.gold >= 25:
+            v.gold -= fee
+            sup.gold += fee
+            notes.append(f"{v.name} paid {sup.name} {fee}g for daily {label}.")
+        else:
+            v.reputation = clamp_need(v.reputation - 2)
+            v.emotion_valence = max(-100, v.emotion_valence - 5)
+            v.emotion_drivers = [
+                f"Missed {fee}g upkeep ({label})",
+                *[d for d in v.emotion_drivers if "Missed" not in d],
+            ][:4]
+            notes.append(f"{v.name} could not afford {fee}g upkeep ({label}).")
+
+    if weather_condition == WeatherType.THUNDERSTORM:
+        darius = villagers.get("darius-carpenter")
+        bram = villagers.get("bram-blacksmith")
+        if darius and bram:
+            targets = sorted(
+                (v for v in villagers.values() if v.id not in ("darius-carpenter", "bram-blacksmith") and v.gold >= 30),
+                key=lambda x: ((day * 31 + sum(ord(ch) for ch in x.id)) % 97, x.id),
+            )
+            repaired_names: list[str] = []
+            for victim in targets[:2]:
+                victim.gold -= 10
+                darius.gold += 5
+                bram.gold += 5
+                victim.emotion_valence = max(-100, victim.emotion_valence - 8)
+                repaired_names.append(victim.name)
+                notes.append(f"Storm damage cost {victim.name} 10g (5g to Darius, 5g to Bram).")
+            if repaired_names:
+                bulletin_board.append(
+                    BulletinPost(
+                        postId=f"post-storm-repair-d{day}",
+                        author="Willowbrook Weather Watch",
+                        title=f"⛈️ Storm Damage Repairs (Day {day})",
+                        body=f"Heavy gales damaged shutters for {', '.join(repaired_names)}; each paid 10g to Darius & Bram for urgent repairs.",
+                        zoneId=ZoneId.TOWN_SQUARE,
+                        day=day,
+                        gameMinute=0,
+                        readBy=[],
+                    )
+                )
+                if len(bulletin_board) > 14:
+                    del bulletin_board[:-14]
+    return notes

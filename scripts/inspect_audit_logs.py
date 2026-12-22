@@ -67,30 +67,152 @@ def _json_default(obj: Any) -> Any:
     return str(obj)
 
 
+def _decode_fs_value(v: Any) -> Any:
+    if not isinstance(v, dict) or not v:
+        return None
+    k, val = next(iter(v.items()))
+    if k == "stringValue":
+        return val
+    if k == "integerValue":
+        return int(val)
+    if k == "doubleValue":
+        return float(val)
+    if k == "booleanValue":
+        return bool(val)
+    if k == "nullValue":
+        return None
+    if k == "timestampValue":
+        return val
+    if k == "arrayValue":
+        return [_decode_fs_value(x) for x in val.get("values", [])]
+    if k == "mapValue":
+        return {mk: _decode_fs_value(mv) for mk, mv in val.get("fields", {}).items()}
+    return val
+
+
+class _FirestoreRestReader:
+    """Zero-dependency Firestore REST v1 reader using `google-auth` + `urllib` (fallback when SDK isn't installed)."""
+
+    def __init__(self, project: str, database: str, collection: str) -> None:
+        import urllib.parse
+
+        import google.auth
+        import google.auth.transport.requests
+
+        self._project = project
+        self._collection = collection
+        self._base = (
+            f"https://firestore.googleapis.com/v1/projects/{urllib.parse.quote(project, safe='')}"
+            f"/databases/{urllib.parse.quote(database, safe='')}/documents"
+        )
+        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/datastore"])
+        creds.refresh(google.auth.transport.requests.Request())
+        self._token = str(creds.token)
+
+    def _get(self, url: str, timeout: float = 30.0) -> dict[str, Any]:
+        import urllib.request
+
+        if not url.startswith("https://"):
+            raise ValueError("Refusing non-HTTPS Firestore URL")
+        req = urllib.request.Request(  # noqa: S310
+            url,
+            headers={"Authorization": f"Bearer {self._token}", "x-goog-user-project": self._project},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            return dict(json.loads(resp.read().decode("utf-8")))
+
+    def _decode_doc(self, doc: dict[str, Any]) -> dict[str, Any]:
+        return {k: _decode_fs_value(v) for k, v in (doc.get("fields") or {}).items()}
+
+    def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        import urllib.parse
+
+        docs: list[dict[str, Any]] = []
+        token: str | None = None
+        while len(docs) < max(1, min(limit, 200)):
+            url = f"{self._base}/{urllib.parse.quote(self._collection, safe='')}?pageSize=200"
+            if token:
+                url += f"&pageToken={urllib.parse.quote(token, safe='')}"
+            res = self._get(url)
+            batch = res.get("documents") or []
+            if not batch:
+                break
+            docs.extend(self._decode_doc(d) for d in batch)
+            token = res.get("nextPageToken")
+            if not token:
+                break
+        docs.sort(key=lambda r: str(r.get("startedAt") or r.get("runId") or ""), reverse=True)
+        return docs[:limit]
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        import urllib.error
+        import urllib.parse
+
+        url = (
+            f"{self._base}/{urllib.parse.quote(self._collection, safe='')}"
+            f"/{urllib.parse.quote(run_id, safe='')}"
+        )
+        try:
+            return self._decode_doc(self._get(url))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
+
+    def list_events(self, run_id: str, limit: int = 50000) -> list[dict[str, Any]]:
+        import urllib.parse
+
+        out: list[dict[str, Any]] = []
+        token: str | None = None
+        base_url = (
+            f"{self._base}/{urllib.parse.quote(self._collection, safe='')}"
+            f"/{urllib.parse.quote(run_id, safe='')}/events"
+        )
+        while len(out) < limit:
+            page_sz = min(300, limit - len(out))
+            url = f"{base_url}?pageSize={page_sz}"
+            if token:
+                url += f"&pageToken={urllib.parse.quote(token, safe='')}"
+            res = self._get(url, timeout=60.0)
+            batch = res.get("documents") or []
+            if not batch:
+                break
+            out.extend(self._decode_doc(d) for d in batch)
+            token = res.get("nextPageToken")
+            if not token:
+                break
+        out.sort(key=lambda e: int(e.get("seq") or 0))
+        return out[:limit]
+
+
 class _AuditReader:
     def __init__(self, *, backend: str, project: str, database: str, collection: str, sqlite_path: str) -> None:
         self.backend = backend
         self.collection = collection
+        self._fs: Any = None
+        self._rest: _FirestoreRestReader | None = None
+        self._sq: Any = None
         if backend == "firestore":
-            from google.cloud import firestore
-
             if not project:
                 raise SystemExit("ERROR: --project or GOOGLE_CLOUD_PROJECT is required for firestore backend.")
-            self._fs = firestore.Client(project=project, database=database)
-            self._sq = None
+            try:
+                from google.cloud import firestore
+
+                self._fs = firestore.Client(project=project, database=database)
+            except ImportError:
+                self._rest = _FirestoreRestReader(project=project, database=database, collection=collection)
         else:
             from world_sim.audit_log import SqliteAuditStore
 
-            self._fs = None
             self._sq = SqliteAuditStore(db_path=sqlite_path)
 
     def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         if self._sq is not None:
-            return self._sq.list_runs(limit=limit)
+            return list(self._sq.list_runs(limit=limit))
+        if self._rest is not None:
+            return self._rest.list_runs(limit=limit)
         from google.cloud import firestore
 
-        if self._fs is None:
-            raise RuntimeError("Firestore client not initialized")
         q = (
             self._fs.collection(self.collection)
             .order_by("startedAt", direction=firestore.Query.DESCENDING)
@@ -102,10 +224,10 @@ class _AuditReader:
         if self._sq is not None:
             for r in self._sq.list_runs(limit=200):
                 if r["runId"] == run_id:
-                    return r
+                    return dict(r)
             return None
-        if self._fs is None:
-            raise RuntimeError("Firestore client not initialized")
+        if self._rest is not None:
+            return self._rest.get_run(run_id)
         doc = self._fs.collection(self.collection).document(run_id).get(timeout=20.0)
         return (doc.to_dict() or {"runId": doc.id}) if doc.exists else None
 
@@ -119,11 +241,11 @@ class _AuditReader:
 
     def list_events(self, run_id: str, *, limit: int = 50000) -> list[dict[str, Any]]:
         if self._sq is not None:
-            return self._sq.list_events(run_id=run_id, limit=limit)
+            return list(self._sq.list_events(run_id=run_id, limit=limit))
+        if self._rest is not None:
+            return self._rest.list_events(run_id=run_id, limit=limit)
         from google.cloud import firestore
 
-        if self._fs is None:
-            raise RuntimeError("Firestore client not initialized")
         q = (
             self._fs.collection(self.collection)
             .document(run_id)

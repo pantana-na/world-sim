@@ -583,6 +583,11 @@ export function App() {
     if (autoWalkOnChat && targetV && avatarPos && manhattanDistance(avatarPos, targetV.position) > 3) {
       void moveAvatar({ zoneId: targetV.currentZone });
     }
+    // v2.24: Start synthesizing & speaking Rowan's own line immediately on Send (in parallel with `/chat` LLM call).
+    // `/api/v1/tts/speak` runs the same SAIF/DLP guard; cancel if `/chat` rejects (401/403/429/503/network error).
+    const rowanSpeechId = soundRef.current?.isVoiceEnabled()
+      ? soundRef.current.enqueueSpeech('player', validation.cleaned, 'warm')
+      : null;
     try {
       const res = await fetch(`/api/v1/villagers/${vid}/chat`, {
         method: 'POST',
@@ -603,12 +608,15 @@ export function App() {
           type: 'DIALOGUE_APPENDED',
           turns: [body.turn as never, body.reply as never],
         });
-        // v2.6 Live Gemini TTS speech for Rowan <-> Villager conversation!
+        // v2.6/v2.24: Rowan's TTS already started on Send; immediately prefetch & queue the villager's reply
+        // so it downloads while Rowan is still speaking (or plays right away if Rowan already finished).
         if (soundRef.current?.isVoiceEnabled()) {
-          const playerText = String((body.turn as { text?: string })?.text ?? validation.cleaned);
           const replyText = String((body.reply as { text?: string })?.text ?? '');
           const replyMood = targetV?.mood;
-          soundRef.current.enqueueSpeech('player', playerText, 'warm');
+          if (rowanSpeechId === null) {
+            const playerText = String((body.turn as { text?: string })?.text ?? validation.cleaned);
+            soundRef.current.enqueueSpeech('player', playerText, 'warm');
+          }
           if (replyText) {
             soundRef.current.enqueueSpeech(vid, replyText, replyMood);
           }
@@ -619,20 +627,26 @@ export function App() {
           setFocusedThreadId(directTid);
         }
       } else if (res.status === 401) {
+        soundRef.current?.cancelSpeech(rowanSpeechId);
         dispatch({ type: 'AUTH_ERROR', message: 'Session expired — please refresh your IAP sign-in.' });
       } else if (res.status === 403) {
+        soundRef.current?.cancelSpeech(rowanSpeechId);
         setVillagerFeedback(vid, `Blocked by SAIF Model Armor: ${String(body.detail ?? 'Policy violation')}`);
       } else if (res.status === 429) {
+        soundRef.current?.cancelSpeech(rowanSpeechId);
         setVillagerFeedback(vid, 'Rate limit reached (max 10 messages/min). Please wait a moment.');
       } else if (res.status === 503) {
+        soundRef.current?.cancelSpeech(rowanSpeechId);
         setVillagerFeedback(
           vid,
           String(body.detail ?? 'AI cognition temporarily degraded — villager daily routines remain active.'),
         );
       } else {
+        soundRef.current?.cancelSpeech(rowanSpeechId);
         setVillagerFeedback(vid, String(body.detail ?? `Error HTTP ${res.status}`));
       }
     } catch (err) {
+      soundRef.current?.cancelSpeech(rowanSpeechId);
       setVillagerFeedback(vid, `Network error: ${String(err)}`);
     } finally {
       setChatSending(false);

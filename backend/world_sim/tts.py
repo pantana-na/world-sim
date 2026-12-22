@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import struct
+import threading
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -186,6 +187,23 @@ class SynthesizedSpeech:
 SynthesizeFn = Callable[[str, str, str, str, str], bytes]
 
 
+_TTS_CLIENT_LOCK = threading.Lock()
+_TTS_CLIENTS: dict[tuple[str, str], Any] = {}
+
+
+def _get_vertex_tts_client(project: str, location: str) -> Any:
+    """Return a shared, thread-safe Vertex AI genai.Client (reuses HTTP pool, TLS & ADC tokens)."""
+    from google import genai
+
+    key = (project, location)
+    with _TTS_CLIENT_LOCK:
+        client = _TTS_CLIENTS.get(key)
+        if client is None:
+            client = genai.Client(vertexai=True, project=project, location=location)
+            _TTS_CLIENTS[key] = client
+        return client
+
+
 def _default_vertex_tts_call(
     project: str,
     location: str,
@@ -193,11 +211,10 @@ def _default_vertex_tts_call(
     voice_name: str,
     prompt_text: str,
 ) -> bytes:
-    """Call live Vertex AI Gemini TTS via google-genai SDK using Zero-Key ADC."""
-    from google import genai
+    """Call live Vertex AI Gemini TTS via google-genai SDK using Zero-Key ADC and pooled client."""
     from google.genai import types
 
-    client = genai.Client(vertexai=True, project=project, location=location)
+    client = _get_vertex_tts_client(project, location)
     resp = client.models.generate_content(
         model=model,
         contents=prompt_text,
@@ -241,7 +258,7 @@ class GeminiTtsService:
             fallback_model or os.getenv("GEMINI_TTS_FALLBACK_MODEL") or DEFAULT_TTS_FALLBACK_MODEL
         ).strip()
         self._synthesize_fn: SynthesizeFn = synthesize_fn or _default_vertex_tts_call
-        self._cache: OrderedDict[tuple[str, str, str], tuple[bytes, str]] = OrderedDict()
+        self._cache: OrderedDict[tuple[str, str], tuple[bytes, str]] = OrderedDict()
         self._sem = asyncio.Semaphore(4)
 
     async def synthesize(
@@ -263,8 +280,9 @@ class GeminiTtsService:
         safe_text = guard.sanitized_text
 
         profile = resolve_voice_profile(speaker_id)
-        mood_clean = (mood or "").strip().lower()[:24]
-        cache_key = (profile.speaker_id, mood_clean, safe_text)
+        # v2.24: Omit unused `mood` from cache key (pure verbatim text since BUG-TTS-01) to raise cache hits.
+        _ = mood
+        cache_key = (profile.speaker_id, safe_text)
         cached = self._cache.get(cache_key)
         if cached is not None:
             self._cache.move_to_end(cache_key)

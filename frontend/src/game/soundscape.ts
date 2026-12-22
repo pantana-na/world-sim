@@ -130,10 +130,20 @@ export interface AudioDebugState {
   ttsCount: number;
 }
 
+interface TtsPrefetchResult {
+  blob: Blob;
+  voice: string | null;
+  model: string | null;
+}
+
 interface TtsQueueItem {
+  id: number;
   speakerId: string;
   text: string;
   mood?: string;
+  controller: AbortController | null;
+  fetchPromise: Promise<TtsPrefetchResult | null>;
+  cancelled: boolean;
 }
 
 const STORAGE_KEY = 'willowbrook_audio_mixer_v1';
@@ -169,6 +179,10 @@ export class VillageSoundscape {
 
   private ttsQueue: TtsQueueItem[] = [];
   private ttsPlaying = false;
+  private nextTtsId = 1;
+  private ttsDrainGen = 0;
+  private activeTtsItem: TtsQueueItem | null = null;
+  private activeTtsStop: (() => void) | null = null;
   private lastTtsSpeaker: string | null = null;
   private lastTtsVoice: string | null = null;
   private lastTtsModel: string | null = null;
@@ -316,8 +330,22 @@ export class VillageSoundscape {
   public setVoiceEnabled(on: boolean): void {
     this.voiceEnabled = on;
     if (!on) {
+      this.ttsDrainGen += 1;
+      for (const queued of this.ttsQueue) {
+        queued.cancelled = true;
+        queued.controller?.abort();
+      }
       this.ttsQueue = [];
-      if (this.activeTtsAudio) {
+      if (this.activeTtsItem) {
+        this.activeTtsItem.cancelled = true;
+        this.activeTtsItem.controller?.abort();
+        this.activeTtsItem = null;
+      }
+      if (this.activeTtsStop) {
+        const stop = this.activeTtsStop;
+        this.activeTtsStop = null;
+        stop();
+      } else if (this.activeTtsAudio) {
         this.activeTtsAudio.pause();
         this.activeTtsAudio = null;
       }
@@ -398,60 +426,125 @@ export class VillageSoundscape {
     }
   }
 
-  /** Enqueue spoken speech via live Gemini TTS (`POST /api/v1/tts/speak`) with gentle music ducking. */
-  public enqueueSpeech(speakerId: string, text: string, mood?: string): void {
+  /**
+   * Enqueue spoken speech via live Gemini TTS (`POST /api/v1/tts/speak`) with gentle music ducking.
+   * v2.24: Starts synthesizing/fetching audio immediately in parallel (prefetch) while playing queued
+   * clips strictly in FIFO order, eliminating dead silence between Rowan's line and the NPC's reply.
+   * Returns a queue item ID that can be passed to `cancelSpeech()` (e.g. if `/chat` returns 403/429).
+   */
+  public enqueueSpeech(speakerId: string, text: string, mood?: string): number | null {
     const cleaned = text.trim();
-    if (!this.voiceEnabled || !cleaned) return;
-    this.ttsQueue.push({ speakerId, text: cleaned.slice(0, 380), mood });
+    if (!this.voiceEnabled || !cleaned) return null;
+    const clipped = cleaned.slice(0, 380);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const item: TtsQueueItem = {
+      id: this.nextTtsId++,
+      speakerId,
+      text: clipped,
+      mood,
+      controller,
+      fetchPromise: this.prefetchTtsAudio(speakerId, clipped, mood, controller?.signal),
+      cancelled: false,
+    };
+    this.ttsQueue.push(item);
     if (!this.ttsPlaying) {
       void this.drainTtsQueue();
     }
+    return item.id;
   }
 
-  private async drainTtsQueue(): Promise<void> {
-    if (this.ttsPlaying) return;
-    this.ttsPlaying = true;
-    this.applyMusicVolumeNow();
-    this.publishState();
-
-    try {
-      while (this.ttsQueue.length > 0 && this.voiceEnabled) {
-        const item = this.ttsQueue.shift();
-        if (!item) break;
-        await this.playOneTtsItem(item);
+  /** Cancel a queued or currently-playing speech item (aborts its in-flight fetch if not yet played). */
+  public cancelSpeech(id: number | null): void {
+    if (id === null) return;
+    if (this.activeTtsItem && this.activeTtsItem.id === id) {
+      this.activeTtsItem.cancelled = true;
+      this.activeTtsItem.controller?.abort();
+      if (this.activeTtsStop) {
+        const stop = this.activeTtsStop;
+        this.activeTtsStop = null;
+        stop();
       }
-    } finally {
-      this.ttsPlaying = false;
-      this.activeTtsAudio = null;
-      this.applyMusicVolumeNow();
-      this.publishState();
+      return;
+    }
+    const idx = this.ttsQueue.findIndex((q) => q.id === id);
+    if (idx !== -1) {
+      const [removed] = this.ttsQueue.splice(idx, 1);
+      if (removed) {
+        removed.cancelled = true;
+        removed.controller?.abort();
+      }
     }
   }
 
-  private async playOneTtsItem(item: TtsQueueItem): Promise<void> {
-    if (typeof fetch === 'undefined' || !this.canUseHtmlAudio()) return;
+  private async prefetchTtsAudio(
+    speakerId: string,
+    text: string,
+    mood: string | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<TtsPrefetchResult | null> {
+    if (typeof fetch === 'undefined' || !this.canUseHtmlAudio()) return null;
     try {
       const res = await fetch('/api/v1/tts/speak', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          speakerId: item.speakerId,
-          text: item.text,
-          mood: item.mood ?? null,
+          speakerId,
+          text,
+          mood: mood ?? null,
         }),
+        signal,
       });
-      if (!res.ok) return;
+      if (!res.ok) return null;
       const voice = res.headers.get('X-TTS-Voice');
       const model = res.headers.get('X-TTS-Model');
       const blob = await res.blob();
-      if (blob.size <= 44) return;
-      const url = URL.createObjectURL(blob);
+      if (blob.size <= 44) return null;
+      return { blob, voice, model };
+    } catch {
+      return null;
+    }
+  }
+
+  private async drainTtsQueue(): Promise<void> {
+    if (this.ttsPlaying) return;
+    const gen = ++this.ttsDrainGen;
+    this.ttsPlaying = true;
+    this.applyMusicVolumeNow();
+    this.publishState();
+
+    try {
+      while (this.ttsQueue.length > 0 && this.voiceEnabled && this.ttsDrainGen === gen) {
+        const item = this.ttsQueue.shift();
+        if (!item || item.cancelled) continue;
+        this.activeTtsItem = item;
+        await this.playOneTtsItem(item, gen);
+        if (this.activeTtsItem === item) {
+          this.activeTtsItem = null;
+        }
+      }
+    } finally {
+      if (this.ttsDrainGen === gen) {
+        this.ttsPlaying = false;
+        this.activeTtsAudio = null;
+        this.activeTtsItem = null;
+        this.activeTtsStop = null;
+        this.applyMusicVolumeNow();
+        this.publishState();
+      }
+    }
+  }
+
+  private async playOneTtsItem(item: TtsQueueItem, gen: number): Promise<void> {
+    try {
+      const result = await item.fetchPromise;
+      if (!result || item.cancelled || !this.voiceEnabled || this.ttsDrainGen !== gen) return;
+      const url = URL.createObjectURL(result.blob);
       const audio = new Audio(url);
       audio.volume = this.voiceVolume;
       this.activeTtsAudio = audio;
       this.lastTtsSpeaker = item.speakerId;
-      this.lastTtsVoice = voice;
-      this.lastTtsModel = model;
+      this.lastTtsVoice = result.voice;
+      this.lastTtsModel = result.model;
       this.ttsCount += 1;
       this.publishState();
 
@@ -460,9 +553,24 @@ export class VillageSoundscape {
         const finish = () => {
           if (done) return;
           done = true;
+          if (this.activeTtsStop === stop) {
+            this.activeTtsStop = null;
+          }
+          if (this.activeTtsAudio === audio) {
+            this.activeTtsAudio = null;
+          }
           URL.revokeObjectURL(url);
           resolve();
         };
+        const stop = () => {
+          try {
+            audio.pause();
+          } catch {
+            // Ignore pause errors during teardown
+          }
+          finish();
+        };
+        this.activeTtsStop = stop;
         audio.onended = finish;
         audio.onerror = finish;
         void audio.play().catch(() => finish());

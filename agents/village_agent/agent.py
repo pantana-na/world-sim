@@ -735,6 +735,9 @@ class VillageCognitiveClient:
         self._generate_fn = generate_fn or _SHARED_VERTEX_CALLER
         self.circuit_breaker = circuit_breaker or CircuitBreaker()
         self._semaphore = asyncio.Semaphore(self.config.max_concurrent_requests)
+        # v2.24: Dedicated priority lane for interactive player chat so `/chat` never stalls
+        # 15-24s behind 10 midnight `plan_next_day_schedule` background calls.
+        self._interactive_semaphore = asyncio.Semaphore(max(2, self.config.max_concurrent_requests))
         self.last_error: str | None = None
         self.on_llm_call: Callable[[dict[str, Any]], None] | None = on_llm_call
 
@@ -804,6 +807,7 @@ class VillageCognitiveClient:
         game_minute: int | None = None,
         timeout_override: float | None = None,
         max_output_tokens_override: int | None = None,
+        interactive: bool = False,
     ) -> str:
         enqueued_mono = time.monotonic()
         effective_cfg = (
@@ -854,8 +858,9 @@ class VillageCognitiveClient:
         settled = False
         api_started_mono = enqueued_mono
         queue_wait_ms = 0
+        sem = self._interactive_semaphore if interactive else self._semaphore
         try:
-            async with self._semaphore:
+            async with sem:
                 api_started_mono = time.monotonic()
                 queue_wait_ms = int(round((api_started_mono - enqueued_mono) * 1000))
                 for attempt in range(self.config.max_retries + 1):
@@ -1040,6 +1045,7 @@ class VillageCognitiveClient:
             actor_ids=["player", villager.id],
             day=game_day,
             game_minute=game_minute,
+            interactive=True,
         )
         reaction = parse_conversation_reaction(raw_reply)
         visitor_snippet = truncate_at_word_boundary(sanitized_input, 120)

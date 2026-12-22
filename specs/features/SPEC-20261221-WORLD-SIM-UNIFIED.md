@@ -745,6 +745,12 @@ sequenceDiagram
   - **Wholesale storm-rush weighting:** Folded storm-rush into the composite score as `+15` with `-25` per recent order (capped `-100`).
 - **Unit Tests:** `tests/unit/test_v223_chronicle_artisan_and_treasury.py` and `frontend/src/state/relationshipFormat.test.ts`.
 
+### Completed Increment (`v2.24` — Interactive Chat & TTS Latency)
+- **Dedicated interactive LLM priority lane (`agents/village_agent/agent.py`):** Added `self._interactive_semaphore` (`max(2, max_concurrent_requests)`) and `interactive: bool = False` on `_call_model_with_resilience`, passing `interactive=True` from `generate_player_reaction` so player `/chat` never stalls `15–24s` behind 10 midnight `plan_next_day_schedule` background calls.
+- **Parallel TTS prefetch & immediate Rowan Send (`frontend/src/game/soundscape.ts`, `frontend/src/App.tsx`):** `enqueueSpeech()` now begins `POST /api/v1/tts/speak` immediately via an `AbortController`-backed prefetch while `drainTtsQueue()` plays items strictly in FIFO order, exposing `cancelSpeech(id)` and a drain generation counter (`ttsDrainGen`). `sendChat()` starts Rowan's TTS immediately on Send (canceling on non-OK/network errors) so Rowan speaks while `/chat` runs, and prefetches the villager's reply while Rowan is still speaking (keeping Rowan's voice enabled).
+- **Pooled Vertex AI TTS client & mood-agnostic cache (`backend/world_sim/tts.py`):** Added thread-safe `_get_vertex_tts_client(project, location)` singleton cache (matching `agent.py`) to reuse HTTP/TLS/ADC state across requests, and removed unused `mood` from `GeminiTtsService._cache` keys.
+- **Unit Tests:** `tests/unit/test_v224_chat_and_tts_latency.py` and parallel-prefetch test in `frontend/src/game/soundscape.test.ts`.
+
 ### Queued Hardening Increment (`v1.3` — Pending `GATE_2A_PRE_CODE`)
 - **Step 1 (`WAF-01`, `SAIF-EDH`):** Implement `backend/world_sim/telemetry.py` (W3C `traceparent` / `X-Cloud-Trace-Context` OTel middleware + DLP-safe `CloudJsonLogFormatter` + `X-Trace-Id` header).
   - **Unit Tests:** Verify `traceparent` extraction, JSON Cloud Logging schema, `X-Trace-Id` header, and PII scrubbing.

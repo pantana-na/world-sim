@@ -1649,8 +1649,9 @@ def run_eatery_wholesale_orders(
             if sup is None or not sig or sup.inventory.get(sig, 0) < 2:
                 continue
             eligible.append(sup)
-        # v2.14/v2.16/v2.22: Rank by storm-rush urgency, directed (affinity + trust) with a 3-day
-        # recency/rotation tie-breaker (-20 per recent order, capped at -80), stock, price & mastery.
+        # v2.14/v2.16/v2.22/v2.23: Composite score blends directed (affinity + trust), a +15 storm-rush
+        # bonus (soft instead of a hard outer tier so rainy spells don't funnel every order to 1 vendor),
+        # and a 3-day recency/rotation penalty (-25 per recent order, capped at -100).
         recent_orders_by_sup: dict[str, int] = {}
         for tx in market.trade_ledger:
             if tx.kind == "WHOLESALE" and tx.buyer_id == buyer.id and (day - 2) <= tx.day <= day:
@@ -1662,11 +1663,11 @@ def run_eatery_wholesale_orders(
             rec: dict[str, int] = recent_orders_by_sup,
         ) -> int:
             base_score = lookup_directed_affinity(relationships, bid, sid) + lookup_directed_trust(relationships, bid, sid)
-            return base_score - min(80, rec.get(sid, 0) * 20)
+            storm_bonus = 15 if (is_storm and VILLAGER_SIGNATURE_ITEM.get(sid, "") in _STORM_RUSH_ITEMS) else 0
+            return base_score + storm_bonus - min(100, rec.get(sid, 0) * 25)
 
         eligible.sort(
             key=lambda s: (
-                0 if (is_storm and VILLAGER_SIGNATURE_ITEM.get(s.id, "") in _STORM_RUSH_ITEMS) else 1,
                 -_sup_rel_score(s.id),
                 -s.inventory.get(VILLAGER_SIGNATURE_ITEM.get(s.id, ""), 0),
                 market.prices[VILLAGER_SIGNATURE_ITEM[s.id]].current_price
@@ -1898,14 +1899,35 @@ def maybe_award_seasonal_craft_champion(
     if any(p.post_id == post_id for p in bulletin_board):
         return None
 
-    sales_by_seller: dict[str, int] = {}
+    # v2.23 BUG-V222-02: Exclude routine MEAL sales (Innkeeper competes for Culinary Champion at Harvest Fair),
+    # weight craft_xp * 3, and apply a -40 repeat-winner penalty to the immediately prior champion.
+    craft_sales_by_seller: dict[str, int] = {}
     for tx in market.trade_ledger:
-        if tx.seller_id in villagers:
-            sales_by_seller[tx.seller_id] = sales_by_seller.get(tx.seller_id, 0) + 1
+        if tx.seller_id in villagers and tx.kind != "MEAL":
+            craft_sales_by_seller[tx.seller_id] = craft_sales_by_seller.get(tx.seller_id, 0) + 1
+
+    prev_champ_posts = sorted(
+        (p for p in bulletin_board if p.post_id.startswith("post-champion-d") and p.day < day),
+        key=lambda p: p.day,
+        reverse=True,
+    )
+    prev_champ_name = ""
+    if prev_champ_posts:
+        title = prev_champ_posts[0].title
+        prefix = "Artisan of the Season: "
+        if prefix in title:
+            prev_champ_name = title.split(prefix, 1)[1].rstrip("!").strip()
 
     winner = max(
         villagers.values(),
-        key=lambda v: (sales_by_seller.get(v.id, 0) * 12 + v.reputation + v.gold // 10, v.id),
+        key=lambda v: (
+            craft_sales_by_seller.get(v.id, 0) * 12
+            + v.craft_xp * 3
+            + v.reputation
+            + v.gold // 10
+            - (40 if prev_champ_name and v.name == prev_champ_name else 0),
+            v.id,
+        ),
     )
     winner.reputation = clamp_need(winner.reputation + 15)
     apply_valence_boost(winner, 25, floor=45)
@@ -2206,7 +2228,9 @@ def contribute_to_project(
         if market is not None and market.treasury_gold >= 4:
             contrib_vs = [v for v in villagers.values() if v.name in project.contributors]
             contrib_vs.sort(key=lambda x: (x.gold, x.id))
-            for cv in contrib_vs[:3]:
+            # v2.23: Cap completion bonus at 2 lowest-gold contributors (8g max) so a single landmark
+            # does not drain the Treasury right before Harvest Fair / Artisan of the Season awards.
+            for cv in contrib_vs[:2]:
                 if market.treasury_gold < 4:
                     break
                 market.treasury_gold -= 4
@@ -2916,7 +2940,10 @@ def apply_daily_fiscal_policy_and_sinks(
         else:
             target_sink = 35
         target_sink = min(target_sink, max(0, m1 - GOLD_SUPPLY_SOFT_FLOOR))
-        from_treasury = min(market.treasury_gold, target_sink)
+        # v2.23: Preserve an 8g civic award reserve in the Treasury while M1 <= 1,400g so Harvest Fair
+        # and Artisan of the Season prizes can still pay out; above 1,400g drain the full target sink.
+        available_treasury = market.treasury_gold if m1 > 1400 else max(0, market.treasury_gold - 8)
+        from_treasury = min(available_treasury, target_sink)
         market.treasury_gold -= from_treasury
         external_sink += from_treasury
         shortfall = target_sink - from_treasury

@@ -11,6 +11,7 @@ import {
   manhattanDistance,
   searchConversationThreads,
 } from './state/conversationThreads';
+import { formatRelationshipView } from './state/relationshipFormat';
 import {
   formatGameClock,
   getLatestRelevantTurnId,
@@ -52,17 +53,6 @@ async function safeJson(res: Response): Promise<Record<string, unknown>> {
   } catch {
     return {};
   }
-}
-
-function relationshipArchetype(affinity: number, trust: number): string | null {
-  if (affinity <= -35 && trust < 40) return 'Hostile';
-  if (affinity <= -10 && trust >= 50) return 'Grudging Respect';
-  if (affinity <= -10 && trust < 30) return 'Untrusted Rival';
-  if (affinity >= 25 && trust >= 50) return 'Trusted Friend';
-  if (affinity >= 25 && trust < 50) return 'Wary Friend';
-  if (trust < 25) return 'Distrusted';
-  if (trust >= 60) return 'Reliable';
-  return null;
 }
 
 export function App() {
@@ -459,9 +449,11 @@ export function App() {
 
   const selectedRelationships = useMemo(() => {
     if (!selectedVillager || !state.snapshot?.relationships) return [];
+    const directedAff = (r: NonNullable<WorldSnapshot['relationships']>[number]) =>
+      r.sourceId === selectedVillager.id ? (r.forwardAffinity ?? r.affinity) : (r.reverseAffinity ?? r.affinity);
     return state.snapshot.relationships
       .filter((r) => r.sourceId === selectedVillager.id || r.targetId === selectedVillager.id)
-      .sort((a, b) => b.affinity - a.affinity);
+      .sort((a, b) => directedAff(b) - directedAff(a));
   }, [selectedVillager, state.snapshot]);
 
   function focusThread(threadId: string): void {
@@ -1336,28 +1328,17 @@ export function App() {
                       <div className="row-between">
                         <strong>🧠 Inside {peekVillager.name}&apos;s Mind</strong>
                         {peekRelationship && (() => {
-                          const fromVillager =
-                            peekRelationship.sourceId === peekVillager.id
-                              ? (peekRelationship.forwardAffinity ?? peekRelationship.affinity)
-                              : (peekRelationship.reverseAffinity ?? peekRelationship.affinity);
-                          const toVillager =
-                            peekRelationship.sourceId === peekVillager.id
-                              ? (peekRelationship.reverseAffinity ?? peekRelationship.affinity)
-                              : (peekRelationship.forwardAffinity ?? peekRelationship.affinity);
-                          const myTrust =
-                            peekRelationship.sourceId === peekVillager.id
-                              ? (peekRelationship.forwardTrust ?? peekRelationship.trust)
-                              : (peekRelationship.reverseTrust ?? peekRelationship.trust);
-                          const arch = relationshipArchetype(fromVillager, myTrust);
-                          const asymmetric = Math.abs(fromVillager - toVillager) >= 10;
+                          const view = formatRelationshipView(peekRelationship, peekVillager.id);
                           return (
-                            <span className="mood">
-                              {peekRelationship.label}
-                              {arch && arch !== peekRelationship.label ? ` · ${arch}` : ''} (
-                              {asymmetric
-                                ? `→ ${fromVillager >= 0 ? `+${fromVillager}` : fromVillager} / ← ${toVillager >= 0 ? `+${toVillager}` : toVillager}`
-                                : `aff ${peekRelationship.affinity}`}{' '}
-                              / trust {myTrust})
+                            <span className="mood" title={view.tooltip}>
+                              {view.myLabel}
+                              {view.archetype && view.archetype !== view.myLabel ? ` · ${view.archetype}` : ''} (
+                              {view.affText} / {view.trustText})
+                              {view.hiddenBadge && (
+                                <span className="hidden-grudge-badge" title={view.hiddenTitle ?? ''}>
+                                  {view.hiddenBadge}
+                                </span>
+                              )}
                             </span>
                           );
                         })()}
@@ -1910,42 +1891,28 @@ export function App() {
                       )}
                       {selectedRelationships.length > 0 && (
                         <div className="schedule-strip">
-                          <h3>Relationships</h3>
-                          <ul>
-                            {selectedRelationships.slice(0, 6).map((r) => {
-                              const otherId =
-                                r.sourceId === selectedVillager.id ? r.targetId : r.sourceId;
-                              const myAff =
-                                r.sourceId === selectedVillager.id
-                                  ? (r.forwardAffinity ?? r.affinity)
-                                  : (r.reverseAffinity ?? r.affinity);
-                              const theirAff =
-                                r.sourceId === selectedVillager.id
-                                  ? (r.reverseAffinity ?? r.affinity)
-                                  : (r.forwardAffinity ?? r.affinity);
-                              const myTrust =
-                                r.sourceId === selectedVillager.id
-                                  ? (r.forwardTrust ?? r.trust)
-                                  : (r.reverseTrust ?? r.trust);
-                              const arch = relationshipArchetype(myAff, myTrust);
-                              const asymmetric = Math.abs(myAff - theirAff) >= 10;
+                          <h3>Relationships ({selectedRelationships.length})</h3>
+                          <ul className="rel-list">
+                            {selectedRelationships.map((r) => {
+                              const view = formatRelationshipView(r, selectedVillager.id);
+                              const itemClass = view.severityClass
+                                ? `sched-item ${view.severityClass}`
+                                : 'sched-item';
                               return (
                                 <li
                                   key={`${r.sourceId}-${r.targetId}`}
-                                  className={
-                                    r.label === 'Rival' || myAff <= -10
-                                      ? 'sched-item rival'
-                                      : 'sched-item'
-                                  }
-                                  title={r.lastGossip ?? ''}
+                                  className={itemClass}
+                                  title={view.tooltip}
                                 >
-                                  <strong>{villagerNameById.get(otherId) ?? otherId}</strong> •{' '}
-                                  {r.label}
-                                  {arch && arch !== r.label ? ` · ${arch}` : ''} (
-                                  {asymmetric
-                                    ? `→ ${myAff >= 0 ? `+${myAff}` : myAff} / ← ${theirAff >= 0 ? `+${theirAff}` : theirAff}`
-                                    : `aff ${r.affinity}`}{' '}
-                                  / trust {myTrust})
+                                  <strong>{villagerNameById.get(view.otherId) ?? view.otherId}</strong> •{' '}
+                                  {view.myLabel}
+                                  {view.archetype && view.archetype !== view.myLabel ? ` · ${view.archetype}` : ''} (
+                                  {view.affText} / {view.trustText})
+                                  {view.hiddenBadge && (
+                                    <span className="hidden-grudge-badge" title={view.hiddenTitle ?? ''}>
+                                      {view.hiddenBadge}
+                                    </span>
+                                  )}
                                 </li>
                               );
                             })}

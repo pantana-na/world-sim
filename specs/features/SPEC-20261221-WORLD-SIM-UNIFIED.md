@@ -734,6 +734,17 @@ sequenceDiagram
   - **B5:** Allowed non-hostile `OPEN_CONFLICT` opposing trade with a `+15%` conflict-tension surcharge when `seller_trust >= 55` (*Grudging Respect*) or both belong to the same `AlliancePact` (hostile `<= -35` remains fully locked out).
 - **Unit Tests:** `tests/unit/test_v222_polish_and_balance.py` (plus updated ledger baseline expectations in `test_v216_gold_economy_and_trust.py`, `test_v216_gold_ledger_pbt.py`, and `test_v217_ledger_and_caravan_fixes.py`).
 
+### Completed Increment (`v2.23` — UI Relationship Visibility & 20-Day Run Follow-Ups)
+- **Step 2.23-1 (UI Directed Relationships & Hidden-Grudge Badges — `frontend/src/types/world.ts`, `frontend/src/state/relationshipFormat.ts`, `frontend/src/App.tsx`, `frontend/src/styles.css`):**
+  - Removed `.slice(0, 6)` in `🤝 Bonds & Gift` so all 10 relationships (including rivals/hostiles) render in a scrollable `rel-list` sorted by directed `myAff` descending, with count header `Relationships (N)`.
+  - Added directed `→ / ←` trust display when `|myTrust - theirTrust| >= 10`, directed `myLabel`, distinct `.sched-item.hostile` styling (`≤ -35`), and directional secret-grudge badges (`🤫→`, `🤫←`, `🤫↔`) in both `🤝 Bonds & Gift` and the `🧠 Why?` drawer.
+- **Step 2.23-2 (Backend Fixes & Balance — `engine.py`, `market_and_conflicts.py`):**
+  - **`BUG-V222-01`:** Added `_record_dialogue_count_locked` so in-flight LLM turns started before midnight and committed after rollover patch the prior day's Chronicle edition count instead of inflating the new day's `_day_dialogue_count`.
+  - **`BUG-V222-02`:** Excluded `MEAL` transactions from `maybe_award_seasonal_craft_champion`, weighted `craft_xp * 3`, and added a `-40` penalty to the immediately preceding champion so the award honors actual crafting and rotates.
+  - **Treasury award reserve:** Kept an `8g` reserve in `treasuryGold` against the daily external sink while `M1 <= 1,400g` and capped guild completion bonuses at `2` lowest-gold contributors (`8g` max instead of `12g`).
+  - **Wholesale storm-rush weighting:** Folded storm-rush into the composite score as `+15` with `-25` per recent order (capped `-100`).
+- **Unit Tests:** `tests/unit/test_v223_chronicle_artisan_and_treasury.py` and `frontend/src/state/relationshipFormat.test.ts`.
+
 ### Queued Hardening Increment (`v1.3` — Pending `GATE_2A_PRE_CODE`)
 - **Step 1 (`WAF-01`, `SAIF-EDH`):** Implement `backend/world_sim/telemetry.py` (W3C `traceparent` / `X-Cloud-Trace-Context` OTel middleware + DLP-safe `CloudJsonLogFormatter` + `X-Trace-Id` header).
   - **Unit Tests:** Verify `traceparent` extraction, JSON Cloud Logging schema, `X-Trace-Id` header, and PII scrubbing.

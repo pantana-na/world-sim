@@ -70,6 +70,8 @@ export interface RelationshipEdge {
   reverseTrust?: number | null;
   forwardLabel?: string | null;
   reverseLabel?: string | null;
+  forwardGrudgeHidden?: boolean;
+  reverseGrudgeHidden?: boolean;
   interactions: number;
   lastGossip?: string | null;
 }

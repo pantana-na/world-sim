@@ -1254,6 +1254,30 @@ class VillageSimulation:
         self.player_avatar.position = nxt
         self.player_avatar.current_zone = find_zone_for_coord(nxt)
 
+    def _record_dialogue_count_locked(self, turn_day: int, count: int = 1) -> None:
+        """v2.23 BUG-V222-01: Keep Chronicle dialogue counts exact when an in-flight LLM turn finishes after midnight."""
+        if turn_day == self.day:
+            self._day_dialogue_count += count
+            return
+        for idx in range(len(self.chronicle) - 1, -1, -1):
+            ed = self.chronicle[idx]
+            if ed.day == turn_day:
+                marker = " recorded exchange"
+                pos = ed.summary.find(marker)
+                if pos > 0:
+                    num_start = pos
+                    while num_start > 0 and ed.summary[num_start - 1].isdigit():
+                        num_start -= 1
+                    if num_start < pos:
+                        new_n = int(ed.summary[num_start:pos]) + count
+                        word = "exchange" if new_n == 1 else "exchanges"
+                        after = pos + len(marker) + (
+                            1 if ed.summary[pos + len(marker) : pos + len(marker) + 1] == "s" else 0
+                        )
+                        new_summary = f"{ed.summary[:num_start]}{new_n} recorded {word}{ed.summary[after:]}"
+                        self.chronicle[idx] = ed.model_copy(update={"summary": new_summary})
+                break
+
     def _on_day_rollover_locked(self, prev_day: int) -> None:
         villager_names = {v.id: v.name for v in self.villagers.values()}
         extra_highlights: list[str] = []
@@ -2127,7 +2151,7 @@ class VillageSimulation:
                         return []
                     produced.append(turn)
                     self._recent_dialogue.append(turn)
-                    self._day_dialogue_count += 1
+                    self._record_dialogue_count_locked(cur_day, 1)
                     live_speaker = self.villagers.get(speaker_state.id)
                     if live_speaker:
                         live_speaker.speech_bubble = line[:200]
@@ -2584,7 +2608,7 @@ class VillageSimulation:
             if self._world_epoch == epoch:
                 self._recent_dialogue.append(player_turn)
                 self._recent_dialogue.append(npc_turn)
-                self._day_dialogue_count += 2
+                self._record_dialogue_count_locked(cur_day, 2)
                 self._villager_active_day[villager_id] = cur_day
                 live_v = self.villagers.get(villager_id)
                 if live_v:

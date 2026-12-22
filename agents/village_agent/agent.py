@@ -1127,8 +1127,8 @@ class VillageCognitiveClient:
         user_prompt = (
             f"Day {game_day}, minute={game_minute} ({game_minute // 60:02d}:{game_minute % 60:02d})\n"
             f"{live_world_block}"
-            f"v1: {v1.name} ({v1.role}, current mood={v1.mood}, zone={v1.current_zone.value})\n"
-            f"v2: {v2.name} ({v2.role}, current mood={v2.mood}, zone={v2.current_zone.value})\n"
+            f"v1: {v1.name} (id={v1.id}, {v1.role}, current mood={v1.mood}, zone={v1.current_zone.value})\n"
+            f"v2: {v2.name} (id={v2.id}, {v2.role}, current mood={v2.mood}, zone={v2.current_zone.value})\n"
             f"Conversation:\n{hist_lines}\n\n"
             "Return valid JSON only."
         )
@@ -1139,6 +1139,8 @@ class VillageCognitiveClient:
             actor_ids=[v1.id, v2.id],
             day=game_day,
             game_minute=game_minute,
+            timeout_override=16.0,
+            max_output_tokens_override=1536,
         )
         return parse_npc_conversation_outcome(raw)
 

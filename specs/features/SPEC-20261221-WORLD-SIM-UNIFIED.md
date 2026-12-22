@@ -675,6 +675,16 @@ sequenceDiagram
   - Surfaced 2D `relationshipArchetype` tags (*Trusted Friend*, *Wary Friend*, *Grudging Respect*, *Untrusted Rival*, *Hostile*) in `frontend/src/App.tsx` Memory Peek & Relationships lists whenever distinct from `label`.
 - **Unit & Property-Based Tests:** `tests/unit/test_v217_ledger_and_caravan_fixes.py` (including Hypothesis PBT across Guild completions), updated `tests/unit/test_v216_gold_economy_and_trust.py`.
 
+### Completed Autonomous Evolution Increment (`v2.18` — Branch `feat/sim-loop-v2.18`, Canonical Belief/Conflict Entity Resolution, Outcome Timeout & Exhaustion Chat Guard)
+- **Step 2.18-1 (`BUG-V217-01` Canonical Entity Resolution — `engine.py`, `agent.py`):**
+  - Added `_resolve_entity_id_locked` normalizing first names (`"mateo"` → `"mateo-fisher"`), display names, role-tagged labels, `"rowan"`/`"visitor"` → `"player"`, and canonical IDs across `_apply_belief_update_locked` (for both stored `source` and `debunked_source`) and `_apply_conflict_updates_locked` (`proposed_conflict.other_villager_id`). In `v2.17`, `71/71` LLM belief sources were lowercase first names, silently bypassing the `trust < 25` rumor-dismissal gate, `+2/+4` verified-truth reward, `-8` rep / `-8/-10` debunk penalty, and emergent rumor conflict creation.
+  - Added canonical `id=` tags for `v1` and `v2` in `evaluate_npc_conversation_outcome` prompt.
+- **Step 2.18-2 (`BUG-V217-02` & Realism Polish — `agent.py`, `engine.py`, `market_and_conflicts.py`):**
+  - Raised `evaluate_npc_conversation_outcome` `timeout_override=16.0` and `max_output_tokens_override=1536` (eliminating the sole `12s × 3` timeout observed in `v2.16` and `v2.17`).
+  - Blocked initiating new autonomous NPC-to-NPC conversations when either villager has `energy <= 18` so exhausted villagers head home to sleep instead of chatting down to `energy == 0`.
+  - Emitted `rumor_dismissed_low_trust` audit events (`category="civic"`) when `trust < 25` blocks an unverified rumor, and included `stipendRecipients` in `apply_daily_fiscal_policy_and_sinks` return/audit payload plus recipient `known_gossip`.
+- **Unit Tests:** `tests/unit/test_v218_entity_resolution_and_exhaustion.py`.
+
 ### Queued Hardening Increment (`v1.3` — Pending `GATE_2A_PRE_CODE`)
 - **Step 1 (`WAF-01`, `SAIF-EDH`):** Implement `backend/world_sim/telemetry.py` (W3C `traceparent` / `X-Cloud-Trace-Context` OTel middleware + DLP-safe `CloudJsonLogFormatter` + `X-Trace-Id` header).
   - **Unit Tests:** Verify `traceparent` extraction, JSON Cloud Logging schema, `X-Trace-Id` header, and PII scrubbing.

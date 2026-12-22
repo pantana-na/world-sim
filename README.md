@@ -1,4 +1,4 @@
-# World-Sim: Willowbrook — 2D AI Village Life Simulation (`v2.17`)
+# World-Sim: Willowbrook — 2D AI Village Life Simulation (`v2.18`)
 
 An always-on, autonomous **2D AI Village Life Simulation** powered by **Phaser 3 + React 18 / Vite / TypeScript** on the frontend and **FastAPI (REST, SSE & WebSockets) + Google ADK 2.0 / Gemini 4 Hydrogen (`gemini-4-hydrogen`) + Gemini TTS (`gemini-3.8-flash-tts`)** on the backend. Built under the **3-Phase AI-SDLC**, **Google Cloud Well-Architected Framework (WAF 6 Pillars)**, and **Google Secure AI Framework (SAIF 2.0)**.
 
@@ -26,7 +26,7 @@ An always-on, autonomous **2D AI Village Life Simulation** powered by **Phaser 3
 - **Cloud Run Service:** `world-sim-gateway-nonprod` (`min_instances=1`, `max_instances=1`, `--no-cpu-throttling` / `cpu_idle=false`, `1 vCPU / 1 GiB`, `timeout=3600s`)
 - **Zero-Trust Auth:** Pattern 1B **Direct Cloud Run IAP** (zero `allUsers` / `allAuthenticatedUsers`). Programmatic agents authenticate via ADC-signed JWTs (`sa-world-sim-agent-nonprod@world-sim-np-202612.iam.gserviceaccount.com`).
 - **Storage:** Google Cloud Firestore (Native, `(default)` database) in GCP; SQLite (`./data/world_sim.sqlite3`) for local development.
-- **Repository:** `pantana-na/world-sim` (branch `feat/sim-loop-v2.17` → PR into `main`).
+- **Repository:** `pantana-na/world-sim` (branch `feat/sim-loop-v2.18` → PR into `main`).
 
 ```text
 Browser (Phaser 3 + React SPA) ──(HTTPS + WSS / IAP)──► Cloud Run Gateway (min=1, max=1, no CPU throttling)
@@ -183,7 +183,7 @@ To prevent unlimited spamming by either Rowan (via UI or `/api/v1/agent/act`) or
 | **Village-wide** | Autonomous Town Council vote | `1 / day` | — |
 
 ### 4.6 AI Cognitive Engine & 4-Point SAIF 2.0 Guardrails
-- **Model:** `gemini-4-hydrogen` (`MODEL_LOCATION=global`, regional fallback `gemini-4-argon`), `THINKING_LEVEL_DIALOGUE=LOW`, semaphore-bounded concurrency (`3`), `12s` default timeout (`18s` next-day schedule replan, `24s` dynamic reset scenario), up to `2` jittered retries. Audit `llm_call` records separate semaphore `queueWaitMs` from `latencyMs` (API execution time).
+- **Model:** `gemini-4-hydrogen` (`MODEL_LOCATION=global`, regional fallback `gemini-4-argon`), `THINKING_LEVEL_DIALOGUE=LOW`, semaphore-bounded concurrency (`3`), `12s` default timeout (`16s` conversation outcome / `1,536` max tokens, `18s` next-day schedule replan, `24s` dynamic reset scenario), up to `2` jittered retries. Audit `llm_call` records separate semaphore `queueWaitMs` from `latencyMs` (API execution time).
 - **5 Canonical Intents:** `PLAN_DAILY_ROUTINE`, `NPC_TO_NPC_DIALOGUE`, `PLAYER_TO_NPC_DIALOGUE`, `REFLECT_AND_SUMMARIZE`, `OTHERS`.
 - **Proximity & Roundtable Conversations:** Up to `3` concurrent conversations (`dist <= 3` Manhattan, `120m` cooldown per villager). Auto-expands to `3–4` villager roundtables during active zone events or Town Bell gatherings.
 - **4-Point Guardrails (`agents/village_agent/guardrails.py`):**

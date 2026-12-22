@@ -2771,15 +2771,16 @@ def apply_daily_fiscal_policy_and_sinks(
     steward_policy_code: str | None = None,
     had_festival: bool = False,
     player_gold: int = 100,
-) -> dict[str, int]:
-    """v2.16: Daily progressive levy -> Village Treasury, Steward stipends, and bounded external import/road sinks.
+) -> dict[str, Any]:
+    """v2.16/v2.18: Daily progressive levy -> Village Treasury, Steward stipends, and bounded external import/road sinks.
 
     Strictly preserves `sum(villagers) + player_gold + treasury == initial + exports - sinks` and anchors M1 in
-    roughly `[800g, 2200g]`. Returns summary dict `{levyCollected, stipendsPaid, externalSink, moneySupply}`.
+    roughly `[800g, 2200g]`.
     """
     _ = day
     levy_collected = 0
     stipends_paid = 0
+    stipend_recipients: list[str] = []
     for vid in sorted(villagers.keys()):
         v = villagers[vid]
         if v.gold >= 220:
@@ -2799,6 +2800,9 @@ def apply_daily_fiscal_policy_and_sinks(
             market.treasury_gold -= grant
             needy[0].gold += grant
             stipends_paid += grant
+            stipend_recipients.append(f"{needy[0].name} (+{grant}g)")
+            note = f"Received a {grant}g Steward hardship stipend from the Village Treasury."
+            needy[0].known_gossip = [*needy[0].known_gossip, note][-8:]
     elif steward_policy_code == "ARTISAN_APPRENTICE_GRANT" and market.treasury_gold >= 12:
         apprentices = sorted((v for v in villagers.values() if v.craft_xp < 20), key=lambda x: (x.craft_xp, x.gold, x.id))
         if apprentices:
@@ -2806,6 +2810,9 @@ def apply_daily_fiscal_policy_and_sinks(
             market.treasury_gold -= grant
             apprentices[0].gold += grant
             stipends_paid += grant
+            stipend_recipients.append(f"{apprentices[0].name} (+{grant}g)")
+            note = f"Received a {grant}g Artisan Apprentice Grant from the Village Treasury."
+            apprentices[0].known_gossip = [*apprentices[0].known_gossip, note][-8:]
     elif steward_policy_code == "HARVEST_FESTIVAL_SPIRIT" and had_festival and market.treasury_gold >= 10:
         modest = sorted((v for v in villagers.values() if v.gold < 60), key=lambda x: (x.gold, x.id))
         for mv in modest[:2]:
@@ -2814,6 +2821,9 @@ def apply_daily_fiscal_policy_and_sinks(
             market.treasury_gold -= 3
             mv.gold += 3
             stipends_paid += 3
+            stipend_recipients.append(f"{mv.name} (+3g)")
+            note = "Received a 3g Festival Spirit stipend from the Village Treasury."
+            mv.known_gossip = [*mv.known_gossip, note][-8:]
 
     m1 = compute_total_money_supply(villagers, player_gold, market)
     external_sink = 0
@@ -2850,6 +2860,7 @@ def apply_daily_fiscal_policy_and_sinks(
     return {
         "levyCollected": levy_collected,
         "stipendsPaid": stipends_paid,
+        "stipendRecipients": stipend_recipients,
         "externalSink": external_sink,
         "moneySupply": new_m1,
     }

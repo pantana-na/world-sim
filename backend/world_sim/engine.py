@@ -563,6 +563,27 @@ class VillageSimulation:
             wealthStandingSummary=wealth_standing,
         )
 
+    def _resolve_entity_id_locked(self, raw: str | None) -> str:
+        """v2.18 BUG-V217-01: Normalize LLM short/display names (e.g. 'mateo', 'Tariq (Farmer)', 'Rowan') to canonical IDs."""
+        if not raw:
+            return ""
+        cleaned = raw.strip()
+        low = cleaned.lower()
+        if low in ("player", "visitor", "rowan"):
+            return "player"
+        for vid in self.villagers:
+            if vid.lower() == low:
+                return vid
+        first_token = low.split("(", 1)[0].strip().split()[0].strip(",.:;!?") if low else ""
+        if first_token in ("player", "visitor", "rowan"):
+            return "player"
+        for vid, v in self.villagers.items():
+            vname_low = v.name.lower()
+            vfirst = vname_low.split()[0]
+            if low == vname_low or first_token == vfirst or vid.lower().split("-", 1)[0] == first_token:
+                return vid
+        return cleaned
+
     def _apply_conflict_updates_locked(
         self,
         *,
@@ -577,6 +598,9 @@ class VillageSimulation:
             if target is not None:
                 apply_conflict_tension_delta(target, delta=tension_delta, day=cur_day)
         if proposed_conflict is not None:
+            resolved_other = self._resolve_entity_id_locked(proposed_conflict.other_villager_id)
+            if resolved_other in self.villagers and resolved_other != proposed_conflict.other_villager_id:
+                proposed_conflict = proposed_conflict.model_copy(update={"other_villager_id": resolved_other})
             created = create_emergent_conflict(
                 conflicts=self.conflicts,
                 proposer_id=proposer_id,
@@ -598,9 +622,9 @@ class VillageSimulation:
         if update is None:
             return
         src = update.source or default_source
-        src_norm = "player" if src.lower() in ("player", "visitor", "rowan") else src
+        src_norm = self._resolve_entity_id_locked(src) or default_source
         effective_confidence = update.confidence
-        # v2.16: Gate unverified rumors by listener -> speaker directed trust!
+        # v2.16/v2.18: Gate unverified rumors by listener -> speaker directed trust (with canonical ID resolution)!
         if (
             not update.verified
             and not update.debunked
@@ -609,6 +633,15 @@ class VillageSimulation:
         ):
             src_trust = lookup_directed_trust(self.relationships, villager.id, src_norm)
             if src_trust < 25:
+                self.audit.record_event(
+                    category="civic",
+                    event_type="rumor_dismissed_low_trust",
+                    actor_ids=[villager.id, src_norm],
+                    summary=f"{villager.name} dismissed unverified rumor from {friendly_entity_name(src_norm)} (trust={src_trust} < 25).",
+                    payload={"claim": update.claim[:120], "source": src_norm, "trust": src_trust},
+                    day=cur_day,
+                    game_minute=self.game_minute,
+                )
                 return
             if src_trust < 40:
                 effective_confidence = min(effective_confidence, 0.35)
@@ -618,7 +651,7 @@ class VillageSimulation:
         belief, debunked_source = upsert_villager_belief(
             villager,
             claim=update.claim,
-            source=src,
+            source=src_norm,
             confidence=effective_confidence,
             verified=update.verified,
             debunked=update.debunked,
@@ -641,7 +674,9 @@ class VillageSimulation:
             villager.known_gossip = [*villager.known_gossip, gossip_entry][-8:]
         if debunked_source and debunked_source != villager.id:
             # Caught spreading a false rumor — penalize trust, affinity & credibility/reputation!
-            target_id = "player" if debunked_source.lower() in ("player", "visitor", "rowan") else debunked_source
+            target_id = self._resolve_entity_id_locked(debunked_source)
+            if target_id == villager.id:
+                target_id = ""
             if target_id == "player":
                 self.player_avatar.reputation = max(0, self.player_avatar.reputation - 8)
             elif target_id in self.villagers:
@@ -660,7 +695,7 @@ class VillageSimulation:
             fc_today = sum(
                 1 for p in self.bulletin_board if p.day == cur_day and p.post_id.startswith("post-factcheck-")
             )
-            if fc_today < 1:
+            if target_id and fc_today < 1:
                 src_label = friendly_entity_name(target_id, {vid: v.name for vid, v in self.villagers.items()})
                 self.bulletin_board.append(
                     BulletinPost(
@@ -1235,12 +1270,14 @@ class VillageSimulation:
             player_gold=self.player_avatar.gold,
         )
         if fiscal["levyCollected"] or fiscal["stipendsPaid"] or fiscal["externalSink"]:
+            recips = ", ".join(fiscal.get("stipendRecipients") or [])
+            recip_suffix = f" [{recips}]" if recips else ""
             self.audit.record_event(
                 category="trade",
                 event_type="daily_fiscal_settlement",
                 summary=(
                     f"Day {self.day} fiscal: levy +{fiscal['levyCollected']}g, "
-                    f"stipends -{fiscal['stipendsPaid']}g, sink -{fiscal['externalSink']}g "
+                    f"stipends -{fiscal['stipendsPaid']}g{recip_suffix}, sink -{fiscal['externalSink']}g "
                     f"(treasury={self.market.treasury_gold}g, M1={fiscal['moneySupply']}g)"
                 ),
                 payload={**fiscal, "treasuryGold": self.market.treasury_gold},
@@ -1681,7 +1718,7 @@ class VillageSimulation:
                 vlist = list(self.villagers.values())
                 for i in range(len(vlist)):
                     a = vlist[i]
-                    if a.active_conversation_id or a.activity == ActivityType.SLEEPING:
+                    if a.active_conversation_id or a.activity == ActivityType.SLEEPING or a.needs.energy <= 18:
                         continue
                     if not self._can_villager_act_locked(a, "npc_chat"):
                         continue
@@ -1689,7 +1726,7 @@ class VillageSimulation:
                         continue
                     for j in range(i + 1, len(vlist)):
                         b = vlist[j]
-                        if b.active_conversation_id or b.activity == ActivityType.SLEEPING:
+                        if b.active_conversation_id or b.activity == ActivityType.SLEEPING or b.needs.energy <= 18:
                             continue
                         if not self._can_villager_act_locked(b, "npc_chat"):
                             continue

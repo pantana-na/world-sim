@@ -1,4 +1,4 @@
-# World-Sim: Willowbrook — 2D AI Village Life Simulation (`v2.21`)
+# World-Sim: Willowbrook — 2D AI Village Life Simulation (`v2.23`)
 
 An always-on, autonomous **2D AI Village Life Simulation** powered by **Phaser 3 + React 18 / Vite / TypeScript** on the frontend and **FastAPI (REST, SSE & WebSockets) + Google ADK 2.0 / Gemini 4 Hydrogen (`gemini-4-hydrogen`) + Gemini TTS (`gemini-3.8-flash-tts`)** on the backend. Built under the **3-Phase AI-SDLC**, **Google Cloud Well-Architected Framework (WAF 6 Pillars)**, and **Google Secure AI Framework (SAIF 2.0)**.
 
@@ -26,7 +26,7 @@ An always-on, autonomous **2D AI Village Life Simulation** powered by **Phaser 3
 - **Cloud Run Service:** `world-sim-gateway-nonprod` (`min_instances=1`, `max_instances=1`, `--no-cpu-throttling` / `cpu_idle=false`, `1 vCPU / 1 GiB`, `timeout=3600s`)
 - **Zero-Trust Auth:** Pattern 1B **Direct Cloud Run IAP** (zero `allUsers` / `allAuthenticatedUsers`). Programmatic agents authenticate via ADC-signed JWTs (`sa-world-sim-agent-nonprod@world-sim-np-202612.iam.gserviceaccount.com`).
 - **Storage:** Google Cloud Firestore (Native, `(default)` database) in GCP; SQLite (`./data/world_sim.sqlite3`) for local development.
-- **Repository:** `pantana-na/world-sim` (branch `fix/sim-loop-v2.21-overt-grudge-visibility` → PR into `main`).
+- **Repository:** `pantana-na/world-sim` (`main` branch, PR-only merges; `v2.23` live on `world-sim-gateway-nonprod-00030-5ft`).
 
 ```text
 Browser (Phaser 3 + React SPA) ──(HTTPS + WSS / IAP)──► Cloud Run Gateway (min=1, max=1, no CPU throttling)
@@ -91,23 +91,23 @@ Total conserved village gold at start is **`1,045g`** (`925g` across 10 villager
 | Speed | Game-Min / Real Sec | Real Time / Game-Day (`1,440m`) | Game-Days / 24 Real Hours | Est. Gemini Calls / 24 Real Hours* |
 | :---: | :---: | :---: | :---: | :---: |
 | `0×` | Paused | — | `0` | `0` |
-| `1×` | `2` min/s | `12` min | `120` | ~`7,800` |
-| `2×` | `4` min/s | `6` min | `240` | ~`15,600` |
-| `4×` | `8` min/s | `3` min | `480` | ~`31,200` |
+| `1×` | `2` min/s | `12` min | `120` | ~`6,000` |
+| `2×` | `4` min/s | `6` min | `240` | ~`12,000` |
+| `4×` | `8` min/s | `3` min | `480` | ~`24,000` |
 
-*\*Grounded in `v2.12.2` live telemetry (~`65` Gemini calls per game-day across NPC chats, outcomes, and nightly replanning).*
+*\*Grounded in `v2.22` 20-day live telemetry (~`50` Gemini calls per game-day — `990` calls across 20 days — across NPC chats, outcomes, and nightly replanning; down from ~`65/day` after adding the `300m` per-pair cooldown in `v2.19`).*
 
 - **Pause & Reset:** Setting `speed=0` persists immediately to Firestore. Pressing **Reset** (`/api/v1/world/reset`) generates a fresh `runId`, clears the active `worlds/{worldId}` doc/subcollections (preserving `audit_runs/`), generates 3 fresh `MAJOR` conflicts + tailored villager goals, and sets `speed` to `RESET_DEFAULT_SPEED` (**default `0` = paused until you press Play**).
 - **Overnight Quiet Hours:** Between `23:15` (`1395m`) and `05:30` (`330m`), autonomous NPC-to-NPC small talk is suppressed so villagers rest cleanly.
 
 ### 4.2 Needs, Schedules & Meal Settlement
 - Each villager tracks 4 needs (`0..100`): `energy`, `hunger`, `social`, `inspiration`.
-- **Circadian Detours:** Low `hunger` (`<= 22`) or critical exhaustion (`energy <= 16`) triggers emergency schedule detours (even overriding adapted/leisure blocks), while `frustrated_wealth` extra work shifts are skipped when tired (`energy < 35`), hungry (`hunger < 35`), or already flush (`gold >= 160`). Severe hunger/exhaustion (`<= 20`) clamps valence negative (`<= -15` / `<= -12`) via `apply_valence_boost`, `near_hostile` defiant mood is gated on `valence <= 5`, and direct `proud`/`delighted` mood assignments require `emotionValence >= 10` so mood and valence never desync.
+- **Circadian Detours:** Low `hunger` (`<= 22`) or critical exhaustion (`energy <= 16`) triggers emergency schedule detours (even overriding adapted/leisure blocks), while `frustrated_wealth` extra work shifts are skipped when tired (`energy < 35`), hungry (`hunger < 35`), or already flush (`gold >= 160`). Severe hunger/exhaustion (`<= 20`) clamps valence negative (`<= -15` / `<= -12`) via `apply_valence_boost`, `near_hostile` defiant mood is gated on `valence <= 5`, and direct `proud`/`delighted` mood assignments require `emotionValence >= 10` so mood and valence never desync. While a villager is paused waiting on an in-flight LLM response (`active_conversation_id` set), an LLM-latency freeze guard (`v2.22`) prevents `energy` from draining below `min(prev, 12)` and `hunger` below `min(prev, 18)`.
 - **Meal Settlement & Poverty Impact:** Eating blocks (`EATING`) or critically hungry arrivals (`<= 25`) settle meals (`60` game-min cooldown, max `3/day` per villager) with Baker/Innkeeper supply. Hostile embargoes (`host → guest <= -35`, including unilateral embargoes) are respected on meal service (falling back to the alternate eatery). Passive `EATING` recovery is tiered by wealth when carrying no food (`+14/step` at `>= 25g` or own eatery, `+8/step` at `12–24g`, `+4/step` at `< 12g`), unpaid scrap meals grant only **`+18` hunger** (`-6` valence, `"Could not afford..."` driver), and the midnight sleep snack floor drops from `30` to `18` so poverty visibly drives recurring hunger without permanent `0` starvation.
 - **Dynamic Schedules:** Baseline 24-hour routines cover `[0, 1440)`. Same-day mutations splice into the current day with leading-sliver absorption (no `< 30m` slivers). At midnight rollover, `run_next_day_replanning` (`PLAN_DAILY_ROUTINE`) re-plans the next day for villagers active on the prior day and consolidates reflections into `coreMemories`.
 
 ### 4.3 Economy, Trade & Craft Mastery
-- **Bounded Semi-Open Gold Economy & Exact Ledger (`v2.16` / `v2.22`):** Starts at **`1,045g`** across Rowan (`100g`), 10 villagers (`925g`), and the **Village Treasury (`20g` seed)**, obeying the exact accounting invariant: `sum(villagers) + player + treasury == 1,045 + totalExternalExportsGold - totalExternalSinksGold`.
+- **Bounded Semi-Open Gold Economy & Exact Ledger (`v2.16`–`v2.23`):** Starts at **`1,045g`** across Rowan (`100g`), 10 villagers (`925g`), and the **Village Treasury (`20g` seed)**, obeying the exact accounting invariant: `sum(villagers) + player + treasury == 1,045 + totalExternalExportsGold - totalExternalSinksGold`.
   - **External Faucet (Day 4 & Day 8 Caravan Exports):** Each Traveling Caravan purchases surplus artisan/signature goods (leaving `≥ 2` local stock) up to an M1-responsive budget (`75g` if `M1 < 950`, `60g` for `950–1,650`, `35g` for `1,651–1,999`, `15g` for `≥ 2,000`, hard-capped at `2,200g`), roughly **`60g–120g/season`**. `85%` goes to the seller and `15%` (min `2g` if `≥ 10g`) flows into **`Village Treasury`** as stall duty. Logged as `TradeTransaction.kind = "EXPORT"`.
   - **Village Treasury & Steward Fiscal Policy (Internal, Zero Net M1):** Starts seeded with **`20g`**. At midnight rollover, wealthy shops pay a progressive market levy (`2g` at `≥ 130g`, `4g` at `≥ 220g`) into `treasuryGold`. Treasury funds active Steward stipends (`FAIR_TRADE_REBATE`: `4g` hardship grant to poorest `< 40g` when treasury `≥ 12g`; `ARTISAN_APPRENTICE_GRANT`: `4g` grant to lowest-XP `< 20` when treasury `≥ 12g`; `HARVEST_FESTIVAL_SPIRIT`: `3g` × 2 after festivals when treasury `≥ 10g`), **Harvest Fair prizes** (`8g` each to Culinary & Artisan Champions when treasury `≥ 16g`, else `4g` each when `≥ 8g`), **Artisan of the Season** (`10g` when treasury `≥ 10g`), and **Guild project completion bonuses** (`4g` × up to 2 lowest-gold contributors, `8g` max).
   - **External Sink (Regional Road & Import Levy):** When `M1 > 900g`, midnight rollover drains `3g/day` (`≤ 1,150`), `6g/day` (`≤ 1,500`), `12g/day` (`≤ 1,850`), `22g/day` (`≤ 2,100`), or `35g/day` (`> 2,100`) from `treasuryGold` (preserving an **`8g` civic award reserve** while `M1 ≤ 1,400g`, and spilling onto wealthy `≥ 180g` shops above `1,400g`), keeping total M1 anchored inside the soft **`~800g–2,200g`** band (sinks disable near `800g`).
@@ -134,7 +134,7 @@ Total conserved village gold at start is **`1,045g`** (`925g` across 10 villager
 - **Cooperative Micro-Loans & Overdue Debt:** Neighbor loans (`CommunityLoan`, up to `2` active, rolling cap `10`, `20g`) are zero-interest when repaid within `2` days (`>= 85g` borrower balance). If unpaid at **`>= 3` days**, a **`+3g` late fee** applies, trust/affinity erode **asymmetrically** daily (`lender → borrower`: `-5` aff / `-6` trust; `borrower → lender`: `-2` aff / `-1` trust), valence drops, and an **Overdue Loan Row** emergent dispute can erupt. Active loans are pinned directly into `WorldContextBrief.known_gossip`.
 
 ### 4.4 Social Graph, Emotions, Conflicts & Coalitions
-- **Asymmetric Directed Relationships & Decoupled Trust (`v2.15`–`v2.16`):** Pairwise edges (`55` total for 10 NPCs + Rowan) store symmetric summary fields (`affinity` `-100..+100`, `trust` `0..100`, `label`, `hostilityTier`) **plus** optional directed views (`forwardAffinity`/`reverseAffinity`, `forwardTrust`/`reverseTrust`, `forwardLabel`/`reverseLabel`) whenever feelings diverge (`A → B` vs `B → A`). Steep-price walkaways (`buyer → seller` `-5/-3`), overdue loans, autonomous vote losing-side resentment (`loser → winner` `-6/-3`), gossip spillover (`listener → target` `-4/-2`, keeping the target oblivious), debunked false rumors (`discoverer → spreader` `-8/-10`), verified facts (`+2/+4`), and one-sided LLM conversation outcomes (`v1ToV2*`/`v2ToV1*`) update each direction independently. Trade embargoes (`seller → buyer`), meal refusals (`host → guest`), embargo warning bulletin authorship (showing unilateral `→` vs mutual `↔`), Town Council votes, and Steward voting all evaluate the actor's **outgoing** scores. Prompts expose both perspectives when `|my - theirs| >= 12` **only when observable** (secret grudges formed via third-party gossip spillover or unposted private debunks set `forwardGrudgeHidden`/`reverseGrudgeHidden` so the target cannot "mind-read" them until a direct chat, `OPEN_CONFLICT`, or overt snub occurs). When `A` openly boycotts `B` (`-3/-2` to `B → A`), refuses `B` a meal (`-4/-3`), or posts a public `"Embargo Against B"` warning (`-5/-3`), `A`'s grudge is immediately revealed and `B` reacts in kind. The UI shows `→ my / ← theirs` when `|my - theirs| >= 10`.
+- **Asymmetric Directed Relationships & Decoupled Trust (`v2.15`–`v2.23`):** Pairwise edges (`55` total for 10 NPCs + Rowan) store symmetric summary fields (`affinity` `-100..+100`, `trust` `0..100`, `label`, `hostilityTier`) **plus** optional directed views (`forwardAffinity`/`reverseAffinity`, `forwardTrust`/`reverseTrust`, `forwardLabel`/`reverseLabel`) whenever feelings diverge (`A → B` vs `B → A`). Steep-price walkaways (`buyer → seller` `-5/-3`), overdue loans, autonomous vote losing-side resentment (`loser → winner` `-6/-3`), gossip spillover (`listener → target` `-4/-2`, keeping the target oblivious), debunked false rumors (`discoverer → spreader` `-8/-10`), verified facts (`+2/+4`), and one-sided LLM conversation outcomes (`v1ToV2*`/`v2ToV1*`) update each direction independently. Trade embargoes (`seller → buyer`), meal refusals (`host → guest`), embargo warning bulletin authorship (showing unilateral `→` vs mutual `↔`), Town Council votes, and Steward voting all evaluate the actor's **outgoing** scores. Prompts expose both perspectives when `|my - theirs| >= 12` **only when observable** (secret grudges formed via third-party gossip spillover or unposted private debunks set `forwardGrudgeHidden`/`reverseGrudgeHidden` **only when the resulting directed affinity is strictly negative `< 0`**, and never re-hide an already-rival edge `<= -10`, so the target cannot "mind-read" them until a direct chat, `OPEN_CONFLICT`, or overt snub occurs). When `A` openly boycotts `B` (`-3/-2` to `B → A`), refuses `B` a meal (`-4/-3`), or posts a public `"Embargo Against B"` warning (`-5/-3`), `A`'s grudge is immediately revealed and `B` reacts in kind. In the UI (`v2.23`), both `🤝 Bonds & Gift` (showing all 10 relationships without a top-6 cutoff) and the `🧠 Why?` drawer display directed `→ / ←` affinity and trust whenever each diverges by `≥ 10`, directed labels, distinct hostile styling (`≤ -35`), and directional secret-grudge badges (`🤫→`, `🤫←`, `🤫↔`).
   - **Distinct Trust Mechanics (Hard to Build, Easy to Break):** `affinity` (liking) and `trust` (reliability/credibility) now drive separate deterministic rules and 2D quadrants (`relationship_archetype`: *Trusted Friend*, *Wary Friend*, *Grudging Respect*, *Untrusted Rival*, *Hostile*, *Distrusted*, *Reliable*). Micro-loans require `lender → borrower` **`affinity ≥ 20` AND `trust ≥ 40`**; gossip spillover requires `listener → venter` **`trust ≥ 40`**; unverified rumors are rejected when `listener → source` **`trust < 25`** (and capped at `0.35` confidence for `25–39`); NPC rival boycotts (`-10..-34`) are bypassed under ***Grudging Respect*** (`seller → buyer trust ≥ 55`), and non-hostile `OPEN_CONFLICT` opposing embargoes soften into a `+15%` conflict-tension surcharge when `trust ≥ 55` or both share an active `AlliancePact`; wholesale ranking weighs `directed_affinity + directed_trust`; Town Council faction compromise requires `villager → mediator` `trust ≥ 45`; Steward endorsement bonus checks `trust ≥ 40`. Casual chat fallback (`+1/0`, `+3/0`), routine player trades (`+4/+1`), birthday gifts (`+10/+2`), and festival thaws (`+8/+2`) build warmth far faster than trust, while kept commitments (on-time loan repayment `+10`, quests `+12`, verified reports `+4`) earn strong trust and betrayals (flip-flop `-12`, debunked rumor `-10`, overdue loan `-6`) sharply erode it.
 - **Holistic Emotion Engine:** `compute_holistic_emotion` computes `emotionValence` (`-100..+100`), `emotionDrivers`, and grounded `mood` from needs (clamping `hunger <= 20` to `<= -15` and `energy <= 20` to `<= -12` so mood and valence never desync), weather (`-12` in storms), **relative wealth standing** (vs village median + envy near neighbors `>= 2.5×` wealthier), active conflicts, nearby friend/rival presence, and recent conversation/trade-friction impulses.
 - **2-Tier Conflicts (`VillageConflict`):**
@@ -150,13 +150,14 @@ Total conserved village gold at start is **`1,045g`** (`925g` across 10 villager
 ### 4.5 Repeating 10-Day Seasons (Forever Mode)
 Every 10 in-game days forms a repeating season (`season_day = ((day - 1) % 10) + 1`, `season_num = ((day - 1) // 10) + 1`):
 - **Days 1–10:** `10/10` rotating Villager Celebration Days (organic friend gift from warmest ally by directed `giver → celebrant` affinity `> 15` holding `>= 2` signature items).
+- **Rotating Calendar Festivals & Markets (`day ≥ 2`):** Even days cycle through 5 events (*Willowbrook Lantern Festival*, *Artisan Craft & Barter Fair*, *Whispering Park Storytelling Night*, *Mid-Season Harvest & Cider Market*, *Civic Council & Hearth Feast*); odd multiples of 3 (*Days 3, 9, 15, …*) host the *Morning Harvest Market* (`09:00–12:00`).
 - **Days 4 & 8 (each season):** *Silk & Spice Traveling Merchant Caravan* in Town Square (`11:00–16:00`), boosting craft demand.
-- **Day 5 (each season, `12:00`):** Coalition-aware **Village Steward Election** (top 3 reputation candidates + optional Rowan endorsement). Policies: `FAIR_TRADE_REBATE`, `HARVEST_FESTIVAL_SPIRIT`, or `ARTISAN_APPRENTICE_GRANT`.
-- **Days 5 & 10 (each season, `18:00`):** *Artisan of the Season* award (`+15` rep, `proud` mood).
+- **Day 5 (each season, `12:00`):** Coalition-aware **Village Steward Election** (top 3 reputation candidates + optional Rowan endorsement; incumbent remains in office across Days 11–14 until the next election). Policies: `FAIR_TRADE_REBATE`, `HARVEST_FESTIVAL_SPIRIT`, or `ARTISAN_APPRENTICE_GRANT`.
+- **Days 5 & 10 (each season, `18:00`):** *Artisan of the Season* award (`+15` rep, `proud` mood, `+10g` if Treasury `≥ 10g`). Excludes `MEAL` sales, weights `craft_xp × 3`, and applies a `-40` repeat-winner penalty to the immediately prior champion so it rotates among active crafters (`v2.23`).
 - **Day 7 (each season, `14:00`):** *Seasonal Harvest Fair & Craft Contest* crowning Culinary & Artisan Champions.
 - **Cooperative Guild Projects:** 4 rotating landmark builds per season (*Willow Creek Footbridge*, *Starlight Square Lantern Canopy*, *Starlight Library Observatory Dome*, *Willowbrook Harvest Granary Annex*; `14–16` points, `180m` NPC cooldown, split builder wages; Season 2+ auto-cycles with `-s{season_num}` IDs, rolling cap `8`).
 - **Day 11, 21, ... Rollover:** Clears prior Steward endorsement; if all `MAJOR` conflicts are `RESOLVED`/`COMPROMISED`, introduces a fresh dynamic `MAJOR` conflict arc, and if only `1` active `MAJOR` conflict lingers, tops up `1` fresh `MAJOR` conflict so multi-season runs stay active.
-- **Weather & Chronicle:** Multi-day regional weather fronts (*Golden Harvest Sunburst*, *Silver Creek Mist*, *Autumn Gale Front*) plus automated morning *Willowbrook Chronicle* editions (rolling cap `10`) displaying the **exact** persisted `dayDialogueCount` from the prior day (not the 40-turn ring buffer cap) and day-filtered new notices.
+- **Weather & Chronicle:** Multi-day regional weather fronts (*Golden Harvest Sunburst*, *Silver Creek Mist*, *Autumn Gale Front*) plus automated morning *Willowbrook Chronicle* editions (rolling cap `10`) displaying the **exact** persisted `dayDialogueCount` from the prior day (not the 40-turn ring buffer cap) and day-filtered new notices (in-flight LLM turns started before midnight that finish after rollover patch the prior day's Chronicle count rather than inflating the new day's total).
 
 ### 4.5b Per-Game-Day Action Limits & Quotas (Persisted Across Restarts)
 To prevent unlimited spamming by either Rowan (via UI or `/api/v1/agent/act`) or villagers, per-game-day counters (`dailyActionDay`, `dailyActionCounts`) are enforced inside `VillageSimulation` and persisted in `WorldSnapshot`, resetting automatically at in-game midnight rollover. Blocked SAIF/PIJ or invalid requests never consume quota. Exceeding a limit returns **HTTP `429 DAILY_ACTION_LIMIT_REACHED`** with `{action, used, limit, resetsOnDay, detail}` and is logged to `audit_runs`.
@@ -175,7 +176,7 @@ To prevent unlimited spamming by either Rowan (via UI or `/api/v1/agent/act`) or
 | **Rowan** | Steward endorsement | `1 / season` | — |
 | **Rowan (Director)** | Inject event / set weather | `2 / day` each | — |
 | **Rowan** | Movement | Unlimited | — |
-| **Villager (NPC)** | Conversations | `4 / day` | `120m` cooldown |
+| **Villager (NPC)** | Conversations | `4 / day` | `120m` cooldown (`300m` per pair) |
 | **Villager (NPC)** | Market trades | `3 / day` | — |
 | **Villager (NPC)** | Meals | `3 / day` | `60m` cooldown |
 | **Villager (NPC)** | Project contributions | `2 / day` | — |
@@ -185,7 +186,7 @@ To prevent unlimited spamming by either Rowan (via UI or `/api/v1/agent/act`) or
 ### 4.6 AI Cognitive Engine & 4-Point SAIF 2.0 Guardrails
 - **Model:** `gemini-4-hydrogen` (`MODEL_LOCATION=global`, regional fallback `gemini-4-argon`), `THINKING_LEVEL_DIALOGUE=LOW`, semaphore-bounded concurrency (`3`), `12s` default timeout (`16s` conversation outcome / `1,536` max tokens, `20s` next-day schedule replan, `24s` dynamic reset scenario), up to `2` jittered retries. Audit `llm_call` records separate semaphore `queueWaitMs` from `latencyMs` (API execution time).
 - **5 Canonical Intents:** `PLAN_DAILY_ROUTINE`, `NPC_TO_NPC_DIALOGUE`, `PLAYER_TO_NPC_DIALOGUE`, `REFLECT_AND_SUMMARIZE`, `OTHERS`.
-- **Proximity & Roundtable Conversations:** Up to `3` concurrent conversations (`dist <= 3` Manhattan, `120m` per-villager cooldown, `300m` per-pair cooldown so villagers mingle across the cast instead of repeating the same 1-on-1 chat, blocked when either villager has `energy <= 18`). Auto-expands to `3–4` villager roundtables during active zone events or Town Bell gatherings.
+- **Proximity & Roundtable Conversations:** Up to `3` concurrent conversations (`dist <= 3` Manhattan, `120m` per-villager cooldown, `300m` per-pair cooldown so villagers mingle across the cast instead of repeating the same 1-on-1 chat, blocked when either villager has `energy <= 18`). Auto-expands to `3–4` villager roundtables during active zone events or Town Bell gatherings (also enforcing `energy > 18` and the `300m` per-pair cooldown across all joined participants, `v2.22`).
 - **4-Point Guardrails (`agents/village_agent/guardrails.py`):**
   1. `before_agent_callback` — direct prompt-injection (PIJ) detection + Cloud DLP PII tokenization.
   2. `before_model_callback` — pre-model prompt inspection & Model Armor check.
@@ -215,6 +216,7 @@ To prevent unlimited spamming by either Rowan (via UI or `/api/v1/agent/act`) or
   - `3` bundled Kevin MacLeod MP3 tracks (`frontend/public/music/`) with non-repeating shuffle, auto-advance, Skip button, and `30%` TTS ducking.
   - `12` preloaded seamless spatial SFX MP3 clips (`frontend/public/sfx/`): creek, festival, forge, inn hearth, library, park birds, square bustle, workshop, chime, town bell, rain, thunder.
 - **Audio Mixer:** Top-bar **🎚️ Mixer** popover with independent `0–100%` sliders and mute toggles for **Music**, **SFX**, and **Voice**, persisted in `localStorage`.
+- **Inspector & Relationship UI (`v2.23`):** Selecting a villager → **`🤝 Bonds & Gift`** displays all **10** relationships (scrollable, sorted by directed `myAff` descending) with directed labels, 2D archetype tags, `→ / ←` affinity and trust whenever each diverges by `≥ 10`, rival/hostile row styling, `🤫→` / `🤫←` / `🤫↔` hidden-grudge badges, and `lastGossip` tooltips. Clicking **`🧠 Why?`** inside any `Chats` thread opens the **`🧠 Inside <Name>'s Mind`** drawer with the same directed relationship header plus recent beliefs and memories. The **Market** panel displays live `treasuryGold` and `M1`.
 
 ---
 
@@ -226,7 +228,7 @@ All `/api/*` and `/ws/*` endpoints require IAP authentication (bypassed only whe
 | Method | Path | Auth | Description |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/health` | Probe / IAP | Fast (`<1ms`, zero DB I/O) liveness + `simDay`, `gameMinute`, `simSpeed`, `runId`, `writerId`, `lastTickAt`, `lastTickAgeSec`, `auditLogEnabled`, `auditEventsWritten`, `auditEventsDropped`. |
-| `GET` | `/healthz` | Probe / IAP | Startup/readiness probe checking repository health and `cognitiveStatus` (`200` or `503 UPSTREAM_UNAVAILABLE_DEGRADED`). |
+| `GET` | `/healthz` | Probe / Internal | Startup/readiness probe checking repository health and `cognitiveStatus` (`200` or `503 UPSTREAM_UNAVAILABLE_DEGRADED`). Note: Google Cloud Run Direct IAP may intercept `/healthz` externally; use `/health` through IAP. |
 
 ### World & Civic
 | Method | Path | Auth | Description |
@@ -363,15 +365,15 @@ Active game state lives under `worlds/{worldId}`. Detailed audit logs live in a 
 | Category | `eventType` values | What's inside `payload` |
 | :--- | :--- | :--- |
 | `lifecycle` | `run_started`, `run_resumed`, `run_reset`, `speed_changed`, `shutdown_flush` | `writerId`, `previousRunId`, `initialConflicts`, speed transition, final run summary |
-| `llm_call` | `generate_npc_dialogue_turn`, `evaluate_npc_conversation_outcome`, `generate_player_reaction`, `plan_next_day_schedule`, `generate_dynamic_world_scenario` | `modelId`, `thinkingLevel`, `status`, `attempts`, `latencyMs`, `tokenUsage`, `error`, `systemPrompt`, `userPrompt`, `rawResponse` (when `INCLUDE_PROMPTS=true`) |
+| `llm_call` | `generate_npc_dialogue_turn`, `evaluate_npc_conversation_outcome`, `generate_player_reaction`, `plan_next_day_schedule`, `generate_dynamic_world_scenario` | `modelId`, `thinkingLevel`, `status`, `attempts`, `queueWaitMs`, `latencyMs`, `tokenUsage`, `error`, `systemPrompt`, `userPrompt`, `rawResponse` (when `INCLUDE_PROMPTS=true`) |
 | `dialogue` | `npc_turn`, `npc_conversation_outcome`, `player_chat` | Full turn text, `conversationId`, moods/valence, reaction deltas, `tradeNote`, `adaptationNotes` |
 | `player_interaction` | `market_buy`, `market_sell`, `conflict_mediate`, `bulletin_post`, `inject_event`, `set_weather`, `gift`, `quest_accept`, `quest_complete`, `player_move`, `ring_bell`, `project_contribute`, `steward_endorse`, `submit_feedback`, `agent_act_*` | `caller` email + sanitized parameters & result |
-| `trade` | `npc_trade`, `meal`, `wholesale`, `barter`, `player_buy`, `player_sell`, `loan_issued`, `loan_repaid` | Full `TradeTransaction` or `CommunityLoan` |
+| `trade` | `npc_trade`, `meal`, `wholesale`, `barter`, `export`, `player_buy`, `player_sell`, `loan_issued`, `loan_repaid`, `daily_fiscal_settlement` | Full `TradeTransaction`, `CommunityLoan`, or midnight fiscal ledger (`levyCollected`, `stipendsPaid`, `stipendRecipients`, `externalSink`, `moneySupply`) |
 | `conflict` | `conflict_created`, `conflict_updated` | `previous` & `current` tension, status, crisisLevel, `sideAIds`, `sideBIds`, `winningSide` |
-| `relationship` | `relationship_changed` | `sourceId`, `targetId`, `previous`, `current`, `deltaAffinity`, `deltaTrust` |
+| `relationship` | `relationship_changed` | `sourceId`, `targetId`, `previous` & `current` (including directed affinity/trust and `forwardGrudgeHidden`/`reverseGrudgeHidden`), `deltaAffinity`, `deltaTrust` |
 | `emotion` | `emotion_changed` | Emitted on mood label change or `|Δvalence| >= 8`; includes `emotionDrivers`, `gold`, `needs` |
 | `schedule` | `schedule_mutation`, `next_day_replan` | Adaptation reason/summary or nightly reflection |
-| `civic` | `weather_changed`, `bulletin_posted`, `world_event_created`, `chronicle_published`, `alliance_formed`, `project_progress`, `project_completed`, `steward_elected`, `harvest_fair_completed` | Full corresponding domain object |
+| `civic` | `weather_changed`, `bulletin_posted`, `world_event_created`, `chronicle_published`, `alliance_formed`, `project_progress`, `project_completed`, `steward_elected`, `harvest_fair_completed`, `rumor_dismissed_low_trust` | Full corresponding domain object (or dismissed rumor `claim`, `source`, `trust`) |
 | `state_snapshot` | `snapshot_run_started`, `snapshot_run_resumed`, `snapshot_periodic`, `snapshot_before_reset`, `snapshot_shutdown` | Full compact world state (all villagers, wallets, needs, wants, beliefs, market, conflicts, relationships, alliances, steward, loans, projects) |
 
 ### 9.4 Investigating Logs with `scripts/inspect_audit_logs.py`
@@ -381,7 +383,7 @@ Authenticate ADC once (`gcloud auth application-default login`), then run *(auto
 # 1. List all runs (including ended runs from BEFORE a reset!)
 .venv/bin/python scripts/inspect_audit_logs.py --project world-sim-np-202612 runs
 
-# 2. High-level summary of a run (event counts, LLM latency/tokens, Gini wealth, mood/conflict breakdown)
+# 2. High-level summary of a run (event counts, LLM latency/tokens, Gini wealth, M1 ledger reconciliation — auto-detects 1,025g legacy vs 1,045g+ baseline from snapshot_run_started — mood/conflict breakdown)
 .venv/bin/python scripts/inspect_audit_logs.py --project world-sim-np-202612 summary --run latest
 # Or inspect a specific older run from step 1:
 .venv/bin/python scripts/inspect_audit_logs.py --project world-sim-np-202612 summary --run run-20261222T060000000000Z-a1b2c3d4
@@ -468,8 +470,9 @@ SHA="$(git rev-parse --short HEAD)"
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 gcloud builds submit --config=cloudbuild.yaml \
   --project=world-sim-np-202612 --region=asia-southeast1 \
-  --substitutions="_BUILD_TAG=v213-${SHA},_MERGED_BRANCH=${BRANCH}" .
+  --substitutions="_BUILD_TAG=v223-${SHA},_MERGED_BRANCH=${BRANCH}" .
 ```
+*(Current verified baseline on `main`: `232` Python unit + Hypothesis PBT tests, `27` Frontend Vitest tests, `6/6 + 2/2 + 2/2` evals, `10/10` strict Google Cloud WAF/SAIF audit. Note: Cloud Build Step 9 `7-post-merge-spanner-graph-sync` returns an expected `404` while external Spanner MCP is offline; verify Steps 0–8 pass and confirm the new Cloud Run revision at `100%` traffic.)*
 For provisioning a brand-new GCP project, run `./scripts/bootstrap-gcp-project.sh` and apply `terraform/` (which configures Pattern 1B Direct IAP, `min_instance_count=1`, `max_instance_count=1`, `cpu_idle=false`, and `timeout=3600s`). Never push directly to `main` or promote to `prod` without a reviewed PR and `GATE_3_PROD_DEPLOY`.
 
 ---

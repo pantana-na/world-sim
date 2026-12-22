@@ -67,6 +67,7 @@ from world_sim.living_world import (
     relationship_label,
     seed_villager_inventories,
     tick_villager_needs,
+    truncate_clean,
     upsert_villager_belief,
 )
 from world_sim.market_and_conflicts import (
@@ -312,8 +313,12 @@ class VillageSimulation:
                     v.activity_label = blk.description
                 if v.last_active_day > 0:
                     self._villager_active_day[v.id] = v.last_active_day
-            for turn in self.repo.list_recent_dialogue(self.world_id, limit=MAX_CACHED_DIALOGUE):
-                self._recent_dialogue.append(turn)
+            try:
+                for turn in self.repo.list_recent_dialogue(self.world_id, limit=MAX_CACHED_DIALOGUE):
+                    self._recent_dialogue.append(turn)
+            except Exception as exc:
+                # v2.20: Never block container startup on a transient dialogue-history read timeout.
+                logger.warning("Startup list_recent_dialogue failed safely: %s", exc)
         else:
             self.day = 1
             self.game_minute = 360  # 06:00 AM
@@ -703,8 +708,11 @@ class VillageSimulation:
                     BulletinPost(
                         postId=f"post-factcheck-d{cur_day}-{new_id('fc')[-4:]}",
                         author=f"{villager.name} ({villager.role})",
-                        title=f"🔍 Fact-Check: Rumor from {src_label} Debunked",
-                        body=f"{villager.name} publicly debunked the claim '{belief.claim[:100]}' attributed to {src_label} (-8 credibility).",
+                        title=truncate_clean(f"🔍 Fact-Check: Rumor from {src_label} Debunked", 80),
+                        body=truncate_clean(
+                            f"{villager.name} publicly debunked the claim '{belief.claim[:100]}' attributed to {src_label} (-8 credibility).",
+                            280,
+                        ),
                         zoneId=ZoneId.TOWN_SQUARE,
                         day=cur_day,
                         gameMinute=self.game_minute,

@@ -18,6 +18,7 @@ from world_sim.living_world import (
     get_directed_affinity,
     lookup_directed_affinity,
     lookup_directed_trust,
+    truncate_clean,
 )
 from world_sim.models import (
     ActivityType,
@@ -601,7 +602,7 @@ def compute_holistic_emotion(
     for other_id in nearby:
         if other_id == villager.id:
             continue
-        aff = _affinity_between(relationships, villager.id, other_id)
+        aff = lookup_directed_affinity(relationships, villager.id, other_id)
         if aff <= HOSTILE_AFFINITY_THRESHOLD:
             near_hostile = True
             target -= 26
@@ -699,11 +700,11 @@ def compute_emotion_objective_behavior_detour(
             other
             for other in same_zone_villagers
             if other.id != villager.id
-            and _affinity_between(relationships, villager.id, other.id) <= RIVAL_AFFINITY_THRESHOLD
+            and lookup_directed_affinity(relationships, villager.id, other.id) <= RIVAL_AFFINITY_THRESHOLD
         ]
         if enemies_here:
             enemy = enemies_here[0]
-            aff = _affinity_between(relationships, villager.id, enemy.id)
+            aff = lookup_directed_affinity(relationships, villager.id, enemy.id)
             retreat_zone = villager.work_zone if villager.current_zone != villager.work_zone else villager.home_zone
             if retreat_zone != villager.current_zone:
                 mut = ScheduleMutation(
@@ -942,10 +943,11 @@ def sync_conflict_crisis_and_consequences(
             if not was_open and not any(e.event_id == showdown_id for e in active_events):
                 evt = WorldEvent(
                     eventId=showdown_id,
-                    title=f"Public Showdown: {c.title[:60]}",
-                    description=(
+                    title=truncate_clean(f"Public Showdown: {c.title}", 100),
+                    description=truncate_clean(
                         f"Tensions boiled over into OPEN CONFLICT ({c.tension}/100)! "
-                        f"Opposing factions clash in Town Square — a Town Council Vote is urgently needed."
+                        "Opposing factions clash in Town Square — a Town Council Vote is urgently needed.",
+                        240,
                     ),
                     kind="RUMOR",
                     zoneId=ZoneId.TOWN_SQUARE,
@@ -1020,10 +1022,11 @@ def sync_conflict_crisis_and_consequences(
                             BulletinPost(
                                 postId=post_id,
                                 author=f"{a_name} ({villagers[author_id].role})",
-                                title=f"Public Warning: Embargo Against {tgt_name}",
-                                body=(
+                                title=truncate_clean(f"Public Warning: Embargo Against {tgt_name}", 80),
+                                body=truncate_clean(
                                     f"Due to bitter disputes (affinity {dir_aff}), I am halting all trade with {tgt_name} "
-                                    "until the Village Council restores fair terms."
+                                    "until the Village Council restores fair terms.",
+                                    280,
                                 ),
                                 zoneId=ZoneId.TOWN_SQUARE,
                                 day=day,
@@ -1137,7 +1140,7 @@ def execute_conflict_lobbying_or_town_vote(
         for vid, v in villagers.items():
             if vid in conflict.side_a_ids or vid in conflict.side_b_ids:
                 continue
-            if _affinity_between(relationships, "player", vid) >= 35 and len(backed_ids) < 3:
+            if lookup_directed_affinity(relationships, vid, "player") >= 35 and len(backed_ids) < 3:
                 backed_ids.append(vid)
                 persuaded_name = v.name
                 break
@@ -1254,8 +1257,8 @@ def execute_conflict_lobbying_or_town_vote(
     # Spawn live Town Square Council Vote event
     council_evt = WorldEvent(
         eventId=_uid(f"evt-vote-d{day}"),
-        title=f"Town Council Vote: {conflict.title[:58]}",
-        description=f"Village majority decided: {conflict.policy_effect}.",
+        title=truncate_clean(f"Town Council Vote: {conflict.title}", 100),
+        description=truncate_clean(f"Village majority decided: {conflict.policy_effect}.", 240),
         kind="FESTIVAL",
         zoneId=ZoneId.TOWN_SQUARE,
         day=day,
@@ -1427,7 +1430,7 @@ def maybe_form_village_alliances(
     for vid in villagers:
         if vid in members or vid in already_allied:
             continue
-        if _affinity_between(relationships, vid, a) >= 50 and _affinity_between(relationships, vid, b) >= 50:
+        if lookup_directed_affinity(relationships, vid, a) >= 50 and lookup_directed_affinity(relationships, vid, b) >= 50:
             members.append(vid)
             break
 
@@ -1446,8 +1449,11 @@ def maybe_form_village_alliances(
         BulletinPost(
             postId=f"post-ally-{pact.alliance_id[-6:]}-d{day}",
             author="Willowbrook Civic Council",
-            title=f"🤝 Coalition Formed: {pact.name}",
-            body=f"{member_names} formed {pact.name} ({pact.shared_cause}) — sharing -10% ally trade terms and coordinated council votes.",
+            title=truncate_clean(f"🤝 Coalition Formed: {pact.name}", 80),
+            body=truncate_clean(
+                f"{member_names} formed {pact.name} ({pact.shared_cause}) — sharing -10% ally trade terms and coordinated council votes.",
+                280,
+            ),
             zoneId=ZoneId.TOWN_SQUARE,
             day=day,
             gameMinute=game_minute,
@@ -1545,8 +1551,11 @@ def run_village_steward_election(
     active_events.append(
         WorldEvent(
             eventId=_uid(f"evt-steward-d{day}"),
-            title=f"👑 Steward Inauguration: {winner.name}",
-            description=f"{winner.name} was elected Willowbrook Steward ({tallies[winner_id]}/{len(villagers)} votes), enacting '{policy_title}'.",
+            title=truncate_clean(f"👑 Steward Inauguration: {winner.name}", 100),
+            description=truncate_clean(
+                f"{winner.name} was elected Willowbrook Steward ({tallies[winner_id]}/{len(villagers)} votes), enacting '{policy_title}'.",
+                240,
+            ),
             kind="FESTIVAL",
             zoneId=ZoneId.TOWN_SQUARE,
             day=day,
@@ -1561,8 +1570,8 @@ def run_village_steward_election(
         BulletinPost(
             postId=f"post-steward-d{day}",
             author="Willowbrook Civic Council",
-            title=f"👑 Elected Village Steward: {winner.name}!",
-            body=f"Day {day} Election ({tally_str}). {winner.name} enacted '{policy_title}': {policy_effect}.",
+            title=truncate_clean(f"👑 Elected Village Steward: {winner.name}!", 80),
+            body=truncate_clean(f"Day {day} Election ({tally_str}). {winner.name} enacted '{policy_title}': {policy_effect}.", 280),
             zoneId=ZoneId.TOWN_SQUARE,
             day=day,
             gameMinute=game_minute,
@@ -1657,10 +1666,11 @@ def maybe_run_autonomous_town_vote(
         BulletinPost(
             postId=_uid(f"post-autovote-d{day}"),
             author=f"{convener_name} (Town Council)",
-            title=f"🏛️ Council Vote: {target.title[:48]}",
-            body=(
+            title=truncate_clean(f"🏛️ Council Vote: {target.title}", 80),
+            body=truncate_clean(
                 f"{convener_name} convened an emergency Town Council vote after days of deadlock. "
-                f"Result: {target.policy_effect or target.status}."
+                f"Result: {target.policy_effect or target.status}.",
+                280,
             ),
             zoneId=ZoneId.TOWN_SQUARE,
             day=day,

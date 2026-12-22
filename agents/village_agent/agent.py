@@ -1104,10 +1104,10 @@ class VillageCognitiveClient:
             "conflict tensionDelta (-20..+20), optional emergent goal updates, "
             "optional stanceShift (when a villager is persuaded, betrayed, or shifts loyalty on a conflict), "
             "optional proposedConflict (when a concrete new dispute erupts over pricing, wealth gaps, or false rumors), "
-            "belief fact-checks (record v1BeliefUpdate/v2BeliefUpdate ONLY for noteworthy claims, rumors, shortages, overdue debts, "
-            "embargoes, or rival accusations—NOT mundane routine price quotes already visible in Live Market! Use canonical "
-            "villagerId in source; set verified=true if confirmed, or debunked=true ONLY when a specific neighbor's false claim "
-            "is directly contradicted by evidence, not normal price swings!), schedule changes, and optional events. "
+            "belief fact-checks (whenever a speaker shares a notable claim, rumor, accusation, shortage, overdue debt, embargo, "
+            "errand, or steep-price complaint, record it in v1BeliefUpdate/v2BeliefUpdate using canonical villagerId in source—skip "
+            "only plain unchanged 'item costs Xg' numbers! Set verified=true when confirmed, or debunked=true ONLY when a specific "
+            "neighbor's false claim is directly contradicted by evidence, not normal price swings!), schedule changes, and optional events. "
             "Return ONLY a JSON object with keys: "
             '{"v1Mood": "<mood or null>", "v1ScheduleChange": null | {...}, '
             '"v2Mood": "<mood or null>", "v2ScheduleChange": null | {...}, '

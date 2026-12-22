@@ -1,4 +1,4 @@
-# World-Sim: Willowbrook — 2D AI Village Life Simulation (`v2.19`)
+# World-Sim: Willowbrook — 2D AI Village Life Simulation (`v2.20`)
 
 An always-on, autonomous **2D AI Village Life Simulation** powered by **Phaser 3 + React 18 / Vite / TypeScript** on the frontend and **FastAPI (REST, SSE & WebSockets) + Google ADK 2.0 / Gemini 4 Hydrogen (`gemini-4-hydrogen`) + Gemini TTS (`gemini-3.8-flash-tts`)** on the backend. Built under the **3-Phase AI-SDLC**, **Google Cloud Well-Architected Framework (WAF 6 Pillars)**, and **Google Secure AI Framework (SAIF 2.0)**.
 
@@ -26,7 +26,7 @@ An always-on, autonomous **2D AI Village Life Simulation** powered by **Phaser 3
 - **Cloud Run Service:** `world-sim-gateway-nonprod` (`min_instances=1`, `max_instances=1`, `--no-cpu-throttling` / `cpu_idle=false`, `1 vCPU / 1 GiB`, `timeout=3600s`)
 - **Zero-Trust Auth:** Pattern 1B **Direct Cloud Run IAP** (zero `allUsers` / `allAuthenticatedUsers`). Programmatic agents authenticate via ADC-signed JWTs (`sa-world-sim-agent-nonprod@world-sim-np-202612.iam.gserviceaccount.com`).
 - **Storage:** Google Cloud Firestore (Native, `(default)` database) in GCP; SQLite (`./data/world_sim.sqlite3`) for local development.
-- **Repository:** `pantana-na/world-sim` (branch `fix/sim-loop-v2.19-realism-stability` → PR into `main`).
+- **Repository:** `pantana-na/world-sim` (branch `fix/sim-loop-v2.20-final-bugfixes` → PR into `main`).
 
 ```text
 Browser (Phaser 3 + React SPA) ──(HTTPS + WSS / IAP)──► Cloud Run Gateway (min=1, max=1, no CPU throttling)

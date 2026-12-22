@@ -698,6 +698,15 @@ sequenceDiagram
   - Tightened `evaluate_npc_conversation_outcome` belief prompt to ignore mundane routine price quotes and reserve `debunked=true` for directly contradicted false claims.
 - **Unit Tests:** `tests/unit/test_v219_realism_and_stability.py`.
 
+### Completed Autonomous Stabilization Increment (`v2.20` — Branch `fix/sim-loop-v2.20-final-bugfixes`, Remaining Bug Fixes & Stability Hardening)
+- **Step 2.20-1 (`BUG-V219-01` Belief Recall Balance — `agent.py`):**
+  - Rebalanced `evaluate_npc_conversation_outcome` belief-recording cue after `v2.19` partial observation (`0/65` belief outcomes vs `56/167` in `v2.18`): captures notable claims, rumors, accusations, shortages, overdue debts, embargoes, errands, and steep-price complaints while skipping only plain unchanged price numbers and keeping `debunked=true` strict.
+- **Step 2.20-2 (`BUG-V219-02` Complete Directed-Affinity Consistency & `truncate_clean` Guards — `civic_dynamics.py`, `market_and_conflicts.py`, `engine.py`):**
+  - Switched the final 5 remaining symmetric `_affinity_between` decision calls in `civic_dynamics.py` (`compute_holistic_emotion` nearby-neighbor check, `compute_emotion_objective_behavior_detour` rival avoidance, lobbying persuasion, and coalition 3rd-member invite) to `lookup_directed_affinity` so oblivious neighbors no longer react to one-sided hostility.
+  - Wrapped all remaining dynamically formatted internal `BulletinPost` and `WorldEvent` `title`/`body`/`description` fields across `civic_dynamics.py`, `market_and_conflicts.py`, and `engine.py` with word-boundary `truncate_clean` so long LLM conflict titles, policy effects, or unresolved rumor sources can never trigger Pydantic `ValidationError` during a tick.
+  - Wrapped startup `self.repo.list_recent_dialogue` in safe `try/except Exception` handling so a transient Firestore read timeout cannot block container boot after the world snapshot loads.
+- **Unit Tests:** `tests/unit/test_v220_final_bugfixes.py`.
+
 ### Queued Hardening Increment (`v1.3` — Pending `GATE_2A_PRE_CODE`)
 - **Step 1 (`WAF-01`, `SAIF-EDH`):** Implement `backend/world_sim/telemetry.py` (W3C `traceparent` / `X-Cloud-Trace-Context` OTel middleware + DLP-safe `CloudJsonLogFormatter` + `X-Trace-Id` header).
   - **Unit Tests:** Verify `traceparent` extraction, JSON Cloud Logging schema, `X-Trace-Id` header, and PII scrubbing.

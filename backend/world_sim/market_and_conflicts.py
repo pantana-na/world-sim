@@ -1708,8 +1708,11 @@ def maybe_post_villager_town_notice(
             post = BulletinPost(
                 postId=post_id,
                 author=f"{author.name} ({author.role})",
-                title=f"Civic Update: {c.title[:48]}",
-                body=f"The Village Council has spoken: {c.policy_effect}. Let us keep Willowbrook thriving together.",
+                title=truncate_clean(f"Civic Update: {c.title}", 80),
+                body=truncate_clean(
+                    f"The Village Council has spoken: {c.policy_effect}. Let us keep Willowbrook thriving together.",
+                    280,
+                ),
                 zoneId=ZoneId.TOWN_SQUARE,
                 day=day,
                 gameMinute=game_minute,
@@ -1870,8 +1873,8 @@ def maybe_award_seasonal_craft_champion(
         BulletinPost(
             postId=post_id,
             author="Willowbrook Civic Council",
-            title=f"🏆 Artisan of the Season: {winner.name}!",
-            body=summary,
+            title=truncate_clean(f"🏆 Artisan of the Season: {winner.name}!", 80),
+            body=truncate_clean(summary, 280),
             zoneId=ZoneId.TOWN_SQUARE,
             day=day,
             gameMinute=game_minute,
@@ -2015,8 +2018,11 @@ def maybe_spawn_followup_guild_project(
             BulletinPost(
                 postId=f"post-newproj-{base_pid[-6:]}-d{day}",
                 author="Willowbrook Guild Council",
-                title=f"🏗️ New Guild Project: {created.title}",
-                body=f"With earlier landmarks complete, the Guild proposes {created.title} ({created.target_points} pts). Contribute materials or 15g wages!",
+                title=truncate_clean(f"🏗️ New Guild Project: {created.title}", 80),
+                body=truncate_clean(
+                    f"With earlier landmarks complete, the Guild proposes {created.title} ({created.target_points} pts). Contribute materials or 15g wages!",
+                    280,
+                ),
                 zoneId=ZoneId.TOWN_SQUARE,
                 day=day,
                 gameMinute=game_minute,
@@ -2464,7 +2470,7 @@ def run_seasonal_harvest_fair(
         WorldEvent(
             eventId=f"evt-harvest-fair-d{day}",
             title="🏅 Willowbrook Seasonal Harvest Fair & Craft Contest",
-            description=summary,
+            description=truncate_clean(summary, 240),
             kind="FESTIVAL",
             zoneId=ZoneId.TOWN_SQUARE,
             day=day,
@@ -2478,8 +2484,8 @@ def run_seasonal_harvest_fair(
         BulletinPost(
             postId=f"post-harvest-fair-d{day}",
             author="Willowbrook Harvest Fair Judges",
-            title=f"🏅 Harvest Fair Champions: {cul_champ.name} & {art_champ.name}!",
-            body=f"{summary} Neighbors celebrate the finest craftwork & cooking of the season!",
+            title=truncate_clean(f"🏅 Harvest Fair Champions: {cul_champ.name} & {art_champ.name}!", 80),
+            body=truncate_clean(f"{summary} Neighbors celebrate the finest craftwork & cooking of the season!", 280),
             zoneId=ZoneId.TOWN_SQUARE,
             day=day,
             gameMinute=game_minute,
@@ -2568,8 +2574,8 @@ def maybe_celebrate_villager_birthday(
         BulletinPost(
             postId=post_id,
             author=f"{best_giver.name} ({best_giver.role})",
-            title=f"🎂 Happy Celebration Day, {celebrant.name}!",
-            body=f"{msg} Wishing you warm hearths and thriving craft across Willowbrook!",
+            title=truncate_clean(f"🎂 Happy Celebration Day, {celebrant.name}!", 80),
+            body=truncate_clean(f"{msg} Wishing you warm hearths and thriving craft across Willowbrook!", 280),
             zoneId=ZoneId.TOWN_SQUARE,
             day=day,
             gameMinute=game_minute,
@@ -2763,8 +2769,11 @@ def apply_daily_upkeep_and_shocks(
                     BulletinPost(
                         postId=f"post-storm-repair-d{day}",
                         author="Willowbrook Weather Watch",
-                        title=f"⛈️ Storm Damage Repairs (Day {day})",
-                        body=f"Heavy gales damaged shutters for {', '.join(repaired_names)}; each paid 10g to Darius & Bram for urgent repairs.",
+                        title=truncate_clean(f"⛈️ Storm Damage Repairs (Day {day})", 80),
+                        body=truncate_clean(
+                            f"Heavy gales damaged shutters for {', '.join(repaired_names)}; each paid 10g to Darius & Bram for urgent repairs.",
+                            280,
+                        ),
                         zoneId=ZoneId.TOWN_SQUARE,
                         day=day,
                         gameMinute=0,

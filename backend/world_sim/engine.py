@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -16,6 +17,7 @@ from agents.village_agent.guardrails import (
     before_agent_callback,
     inspect_for_memory_poisoning,
 )
+from world_sim.audit_log import DetailedAuditLogger, build_noop_audit_logger, new_run_id
 from world_sim.civic_dynamics import (
     align_relationships_with_conflicts,
     apply_daily_reputation_equilibrium,
@@ -29,6 +31,7 @@ from world_sim.civic_dynamics import (
     run_village_steward_election,
     sync_conflict_crisis_and_consequences,
 )
+from world_sim.config_loader import load_reset_default_speed
 from world_sim.living_world import (
     ITEM_BY_ID,
     ITEM_CATALOG,
@@ -157,10 +160,22 @@ class VillageSimulation:
         repository: WorldRepository | None = None,
         cognitive_client: VillageCognitiveClient | None = None,
         world_id: str = "willowbrook-v1",
+        audit_logger: DetailedAuditLogger | None = None,
+        reset_default_speed: int | None = None,
     ) -> None:
         self.world_id = world_id
         self.repo: WorldRepository = repository or SqliteWorldRepository(":memory:")
         self.cognitive = cognitive_client or VillageCognitiveClient()
+        self.audit: DetailedAuditLogger = audit_logger or build_noop_audit_logger()
+        if self.audit.enabled and self.cognitive.on_llm_call is None:
+            self.cognitive.on_llm_call = self.audit.record_llm_call
+        self._reset_default_speed: int = (
+            reset_default_speed if reset_default_speed in (0, 1, 2, 4) else load_reset_default_speed(os.environ)
+        )
+        self.writer_id: str = f"{os.getenv('K_REVISION', 'local')}-{uuid.uuid4().hex[:8]}"
+        self.run_id: str = new_run_id()
+        self._saved_seq: int = 0
+        self._shutting_down: bool = False
         self.vmap = build_village_map()
 
         self._lock = asyncio.Lock()
@@ -183,6 +198,8 @@ class VillageSimulation:
 
         loaded = self.repo.load_snapshot(self.world_id)
         if loaded is not None:
+            self.run_id = loaded.run_id if loaded.run_id and loaded.run_id != "run-legacy" else new_run_id()
+            self._saved_seq = max(0, int(loaded.saved_seq or 0))
             self.day = loaded.day
             self.game_minute = loaded.game_minute
             self.speed: int = loaded.speed
@@ -261,7 +278,7 @@ class VillageSimulation:
             self.community_loans = []
             self.harvest_fair = None
             align_relationships_with_conflicts(self.relationships, self.conflicts)
-            self.repo.save_snapshot(self.get_snapshot())
+            self._save_snapshot_sync(self.get_snapshot(for_save=True), observe=False)
         try:
             persisted_fb = self.repo.list_feedback(self.world_id, limit=50)
             if persisted_fb:
@@ -276,6 +293,7 @@ class VillageSimulation:
         self._last_civic_minute: int = init_total
         self._last_meal_minute: dict[str, int] = {}
         self._last_reset_conflict_titles: set[str] = {c.title for c in self.conflicts}
+        self.audit.start_run(self.get_snapshot(), writer_id=self.writer_id, resumed=(loaded is not None))
 
     def _total_minutes(self) -> int:
         return (self.day - 1) * 1440 + self.game_minute
@@ -581,11 +599,16 @@ class VillageSimulation:
                 v.known_gossip = [*v.known_gossip, f"{proposer.name} organized: {evt.title}"][-8:]
         return evt
 
-    def get_snapshot(self) -> WorldSnapshot:
+    def get_snapshot(self, *, for_save: bool = False) -> WorldSnapshot:
         """Return in-memory WorldSnapshot without blocking on synchronous database I/O."""
+        if for_save:
+            self._saved_seq += 1
         cog_status = self.cognitive.cognitive_status
         return WorldSnapshot(
             worldId=self.world_id,
+            runId=self.run_id,
+            savedSeq=self._saved_seq,
+            writerId=self.writer_id,
             day=self.day,
             gameMinute=self.game_minute,
             speed=self.speed,  # type: ignore[arg-type]
@@ -596,20 +619,38 @@ class VillageSimulation:
             weather=self.weather,
             playerAvatar=self.player_avatar,
             relationships=list(self.relationships),
-            activeEvents=list(self.active_events),
+            activeEvents=list(self.active_events[-12:]),
             bulletinBoard=list(self.bulletin_board[-20:]),
             quests=list(self.quests[-12:]),
             chronicle=list(self.chronicle[-10:]),
             recentFeedback=list(self.recent_feedback[:30]),
             market=self.market.model_copy(deep=True),
             conflicts=list(self.conflicts),
-            projects=list(self.projects),
+            projects=list(self.projects[-8:]),
             alliances=list(self.alliances),
             steward=self.steward,
             communityLoans=list(self.community_loans),
             harvestFair=self.harvest_fair,
             dayWeatherCounts={k.value: v for k, v in self._day_weather_counts.items()},
         )
+
+    def _save_snapshot_sync(self, snap: WorldSnapshot, *, observe: bool = True) -> None:
+        self.repo.save_snapshot(snap)
+        if observe:
+            self.audit.observe_snapshot(snap)
+
+    async def _save_snapshot_async(
+        self,
+        snap: WorldSnapshot,
+        *,
+        timeout: float = REPO_IO_TIMEOUT_SEC,
+        observe: bool = True,
+    ) -> None:
+        if snap.run_id != self.run_id:
+            return
+        await self._repo_call(self.repo.save_snapshot, snap, timeout=timeout)
+        if observe:
+            self.audit.observe_snapshot(snap)
 
     async def _repo_call(self, fn: Any, *args: Any, timeout: float = REPO_IO_TIMEOUT_SEC, **kwargs: Any) -> Any:
         return await asyncio.wait_for(asyncio.to_thread(fn, *args, **kwargs), timeout=timeout)
@@ -644,8 +685,9 @@ class VillageSimulation:
                 self._memory_cache[memory.villager_id] = [memory, *deduped][:MAX_CACHED_MEMORIES_PER_VILLAGER]
 
     async def flush_on_shutdown(self) -> None:
-        """Graceful SIGTERM flush: cancel transient tasks, clear mid-chat locks & persist latest snapshot."""
+        """Graceful SIGTERM flush: stop ticks, cancel transient tasks, clear mid-chat locks & persist snapshot."""
         async with self._lock:
+            self._shutting_down = True
             tasks = list(self._active_tasks)
             self._active_tasks.clear()
             for task in tasks:
@@ -653,11 +695,27 @@ class VillageSimulation:
             for v in self.villagers.values():
                 v.active_conversation_id = None
                 v.speech_bubble = None
-            snap = self.get_snapshot()
+            snap = self.get_snapshot(for_save=True)
+        self.audit.record_event(
+            category="lifecycle",
+            event_type="shutdown_flush",
+            summary=f"Graceful shutdown flush at Day {snap.day} {self._format_hhmm(snap.game_minute)} (speed={snap.speed}x)",
+            payload={"writerId": self.writer_id, "savedSeq": snap.saved_seq, "speed": snap.speed},
+            run_id=snap.run_id,
+            world_id=snap.world_id,
+            day=snap.day,
+            game_minute=snap.game_minute,
+            speed=snap.speed,
+        )
+        self.audit.record_state_snapshot(snap, reason="shutdown")
         try:
             await self._repo_call(self.repo.save_snapshot, snap, timeout=REPO_IO_TIMEOUT_SEC)
         except Exception:
             logger.warning("Graceful shutdown snapshot flush failed; continuing container exit")
+        try:
+            await asyncio.to_thread(self.audit.close, 4.0)
+        except Exception:
+            logger.warning("Audit logger close failed during shutdown; continuing exit")
 
     async def _notify_snapshot(self, snap: WorldSnapshot) -> None:
         if self.on_snapshot_updated is not None:
@@ -716,18 +774,34 @@ class VillageSimulation:
     def set_speed(self, speed: int) -> WorldSnapshot:
         if speed not in (0, 1, 2, 4):
             raise ValueError("speed must be one of 0, 1, 2, 4")
+        prev_speed = self.speed
         self.speed = speed
-        snap = self.get_snapshot()
-        self.repo.save_snapshot(snap)
+        snap = self.get_snapshot(for_save=True)
+        self._save_snapshot_sync(snap)
+        if prev_speed != speed:
+            self.audit.record_event(
+                category="lifecycle",
+                event_type="speed_changed",
+                summary=f"Simulation speed changed {prev_speed}x -> {speed}x",
+                payload={"previousSpeed": prev_speed, "speed": speed},
+            )
         return snap
 
     async def set_speed_async(self, speed: int) -> WorldSnapshot:
         if speed not in (0, 1, 2, 4):
             raise ValueError("speed must be one of 0, 1, 2, 4")
         async with self._lock:
+            prev_speed = self.speed
             self.speed = speed
-            snap = self.get_snapshot()
-        await self._repo_call(self.repo.save_snapshot, snap)
+            snap = self.get_snapshot(for_save=True)
+        await self._save_snapshot_async(snap)
+        if prev_speed != speed:
+            self.audit.record_event(
+                category="lifecycle",
+                event_type="speed_changed",
+                summary=f"Simulation speed changed {prev_speed}x -> {speed}x",
+                payload={"previousSpeed": prev_speed, "speed": speed},
+            )
         return snap
 
     def _reset_v2_world_state(self) -> None:
@@ -747,6 +821,10 @@ class VillageSimulation:
         self._emergent_conflicts_by_day = {}
 
     def reset_world(self) -> WorldSnapshot:
+        prev_snap = self.get_snapshot()
+        prev_run_id = self.run_id
+        self.audit.finish_run(prev_snap, reason="reset")
+        self.audit.flush(timeout=4.0)
         self._world_epoch += 1
         for task in list(self._active_tasks):
             task.cancel()
@@ -757,18 +835,23 @@ class VillageSimulation:
         self._memory_cache.clear()
         self._pending_replan_day = None
         self.repo.clear_world(self.world_id)
+        self.run_id = new_run_id()
+        self._saved_seq = 0
         self.day = 1
         self.game_minute = 360
-        self.speed = 1
+        self.speed = self._reset_default_speed
         self._last_planned_day = 1
         self.villagers = {v.id: v for v in create_initial_villagers()}
         self._reset_v2_world_state()
-        snap = self.get_snapshot()
-        self.repo.save_snapshot(snap)
+        snap = self.get_snapshot(for_save=True)
+        self._save_snapshot_sync(snap, observe=False)
+        self.audit.start_run(snap, writer_id=self.writer_id, resumed=False, previous_run_id=prev_run_id)
         return snap
 
     async def reset_world_async(self) -> WorldSnapshot:
         async with self._lock:
+            prev_snap = self.get_snapshot()
+            prev_run_id = self.run_id
             prev_titles = {c.title for c in self.conflicts} | set(self._last_reset_conflict_titles)
             self._world_epoch += 1
             epoch = self._world_epoch
@@ -781,9 +864,11 @@ class VillageSimulation:
             self._villager_active_day.clear()
             self._memory_cache.clear()
             self._pending_replan_day = None
+            self.run_id = new_run_id()
+            self._saved_seq = 0
             self.day = 1
             self.game_minute = 360
-            self.speed = 1
+            self.speed = self._reset_default_speed
             self._last_planned_day = 1
             self.villagers = {v.id: v for v in create_initial_villagers()}
             self._reset_v2_world_state()
@@ -793,7 +878,17 @@ class VillageSimulation:
             self._last_civic_minute = init_total
             self._last_meal_minute.clear()
             villagers_copy = {vid: v.model_copy(deep=True) for vid, v in self.villagers.items()}
-            can_use_llm = self.cognitive.cognitive_status == CognitiveStatus.ONLINE
+            can_use_llm = self.cognitive.can_attempt_background_cognition()
+            new_run_id_val = self.run_id
+        self.audit.finish_run(prev_snap, reason="reset")
+        await asyncio.to_thread(self.audit.flush, 4.0)
+        self.audit.update_clock(
+            run_id=new_run_id_val,
+            world_id=self.world_id,
+            day=1,
+            game_minute=360,
+            speed=self._reset_default_speed,
+        )
 
         # v2.4: Dynamically generate fresh MAJOR conflicts & CORE villager objectives on every reset!
         raw_llm_scenario = None
@@ -838,9 +933,10 @@ class VillageSimulation:
                     day=self.day,
                     game_minute=self.game_minute,
                 )
-            snap = self.get_snapshot()
+            snap = self.get_snapshot(for_save=True)
         await self._repo_call(self.repo.clear_world, self.world_id, timeout=RESET_IO_TIMEOUT_SEC)
         await self._repo_call(self.repo.save_snapshot, snap, timeout=RESET_IO_TIMEOUT_SEC)
+        self.audit.start_run(snap, writer_id=self.writer_id, resumed=False, previous_run_id=prev_run_id)
         return snap
 
     def _pick_zone_target_tile(self, zone_id: ZoneId, villager_index: int) -> TileCoord:
@@ -929,11 +1025,35 @@ class VillageSimulation:
             steward_policy_code=self.steward.policy_code if self.steward else None,
         )
         self._day_weather_counts = {self.weather.condition: 1}
+        # v2.13: Prune day-keyed dicts & rolling lists so infinite runs stay bounded under Firestore 1 MiB.
+        self.bulletin_board = self.bulletin_board[-20:]
+        self.active_events = self.active_events[-12:]
+        self.projects = self.projects[-8:]
+        self._villager_events_by_day = {
+            d: cnt for d, cnt in self._villager_events_by_day.items() if d >= self.day - 2
+        }
+        self._emergent_conflicts_by_day = {
+            d: cnt for d, cnt in self._emergent_conflicts_by_day.items() if d >= self.day - 2
+        }
+        # v2.13: Repeating 10-day seasons — clear endorsement for next term & rotate resolved MAJOR conflicts.
+        season_day = ((self.day - 1) % 10) + 1
+        if self.day > 1 and season_day == 1:
+            self._endorsed_steward_id = None
+            majors = [c for c in self.conflicts if c.scope == "MAJOR"]
+            if not majors or all(c.status in ("RESOLVED", "COMPROMISED") for c in majors):
+                prior = set(self._last_reset_conflict_titles) | {c.title for c in self.conflicts}
+                fresh_majors, _arc = generate_dynamic_scenario_fallback(
+                    self.villagers, previous_titles=prior, day=self.day
+                )
+                emergents = [c for c in self.conflicts if c.scope == "EMERGENT"][-3:]
+                self.conflicts = [*fresh_majors, *emergents]
+                self._last_reset_conflict_titles = set(list(prior)[-15:]) | {c.title for c in fresh_majors}
+                align_relationships_with_conflicts(self.relationships, self.conflicts)
 
     def step_deterministic(self, ticks: int = 1, persist: bool = True) -> list[tuple[str, str]]:
         """Advance clock, schedules, living-world systems, and tile movement synchronously."""
         proximity_pairs: list[tuple[str, str]] = []
-        if ticks <= 0:
+        if ticks <= 0 or self._shutting_down:
             return proximity_pairs
         if self.speed == 0:
             for _ in range(ticks):
@@ -1205,7 +1325,10 @@ class VillageSimulation:
                     day=self.day,
                     game_minute=self.game_minute,
                 )
-                if self.day >= 5 and self.game_minute >= 720 and self.steward is None:
+                season_day = ((self.day - 1) % 10) + 1
+                season_num = ((self.day - 1) // 10) + 1
+                steward_due = self.steward is None or (((self.steward.elected_day - 1) // 10) + 1 < season_num)
+                if season_day >= 5 and self.game_minute >= 720 and steward_due:
                     self.steward = run_village_steward_election(
                         villagers=self.villagers,
                         relationships=self.relationships,
@@ -1235,7 +1358,9 @@ class VillageSimulation:
                     loans=self.community_loans,
                     day=self.day,
                 )
-                if self.day == 7 and self.game_minute >= 840 and self.harvest_fair is None:
+                if season_day == 7 and self.game_minute >= 840 and (
+                    self.harvest_fair is None or self.harvest_fair.day < self.day
+                ):
                     self.harvest_fair = run_seasonal_harvest_fair(
                         villagers=self.villagers,
                         active_events=self.active_events,
@@ -1243,7 +1368,7 @@ class VillageSimulation:
                         day=self.day,
                         game_minute=self.game_minute,
                     )
-                if self.day in (5, 10) and self.game_minute >= 1080:
+                if season_day in (5, 10) and self.game_minute >= 1080:
                     maybe_award_seasonal_craft_champion(
                         villagers=self.villagers,
                         market=self.market,
@@ -1258,11 +1383,13 @@ class VillageSimulation:
             active_convs = {
                 v.active_conversation_id for v in self.villagers.values() if v.active_conversation_id
             }
-            if (
-                not is_quiet_night
-                and len(active_convs) < MAX_CONCURRENT_CONVERSATIONS
-                and self.cognitive.cognitive_status == CognitiveStatus.ONLINE
-            ):
+            can_cog = self.cognitive.can_attempt_background_cognition()
+            max_pairs = (
+                MAX_CONCURRENT_CONVERSATIONS
+                if self.cognitive.cognitive_status == CognitiveStatus.ONLINE
+                else 1
+            )
+            if not is_quiet_night and len(active_convs) < max_pairs and can_cog:
                 vlist = list(self.villagers.values())
                 for i in range(len(vlist)):
                     a = vlist[i]
@@ -1282,12 +1409,12 @@ class VillageSimulation:
                             a.last_conversation_minute = now_total
                             b.last_conversation_minute = now_total
                             break
-                    if len(active_convs) + len(proximity_pairs) >= MAX_CONCURRENT_CONVERSATIONS:
+                    if len(active_convs) + len(proximity_pairs) >= max_pairs:
                         break
 
         if self._subtick_counter % 30 == 0:
             if persist:
-                self.repo.save_snapshot(self.get_snapshot())
+                self._save_snapshot_sync(self.get_snapshot(for_save=True))
             else:
                 self._dirty_snapshot = True
 
@@ -1298,9 +1425,9 @@ class VillageSimulation:
         replan_day: int | None = None
         async with self._lock:
             pairs = self.step_deterministic(ticks=ticks, persist=False)
-            snap = self.get_snapshot()
-            should_persist = self._dirty_snapshot
+            should_persist = self._dirty_snapshot and not self._shutting_down
             self._dirty_snapshot = False
+            snap = self.get_snapshot(for_save=should_persist)
             if self._pending_replan_day is not None and self._pending_replan_day > self._last_planned_day:
                 replan_day = self._pending_replan_day
                 self._last_planned_day = replan_day
@@ -1309,7 +1436,7 @@ class VillageSimulation:
             self.schedule_next_day_replanning(replan_day)
         if should_persist:
             try:
-                await self._repo_call(self.repo.save_snapshot, snap)
+                await self._save_snapshot_async(snap)
             except Exception:
                 logger.warning("Snapshot persistence failed during tick; keeping in-memory state alive")
         return pairs, snap
@@ -1354,7 +1481,7 @@ class VillageSimulation:
             active_copies = {vid: self.villagers[vid].model_copy(deep=True) for vid in active_ids}
 
         replanned: list[str] = []
-        if active_copies and self.cognitive.cognitive_status == CognitiveStatus.ONLINE:
+        if active_copies and self.cognitive.can_attempt_background_cognition():
             async def _plan_one(
                 vid: str,
                 vcopy: VillagerState,
@@ -1425,9 +1552,18 @@ class VillageSimulation:
                                 self.villagers[vid].core_memories,
                                 f"Day {prev_day}: {reflection}",
                             )
-                snap_to_save = self.get_snapshot()
+                snap_to_save = self.get_snapshot(for_save=True)
 
             for vid, reflection in reflections_to_save:
+                self.audit.record_event(
+                    category="schedule",
+                    event_type="next_day_replan",
+                    actor_ids=[vid],
+                    summary=f"Day {new_day} replan for {vid}: {reflection[:180]}",
+                    payload={"villagerId": vid, "day": new_day, "reflection": reflection},
+                    day=new_day,
+                    game_minute=0,
+                )
                 try:
                     safe_ref = inspect_for_memory_poisoning(f"Day {new_day} plan: {reflection}")
                     await self.append_memory_cached(
@@ -1451,10 +1587,10 @@ class VillageSimulation:
                     base = self._baseline_schedules.get(vid)
                     if base and vid in self.villagers:
                         self.villagers[vid].schedule = [b.model_copy(deep=True) for b in base]
-                snap_to_save = self.get_snapshot()
+                snap_to_save = self.get_snapshot(for_save=True)
 
         try:
-            await self._repo_call(self.repo.save_snapshot, snap_to_save)
+            await self._save_snapshot_async(snap_to_save)
         except Exception:
             logger.warning("Failed to persist next-day re-planned snapshot")
         await self._notify_snapshot(snap_to_save)
@@ -1588,6 +1724,22 @@ class VillageSimulation:
                         live_speaker.speech_bubble = line[:200]
                         self._bubble_ttl[live_speaker.id] = 14
                 await self._repo_call(self.repo.append_dialogue, self.world_id, turn)
+                self.audit.record_event(
+                    category="dialogue",
+                    event_type="npc_turn",
+                    actor_ids=[speaker_state.id, listener_state.id],
+                    summary=f"{speaker_state.name} -> {listener_state.name}: {line[:180]}",
+                    payload={
+                        "turn": turn.model_dump(mode="json", by_alias=True),
+                        "zone": speaker_state.current_zone.value,
+                        "speakerMood": speaker_state.mood,
+                        "speakerValence": speaker_state.emotion_valence,
+                        "listenerMood": listener_state.mood,
+                        "groupParticipants": active_ids if len(active_ids) > 2 else None,
+                    },
+                    day=cur_day,
+                    game_minute=cur_min,
+                )
 
             if produced:
                 trade_note: str | None = None
@@ -1647,7 +1799,7 @@ class VillageSimulation:
 
                 # Single dual-participant reaction call for mood, attitude, beliefs, events & schedule adaptation
                 outcome = None
-                if v1_copy and v2_copy and self.cognitive.cognitive_status == CognitiveStatus.ONLINE:
+                if v1_copy and v2_copy and self.cognitive.can_attempt_background_cognition():
                     try:
                         outcome = await self.cognitive.evaluate_npc_conversation_outcome(
                             v1=v1_copy,
@@ -1755,7 +1907,36 @@ class VillageSimulation:
                             gameMinute=cur_min,
                         )
                     )
+                if outcome is not None:
+                    self.audit.record_event(
+                        category="dialogue",
+                        event_type="npc_conversation_outcome",
+                        actor_ids=list(active_ids),
+                        summary=(
+                            f"Conv {conv_id} outcome ({v1_id} <-> {v2_id}): "
+                            f"aff={outcome.affinity_delta:+d}, trust={outcome.trust_delta:+d}, "
+                            f"tension={outcome.tension_delta:+d}"
+                        ),
+                        payload={
+                            "conversationId": conv_id,
+                            "participants": list(active_ids),
+                            "tradeNote": trade_note,
+                            "adaptationNotes": adaptation_notes,
+                            "outcome": outcome.model_dump(mode="json", by_alias=True),
+                        },
+                        day=cur_day,
+                        game_minute=cur_min,
+                    )
                 for vid, note in adaptation_notes:
+                    self.audit.record_event(
+                        category="schedule",
+                        event_type="schedule_mutation",
+                        actor_ids=[vid],
+                        summary=f"{vid} adapted schedule: {note[:180]}",
+                        payload={"villagerId": vid, "conversationId": conv_id, "summary": note},
+                        day=cur_day,
+                        game_minute=cur_min,
+                    )
                     safe_note = inspect_for_memory_poisoning(f"Updated today's plan after chatting: {note}")
                     await self.append_memory_cached(
                         MemoryEntry(
@@ -1781,10 +1962,10 @@ class VillageSimulation:
                     for pid in active_ids:
                         if pid in self.villagers:
                             self.villagers[pid].active_conversation_id = None
-                    snap_to_save = self.get_snapshot()
+                    snap_to_save = self.get_snapshot(for_save=True)
             if snap_to_save is not None:
                 try:
-                    await self._repo_call(self.repo.save_snapshot, snap_to_save)
+                    await self._save_snapshot_async(snap_to_save)
                 except Exception:
                     logger.warning("Failed to persist post-conversation snapshot")
                 await self._notify_snapshot(snap_to_save)
@@ -1897,7 +2078,7 @@ class VillageSimulation:
                         )
                     evaluate_villager_wants(live_v, self.conflicts, cur_day)
                     live_v.needs.social = min(100, live_v.needs.social + 10)
-                snap_to_save = self.get_snapshot()
+                snap_to_save = self.get_snapshot(for_save=True)
 
         if snap_to_save is not None:
             await self._repo_call(self.repo.append_dialogue, self.world_id, player_turn)
@@ -1913,7 +2094,25 @@ class VillageSimulation:
                     gameMinute=cur_min,
                 )
             )
-            await self._repo_call(self.repo.save_snapshot, snap_to_save)
+            await self._save_snapshot_async(snap_to_save)
+            self.audit.record_event(
+                category="dialogue",
+                event_type="player_chat",
+                actor_ids=["player", villager_id],
+                summary=f"Rowan -> {villager_copy.name}: {sanitized_message[:80]} | Reply: {reply_text[:80]}",
+                payload={
+                    "conversationId": conv_id,
+                    "callerEmail": caller_email,
+                    "playerTurn": player_turn.model_dump(mode="json", by_alias=True),
+                    "npcTurn": npc_turn.model_dump(mode="json", by_alias=True),
+                    "reaction": reaction.model_dump(mode="json", by_alias=True),
+                    "appliedMood": applied_mood,
+                    "scheduleAdapted": schedule_adapted,
+                    "adaptationSummary": adaptation_summary,
+                },
+                day=cur_day,
+                game_minute=cur_min,
+            )
 
         return PlayerChatResponse(
             turn=player_turn,
@@ -1961,8 +2160,8 @@ class VillageSimulation:
                 # Take the first step immediately for crisp interactive feel
                 self._advance_player_avatar_step()
             avatar_copy = self.player_avatar.model_copy(deep=True)
-            snap = self.get_snapshot()
-        await self._repo_call(self.repo.save_snapshot, snap)
+            snap = self.get_snapshot(for_save=True)
+        await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
         return avatar_copy
 
@@ -1989,8 +2188,8 @@ class VillageSimulation:
                     v.speech_bubble = "The town bell! Let's see what's happening in the square."
                     self._bubble_ttl[v.id] = 10
                     gathered.append(v.id)
-            snap = self.get_snapshot()
-        await self._repo_call(self.repo.save_snapshot, snap)
+            snap = self.get_snapshot(for_save=True)
+        await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
         return {
             "rangBy": caller_email,
@@ -2053,7 +2252,7 @@ class VillageSimulation:
             v.last_active_day = max(v.last_active_day, cur_day)
             self._villager_active_day[villager_id] = cur_day
             inv_copy = dict(self.player_avatar.inventory)
-            snap = self.get_snapshot()
+            snap = self.get_snapshot(for_save=True)
 
         mem_text = f"The visitor gifted me {item_spec.name}" + (f" with note: {clean_note}" if clean_note else ".")
         await self.append_memory_cached(
@@ -2067,7 +2266,7 @@ class VillageSimulation:
                 gameMinute=cur_min,
             )
         )
-        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
         return GiftResponse(
             villagerId=villager_id,
@@ -2088,8 +2287,8 @@ class VillageSimulation:
                 raise ValueError(f"Quest {quest_id} is already {quest.status}")
             quest.status = "ACTIVE"
             q_copy = quest.model_copy(deep=True)
-            snap = self.get_snapshot()
-        await self._repo_call(self.repo.save_snapshot, snap)
+            snap = self.get_snapshot(for_save=True)
+        await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
         return q_copy
 
@@ -2131,8 +2330,8 @@ class VillageSimulation:
             self.player_avatar.reputation = min(100, self.player_avatar.reputation + 6)
             q_copy = quest.model_copy(deep=True)
             inv_copy = dict(self.player_avatar.inventory)
-            snap = self.get_snapshot()
-        await self._repo_call(self.repo.save_snapshot, snap)
+            snap = self.get_snapshot(for_save=True)
+        await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
         return {
             "quest": q_copy.model_dump(mode="json", by_alias=True),
@@ -2168,8 +2367,8 @@ class VillageSimulation:
                 if v.current_zone == zone_id and v.activity != ActivityType.SLEEPING:
                     post.read_by.append(v.id)
                     v.known_gossip = [*v.known_gossip, f"Notice '{post.title}': {post.body[:80]}"][-8:]
-            snap = self.get_snapshot()
-        await self._repo_call(self.repo.save_snapshot, snap)
+            snap = self.get_snapshot(for_save=True)
+        await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
         return post
 
@@ -2259,8 +2458,8 @@ class VillageSimulation:
                         *v.known_gossip,
                         f"Upcoming Event ({self._format_hhmm(eff_start)}): {evt.title}",
                     ][-8:]
-            snap = self.get_snapshot()
-        await self._repo_call(self.repo.save_snapshot, snap)
+            snap = self.get_snapshot(for_save=True)
+        await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
         return evt
 
@@ -2279,8 +2478,8 @@ class VillageSimulation:
                 for v in self.villagers.values():
                     apply_weather_shelter(v, self.weather, cur_min)
             w_copy = self.weather.model_copy(deep=True)
-            snap = self.get_snapshot()
-        await self._repo_call(self.repo.save_snapshot, snap)
+            snap = self.get_snapshot(for_save=True)
+        await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
         return w_copy
 
@@ -2330,9 +2529,9 @@ class VillageSimulation:
                 gameMinute=self.game_minute,
             )
             self.recent_feedback = [item, *self.recent_feedback][:50]
-            snap = self.get_snapshot()
+            snap = self.get_snapshot(for_save=True)
         await self._repo_call(self.repo.append_feedback, self.world_id, item)
-        await self._repo_call(self.repo.save_snapshot, snap)
+        await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
         return item
 
@@ -2427,8 +2626,8 @@ class VillageSimulation:
             compute_holistic_emotion(
                 villager=seller, conflicts=self.conflicts, relationships=self.relationships, recent_event_valence=8
             )
-            snap = self.get_snapshot()
-        await self._repo_call(self.repo.save_snapshot, snap)
+            snap = self.get_snapshot(for_save=True)
+        await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
         return {
             "transaction": tx.model_dump(mode="json", by_alias=True),
@@ -2500,8 +2699,8 @@ class VillageSimulation:
             compute_holistic_emotion(
                 villager=buyer, conflicts=self.conflicts, relationships=self.relationships, recent_event_valence=8
             )
-            snap = self.get_snapshot()
-        await self._repo_call(self.repo.save_snapshot, snap)
+            snap = self.get_snapshot(for_save=True)
+        await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
         return {
             "transaction": tx.model_dump(mode="json", by_alias=True),
@@ -2564,8 +2763,8 @@ class VillageSimulation:
             recompute_market_prices(self.market, self.villagers, self.weather, self.active_events, self.conflicts)
             for v in self.villagers.values():
                 evaluate_villager_wants(v, self.conflicts, self.day)
-            snap = self.get_snapshot()
-        await self._repo_call(self.repo.save_snapshot, snap)
+            snap = self.get_snapshot(for_save=True)
+        await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
         return result
 
@@ -2599,8 +2798,8 @@ class VillageSimulation:
             )
             self.player_avatar.gold = new_gold
             self.player_avatar.reputation = min(100, self.player_avatar.reputation + 5)
-            snap = self.get_snapshot()
-        await self._repo_call(self.repo.save_snapshot, snap)
+            snap = self.get_snapshot(for_save=True)
+        await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
         return {
             **res,
@@ -2615,7 +2814,8 @@ class VillageSimulation:
         async with self._lock:
             if candidate_id not in self.villagers:
                 raise KeyError(f"Unknown candidate_id: {candidate_id}")
-            if self.steward is not None:
+            current_season = ((self.day - 1) // 10) + 1
+            if self.steward is not None and (((self.steward.elected_day - 1) // 10) + 1 >= current_season):
                 raise ValueError(f"{self.steward.steward_name} has already been elected Village Steward")
             self._endorsed_steward_id = candidate_id
             cand = self.villagers[candidate_id]
@@ -2627,8 +2827,8 @@ class VillageSimulation:
                 delta_trust=6,
                 gossip=f"Rowan endorsed {cand.name} for Village Steward!",
             )
-            snap = self.get_snapshot()
-        await self._repo_call(self.repo.save_snapshot, snap)
+            snap = self.get_snapshot(for_save=True)
+        await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
         return {
             "endorsedCandidateId": candidate_id,

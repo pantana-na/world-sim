@@ -550,7 +550,11 @@ export function App() {
         setChatDrafts({});
         setChatFeedbackById({});
         setFocusedThreadId(null);
-        setActionToast('Willowbrook reset to Day 1 (06:00)');
+        setActionToast(
+          snap.speed === 0
+            ? 'Willowbrook reset to Day 1 (06:00) — paused. Press Play to begin.'
+            : 'Willowbrook reset to Day 1 (06:00)',
+        );
       }
     } catch (err) {
       setActionToast(`Reset failed: ${String(err)}`);

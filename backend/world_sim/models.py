@@ -675,6 +675,9 @@ class ProjectContributeRequest(BaseModel):
 
 class WorldSnapshot(BaseModel):
     world_id: str = Field(alias="worldId", default="willowbrook-v1")
+    run_id: str = Field(alias="runId", default="run-legacy")
+    saved_seq: int = Field(alias="savedSeq", default=0, ge=0)
+    writer_id: str | None = Field(alias="writerId", default=None)
     day: int = Field(ge=1, default=1)
     game_minute: int = Field(alias="gameMinute", ge=0, le=1439, default=360)
     speed: Literal[0, 1, 2, 4] = 1

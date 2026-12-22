@@ -1667,8 +1667,9 @@ def maybe_award_seasonal_craft_champion(
     day: int,
     game_minute: int,
 ) -> str | None:
-    """v2.8: On Day 5 & Day 10, celebrate Willowbrook's Artisan of the Season with reputation & mood boost."""
-    if day not in (5, 10) or not villagers:
+    """v2.8/v2.13: On Day 5 & Day 10 of every 10-day season, celebrate Willowbrook's Artisan of the Season."""
+    season_day = ((day - 1) % 10) + 1
+    if season_day not in (5, 10) or not villagers:
         return None
     post_id = f"post-champion-d{day}"
     if any(p.post_id == post_id for p in bulletin_board):
@@ -1784,12 +1785,41 @@ def maybe_spawn_followup_guild_project(
     day: int,
     game_minute: int,
 ) -> CooperativeProject | None:
-    """v2.10 BUG-V29-01: Auto-spawn Stage 2/3 seasonal Guild Projects (cap 4) once active builds finish."""
-    if len(projects) >= 4 or any(p.status == "ACTIVE" for p in projects):
+    """v2.10/v2.13: Auto-spawn seasonal Guild Projects (repeating 4/season past Day 10, rolling cap 8)."""
+    if any(p.status == "ACTIVE" for p in projects):
         return None
+    season_num = ((day - 1) // 10) + 1
     existing_ids = {p.project_id for p in projects}
-    for spec in _FOLLOWUP_GUILD_PROJECTS:
-        pid = str(spec["projectId"])
+    if season_num == 1:
+        if len(projects) >= 4:
+            return None
+        candidates: list[dict[str, Any]] = [dict(spec) for spec in _FOLLOWUP_GUILD_PROJECTS]
+        suffix = ""
+    else:
+        base_templates = [
+            {
+                "projectId": p.project_id,
+                "title": f"{p.title} (Season {season_num})",
+                "description": p.description,
+                "targetPoints": p.target_points,
+                "requiredItems": list(p.required_items),
+                "leadBuilderId": p.lead_builder_id,
+                "rewardBuff": p.reward_buff,
+            }
+            for p in create_initial_projects()
+        ]
+        followup_templates = [
+            {
+                **dict(spec),
+                "title": f"{spec['title']} (Season {season_num})",
+            }
+            for spec in _FOLLOWUP_GUILD_PROJECTS
+        ]
+        candidates = [*base_templates, *followup_templates]
+        suffix = f"-s{season_num}"
+    for spec in candidates:
+        base_pid = str(spec["projectId"])
+        pid = f"{base_pid}{suffix}" if suffix else base_pid
         if pid in existing_ids:
             continue
         created = CooperativeProject(
@@ -1805,9 +1835,11 @@ def maybe_spawn_followup_guild_project(
             rewardBuff=str(spec.get("rewardBuff", "Dedication Festival, +4 reputation & +10 grudge thaw")),
         )
         projects.append(created)
+        if len(projects) > 8:
+            del projects[:-8]
         bulletin_board.append(
             BulletinPost(
-                postId=f"post-newproj-{pid[-6:]}-d{day}",
+                postId=f"post-newproj-{base_pid[-6:]}-d{day}",
                 author="Willowbrook Guild Council",
                 title=f"🏗️ New Guild Project: {created.title}",
                 body=f"With earlier landmarks complete, the Guild proposes {created.title} ({created.target_points} pts). Contribute materials or 15g wages!",
@@ -2035,8 +2067,9 @@ def maybe_spawn_traveling_caravan(
     day: int,
     game_minute: int,
 ) -> WorldEvent | None:
-    """v2.11 FEAT-V211-2: Spawn Day 4 & Day 8 Traveling Merchant Caravan boosting craft demand."""
-    if day not in (4, 8) or game_minute < 660 or game_minute > 960:
+    """v2.11/v2.13: Spawn Traveling Merchant Caravan on Day 4 & Day 8 of every 10-day season."""
+    season_day = ((day - 1) % 10) + 1
+    if season_day not in (4, 8) or game_minute < 660 or game_minute > 960:
         return None
     caravan_id = f"evt-caravan-d{day}"
     if any(e.event_id == caravan_id for e in active_events):

@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from world_sim.config_loader import load_unified_config, parse_env_file
+from world_sim.config_loader import (
+    load_audit_log_config,
+    load_reset_default_speed,
+    load_unified_config,
+    parse_env_file,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -18,8 +23,15 @@ def test_env_example_parses_and_validates_cleanly() -> None:
     assert cfg.gcp_region == "asia-southeast1"
     assert cfg.model_orchestrator == "gemini-4-hydrogen"
     assert cfg.nonprod.gcp_project != cfg.prod.gcp_project
-    assert cfg.nonprod.min_instances == 0
+    assert cfg.nonprod.min_instances == 1
+    assert cfg.nonprod.max_instances == 1
     assert cfg.prod.min_instances >= 1
+    audit_cfg = load_audit_log_config(env_map)
+    assert audit_cfg.enabled is False
+    assert audit_cfg.collection == "audit_runs"
+    assert audit_cfg.retention_days == 30
+    assert audit_cfg.include_prompts is True
+    assert load_reset_default_speed(env_map) == 0
 
 
 def test_config_rejects_nonprod_prod_collision_and_wildcard_iam() -> None:

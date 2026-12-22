@@ -2119,8 +2119,8 @@ def contribute_to_project(
             BulletinPost(
                 postId=f"post-project-{project.project_id[-6:]}-d{day}",
                 author="Willowbrook Guild Council",
-                title=f"🏗️ Landmark Completed: {project.title}!",
-                body=f"Contributors ({', '.join(project.contributors[:6])}) completed {project.title}! {project.reward_buff}.",
+                title=f"🏗️ Landmark Completed: {project.title}!"[:80],
+                body=f"Contributors ({', '.join(project.contributors[:6])}) completed {project.title}! {project.reward_buff}."[:280],
                 zoneId=ZoneId.TOWN_SQUARE,
                 day=day,
                 gameMinute=game_minute,
@@ -2142,6 +2142,9 @@ def contribute_to_project(
                     break
                 market.treasury_gold -= 4
                 cv.gold += 4
+                if cv.id == contributor_id:
+                    # v2.17 BUG-V216-01: Keep returned new_gold in sync so callers writing `v.gold = new_g` don't erase the +4g bonus!
+                    new_gold += 4
         # v2.11 BUG-V210-01: Scope grudge thaw (+4) to contributors so genuine rivalries endure realistically!
         contributor_ids = {v.id for v in villagers.values() if v.name in project.contributors}
         if "Rowan" in project.contributors:
@@ -2294,7 +2297,8 @@ def execute_caravan_exports(
         if max_sell <= 0:
             continue
         gross = unit_price * max_sell
-        duty = max(1, gross // 10) if gross >= 10 else 0
+        # v2.17: 15% stall duty (min 2g when gross >= 10) keeps Village Treasury funded for prizes & Steward stipends.
+        duty = max(2, (gross * 15) // 100) if gross >= 10 else 0
         net = gross - duty
         seller.inventory[sig] -= max_sell
         seller.gold += net
@@ -2382,7 +2386,7 @@ def maybe_spawn_traveling_caravan(
             body=(
                 "Out-of-town merchants are bidding briskly for Willowbrook lanterns, cloaks, planks & ironwork in Town Square!"
                 + export_note
-            )[:320],
+            )[:280],
             zoneId=ZoneId.TOWN_SQUARE,
             day=day,
             gameMinute=game_minute,
@@ -2788,21 +2792,21 @@ def apply_daily_fiscal_policy_and_sinks(
         market.treasury_gold += tax
         levy_collected += tax
 
-    if steward_policy_code == "FAIR_TRADE_REBATE" and market.treasury_gold >= 25:
-        needy = sorted((v for v in villagers.values() if v.gold < 35), key=lambda x: (x.gold, x.id))
+    if steward_policy_code == "FAIR_TRADE_REBATE" and market.treasury_gold >= 12:
+        needy = sorted((v for v in villagers.values() if v.gold < 40), key=lambda x: (x.gold, x.id))
         if needy:
-            grant = 5
+            grant = 4
             market.treasury_gold -= grant
             needy[0].gold += grant
             stipends_paid += grant
-    elif steward_policy_code == "ARTISAN_APPRENTICE_GRANT" and market.treasury_gold >= 20:
-        apprentices = sorted((v for v in villagers.values() if v.craft_xp < 15), key=lambda x: (x.craft_xp, x.gold, x.id))
+    elif steward_policy_code == "ARTISAN_APPRENTICE_GRANT" and market.treasury_gold >= 12:
+        apprentices = sorted((v for v in villagers.values() if v.craft_xp < 20), key=lambda x: (x.craft_xp, x.gold, x.id))
         if apprentices:
             grant = 4
             market.treasury_gold -= grant
             apprentices[0].gold += grant
             stipends_paid += grant
-    elif steward_policy_code == "HARVEST_FESTIVAL_SPIRIT" and had_festival and market.treasury_gold >= 20:
+    elif steward_policy_code == "HARVEST_FESTIVAL_SPIRIT" and had_festival and market.treasury_gold >= 10:
         modest = sorted((v for v in villagers.values() if v.gold < 60), key=lambda x: (x.gold, x.id))
         for mv in modest[:2]:
             if market.treasury_gold < 3:

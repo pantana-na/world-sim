@@ -427,17 +427,30 @@ def _cmd_summary(reader: _AuditReader, args: argparse.Namespace) -> None:
         tiers = Counter(str(r.get("tier", "NORMAL")) for r in rels)
         moods = Counter(str(v.get("mood", "")) for v in villagers)
         conflicts = latest_state.get("conflicts") or []
+        mkt = latest_state.get("market") or {}
+        player_gold = int((latest_state.get("playerAvatar") or {}).get("gold") or 0)
+        treasury_gold = int(mkt.get("treasuryGold") or 0)
+        exports_gold = int(mkt.get("totalExternalExportsGold") or 0)
+        sinks_gold = int(mkt.get("totalExternalSinksGold") or 0)
+        m1_actual = sum(wallets) + player_gold + treasury_gold
+        m1_expected = 1025 + exports_gold - sinks_gold
         report["latestSnapshot"] = {
             "day": latest_state.get("day"),
             "gameMinute": latest_state.get("gameMinute"),
             "speed": latest_state.get("speed"),
-            "marketVolumeGold": (latest_state.get("market") or {}).get("totalVolumeGold"),
-            "inflationIndex": (latest_state.get("market") or {}).get("inflationIndex"),
+            "marketVolumeGold": mkt.get("totalVolumeGold"),
+            "inflationIndex": mkt.get("inflationIndex"),
+            "treasuryGold": treasury_gold,
+            "totalExternalExportsGold": exports_gold,
+            "totalExternalSinksGold": sinks_gold,
+            "moneySupplyGold": m1_actual,
+            "ledgerExpected": m1_expected,
+            "ledgerDiff": m1_actual - m1_expected,
             "wallets": {
                 "min": wallets[0] if wallets else 0,
                 "median": median(wallets) if wallets else 0,
                 "max": wallets[-1] if wallets else 0,
-                "sumWithPlayer": sum(wallets) + int((latest_state.get("playerAvatar") or {}).get("gold") or 0),
+                "sumWithPlayer": sum(wallets) + player_gold,
                 "gini": _gini(wallets),
             },
             "relationshipTiers": dict(tiers),

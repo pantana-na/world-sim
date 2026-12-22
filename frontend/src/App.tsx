@@ -54,6 +54,17 @@ async function safeJson(res: Response): Promise<Record<string, unknown>> {
   }
 }
 
+function relationshipArchetype(affinity: number, trust: number): string | null {
+  if (affinity <= -35 && trust < 40) return 'Hostile';
+  if (affinity <= -10 && trust >= 50) return 'Grudging Respect';
+  if (affinity <= -10 && trust < 30) return 'Untrusted Rival';
+  if (affinity >= 25 && trust >= 50) return 'Trusted Friend';
+  if (affinity >= 25 && trust < 50) return 'Wary Friend';
+  if (trust < 25) return 'Distrusted';
+  if (trust >= 60) return 'Reliable';
+  return null;
+}
+
 export function App() {
   const [state, dispatch] = useReducer(worldReducer, initialWorldUiState);
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
@@ -1333,14 +1344,20 @@ export function App() {
                             peekRelationship.sourceId === peekVillager.id
                               ? (peekRelationship.reverseAffinity ?? peekRelationship.affinity)
                               : (peekRelationship.forwardAffinity ?? peekRelationship.affinity);
+                          const myTrust =
+                            peekRelationship.sourceId === peekVillager.id
+                              ? (peekRelationship.forwardTrust ?? peekRelationship.trust)
+                              : (peekRelationship.reverseTrust ?? peekRelationship.trust);
+                          const arch = relationshipArchetype(fromVillager, myTrust);
                           const asymmetric = Math.abs(fromVillager - toVillager) >= 10;
                           return (
                             <span className="mood">
-                              {peekRelationship.label} (
+                              {peekRelationship.label}
+                              {arch && arch !== peekRelationship.label ? ` · ${arch}` : ''} (
                               {asymmetric
                                 ? `→ ${fromVillager >= 0 ? `+${fromVillager}` : fromVillager} / ← ${toVillager >= 0 ? `+${toVillager}` : toVillager}`
                                 : `aff ${peekRelationship.affinity}`}{' '}
-                              / trust {peekRelationship.trust})
+                              / trust {myTrust})
                             </span>
                           );
                         })()}
@@ -1906,6 +1923,11 @@ export function App() {
                                 r.sourceId === selectedVillager.id
                                   ? (r.reverseAffinity ?? r.affinity)
                                   : (r.forwardAffinity ?? r.affinity);
+                              const myTrust =
+                                r.sourceId === selectedVillager.id
+                                  ? (r.forwardTrust ?? r.trust)
+                                  : (r.reverseTrust ?? r.trust);
+                              const arch = relationshipArchetype(myAff, myTrust);
                               const asymmetric = Math.abs(myAff - theirAff) >= 10;
                               return (
                                 <li
@@ -1918,11 +1940,12 @@ export function App() {
                                   title={r.lastGossip ?? ''}
                                 >
                                   <strong>{villagerNameById.get(otherId) ?? otherId}</strong> •{' '}
-                                  {r.label} (
+                                  {r.label}
+                                  {arch && arch !== r.label ? ` · ${arch}` : ''} (
                                   {asymmetric
                                     ? `→ ${myAff >= 0 ? `+${myAff}` : myAff} / ← ${theirAff >= 0 ? `+${theirAff}` : theirAff}`
                                     : `aff ${r.affinity}`}{' '}
-                                  / trust {r.trust})
+                                  / trust {myTrust})
                                 </li>
                               );
                             })}

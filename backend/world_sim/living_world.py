@@ -840,8 +840,8 @@ def maybe_apply_need_detour(
             villager.last_hunger_detour_minute = now_total
             return True, mutation.reason
 
-    # v2.15 BUG-V214-01b: Emergency exhaustion (<= 12) overrides adapted blocks just like hunger <= 22.
-    if villager.needs.energy <= 12 and current_block.activity != ActivityType.SLEEPING:
+    # v2.15/v2.17: Emergency exhaustion (<= 16) overrides adapted blocks so long walks across 40x30 don't hit energy=0.
+    if villager.needs.energy <= 16 and current_block.activity != ActivityType.SLEEPING:
         mutation = ScheduleMutation(
             startMinute=cur_min,
             endMinute=min(1440, cur_min + 60),

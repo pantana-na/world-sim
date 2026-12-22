@@ -80,7 +80,7 @@ def test_caravan_exports_treasury_duty_fiscal_sinks_and_exact_ledger() -> None:
         player_gold=player_gold,
     )
     assert res["levyCollected"] >= 4
-    assert res["stipendsPaid"] == 5
+    assert res["stipendsPaid"] == 4
     assert res["externalSink"] >= 6
     assert compute_total_money_supply(vs, player_gold, mkt) == initial_check - res["externalSink"]
 

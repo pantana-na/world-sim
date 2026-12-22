@@ -663,6 +663,18 @@ sequenceDiagram
   - Fixed `BUG-V215-04`: converted debunked false rumor penalty (`engine.py`) to directed `adjust_directed_relationship(villager.id, target_id, -8, -10)` and included `(forwardAffinity, reverseAffinity, forwardTrust, reverseTrust)` in `StateDiffTracker._rel_state`.
 - **Unit & Property-Based Tests:** `tests/unit/test_v216_gold_economy_and_trust.py`, `tests/property/test_v216_gold_ledger_pbt.py`, updated `tests/unit/test_v21_realism_and_economy.py`.
 
+### Completed Autonomous Evolution Increment (`v2.17` — Branch `feat/sim-loop-v2.17`, Exact Guild Bonus Ledger Fix, Caravan Bulletin Cap, Treasury Stipend Calibration & 2D Archetype UI)
+- **Step 2.17-1 (`v2.16` Bug Fixes — `market_and_conflicts.py`, `living_world.py`, `scripts/inspect_audit_logs.py`):**
+  - Fixed `BUG-V216-01` (`-12g` ledger drift — `3 × -4g` across 3 completed Guild Projects): incremented `new_gold += 4` inside `contribute_to_project` whenever `cv.id == contributor_id` so callers writing `v.gold = new_g` never overwrite the finishing contributor's Treasury completion bonus.
+  - Fixed `BUG-V216-02` (`BulletinPost` Pydantic `ValidationError` on Day 4/8 Caravan): sliced Caravan and Guild completion `BulletinPost.body` to `[:280]` (and `title[:80]`) matching `BulletinPost.body` `max_length=280`.
+  - Extended `scripts/inspect_audit_logs.py summary` with `treasuryGold`, `totalExternalExportsGold`, `totalExternalSinksGold`, `moneySupplyGold`, `ledgerExpected`, and `ledgerDiff`.
+  - Raised emergency exhaustion detour override `energy <= 12 → 16` in `maybe_apply_need_detour` to further reduce `energy == 0` dips across long walks.
+- **Step 2.17-2 (Fiscal Stipend Calibration, Organic Beliefs & 2D Archetype UI — `market_and_conflicts.py`, `agent.py`, `frontend/src/App.tsx`):**
+  - Raised Caravan stall duty `10% → 15%` (min `2g` if `≥ 10g`) and lowered Steward stipend triggers (`FAIR_TRADE_REBATE` `25 → 12g` / `4g` grant to `< 40g`, `ARTISAN_APPRENTICE_GRANT` `20 → 12g` / `< 20` XP, `HARVEST_FESTIVAL_SPIRIT` `20 → 10g`) so stipends fire organically alongside Fair/Artisan/Guild prizes.
+  - Added an explicit belief-recording cue in `evaluate_npc_conversation_outcome` for concrete claims/rumors about prices, debts, embargoes, shortages, or rivals (activating organic fact-checks and the `trust < 25` rumor-dismissal gate).
+  - Surfaced 2D `relationshipArchetype` tags (*Trusted Friend*, *Wary Friend*, *Grudging Respect*, *Untrusted Rival*, *Hostile*) in `frontend/src/App.tsx` Memory Peek & Relationships lists whenever distinct from `label`.
+- **Unit & Property-Based Tests:** `tests/unit/test_v217_ledger_and_caravan_fixes.py` (including Hypothesis PBT across Guild completions), updated `tests/unit/test_v216_gold_economy_and_trust.py`.
+
 ### Queued Hardening Increment (`v1.3` — Pending `GATE_2A_PRE_CODE`)
 - **Step 1 (`WAF-01`, `SAIF-EDH`):** Implement `backend/world_sim/telemetry.py` (W3C `traceparent` / `X-Cloud-Trace-Context` OTel middleware + DLP-safe `CloudJsonLogFormatter` + `X-Trace-Id` header).
   - **Unit Tests:** Verify `traceparent` extraction, JSON Cloud Logging schema, `X-Trace-Id` header, and PII scrubbing.

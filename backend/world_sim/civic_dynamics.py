@@ -18,6 +18,7 @@ from world_sim.living_world import (
     get_directed_affinity,
     lookup_directed_affinity,
     lookup_directed_trust,
+    reveal_directed_grudge,
     truncate_clean,
 )
 from world_sim.models import (
@@ -1036,6 +1037,22 @@ def sync_conflict_crisis_and_consequences(
                         )
                         if len(bulletin_board) > 14:
                             del bulletin_board[:-14]
+                        # v2.21: Posting a public embargo bulletin reveals the grudge and stings target -> author!
+                        reveal_directed_grudge(relationships, author_id, target_id)
+                        adjust_directed_relationship(
+                            relationships,
+                            target_id,
+                            author_id,
+                            delta_affinity=-5,
+                            delta_trust=-3,
+                            gossip=f"{a_name} posted a public embargo warning against me",
+                            count_interaction=False,
+                        )
+                        tgt_v = villagers.get(target_id)
+                        if tgt_v is not None:
+                            tgt_v.emotion_valence = max(-100, tgt_v.emotion_valence - 5)
+                            note = f"{a_name} posted a public embargo warning against me on the Town Board."
+                            tgt_v.known_gossip = [*tgt_v.known_gossip, note][-8:]
         elif edge.affinity <= RIVAL_AFFINITY_THRESHOLD and ("player" in (edge.source_id, edge.target_id)):
             other = edge.target_id if edge.source_id == "player" else edge.source_id
             market_mods.append(f"💸 +30% Rival Surcharge: {friendly_entity_name(other)} ({edge.affinity})")

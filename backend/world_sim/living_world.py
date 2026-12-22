@@ -620,8 +620,13 @@ def adjust_directed_relationship(
     delta_trust: int,
     gossip: str | None = None,
     count_interaction: bool = True,
+    secret: bool = False,
 ) -> RelationshipEdge:
-    """Update only `from_id -> to_id` on the canonical edge and recompute symmetric summary fields."""
+    """Update only `from_id -> to_id` on the canonical edge and recompute symmetric summary fields.
+
+    v2.21: `secret=True` marks a negative shift originating from an unobserved channel (e.g., third-party
+    gossip or private debunk) so `to_id`'s prompt doesn't mind-read it until an overt interaction occurs.
+    """
     if from_id == to_id:
         raise ValueError("Cannot create self-relationship edge")
     s, t = canonical_pair(from_id, to_id)
@@ -646,12 +651,25 @@ def adjust_directed_relationship(
     rev_a = target_edge.reverse_affinity if target_edge.reverse_affinity is not None else target_edge.affinity
     fwd_t = target_edge.forward_trust if target_edge.forward_trust is not None else target_edge.trust
     rev_t = target_edge.reverse_trust if target_edge.reverse_trust is not None else target_edge.trust
+    is_neg = delta_affinity < 0 or delta_trust < 0
     if from_id == s:
+        before_a = fwd_a
+        before_hidden = target_edge.forward_grudge_hidden
         fwd_a = max(-100, min(100, fwd_a + delta_affinity))
         fwd_t = max(0, min(100, fwd_t + delta_trust))
+        if not secret:
+            target_edge.forward_grudge_hidden = False
+        elif is_neg and (before_hidden or before_a > -10):
+            target_edge.forward_grudge_hidden = True
     else:
+        before_a = rev_a
+        before_hidden = target_edge.reverse_grudge_hidden
         rev_a = max(-100, min(100, rev_a + delta_affinity))
         rev_t = max(0, min(100, rev_t + delta_trust))
+        if not secret:
+            target_edge.reverse_grudge_hidden = False
+        elif is_neg and (before_hidden or before_a > -10):
+            target_edge.reverse_grudge_hidden = True
     target_edge.forward_affinity = fwd_a
     target_edge.reverse_affinity = rev_a
     target_edge.forward_trust = fwd_t
@@ -662,6 +680,20 @@ def adjust_directed_relationship(
     if gossip:
         target_edge.last_gossip = gossip[:200]
     return target_edge
+
+
+def reveal_directed_grudge(edges: list[RelationshipEdge], from_id: str, to_id: str) -> None:
+    """v2.21: Mark `from_id -> to_id` sentiment as openly visible after a boycott, meal refusal, or public notice."""
+    if from_id == to_id:
+        return
+    s, t = canonical_pair(from_id, to_id)
+    for edge in edges:
+        if edge.source_id == s and edge.target_id == t:
+            if from_id == s:
+                edge.forward_grudge_hidden = False
+            else:
+                edge.reverse_grudge_hidden = False
+            return
 
 
 def adjust_relationship(
@@ -693,6 +725,8 @@ def adjust_relationship(
                 edge.reverse_trust = max(0, min(100, rev_t + delta_trust))
             else:
                 edge.trust = max(0, min(100, edge.trust + delta_trust))
+            edge.forward_grudge_hidden = False
+            edge.reverse_grudge_hidden = False
             _sync_edge_summary(edge)
             edge.interactions += 1
             if gossip:

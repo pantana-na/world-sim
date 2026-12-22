@@ -707,6 +707,17 @@ sequenceDiagram
   - Wrapped startup `self.repo.list_recent_dialogue` in safe `try/except Exception` handling so a transient Firestore read timeout cannot block container boot after the world snapshot loads.
 - **Unit Tests:** `tests/unit/test_v220_final_bugfixes.py`.
 
+### Completed Autonomous Realism Increment (`v2.21` — Branch `fix/sim-loop-v2.21-overt-grudge-visibility`, Overt Snub Reverse Sting & Secret-Grudge Visibility)
+- **Step 2.21-1 (Secret-Grudge Visibility — `models.py`, `living_world.py`, `engine.py`):**
+  - Added backward-compatible `forwardGrudgeHidden` / `reverseGrudgeHidden` booleans (default `False`) on `RelationshipEdge`, `secret: bool = False` on `adjust_directed_relationship`, and `reveal_directed_grudge`.
+  - Marked third-party gossip spillover (`secret=True`) and private rumor debunks skipped by the 1/day Fact-Check cap (`secret=not will_post_factcheck`) as hidden; cleared automatically on any symmetric/direct interaction (`secret=False`).
+  - Updated `_build_world_context_locked` to hide `other's view of you (one-sided)` when `their_hidden` is `True` unless an active `OPEN_CONFLICT` pits them on opposite sides or a public embargo warning bulletin was posted — eliminating prompt "mind-reading" while keeping `A` aware that `B` is oblivious.
+- **Step 2.21-2 (Overt Hostility Reverse Sting — `market_and_conflicts.py`, `civic_dynamics.py`):**
+  - When `A` explicitly boycotts/refuses trade with `B` (`maybe_npc_market_trade`), reveals `A → B` and applies `-3` affinity / `-2` trust (`-4` valence) to `B → A`.
+  - When `A` refuses `B` a meal (`settle_villager_meal`), reveals `A → B` and applies `-4` affinity / `-3` trust to `B → A` (also against `alt_host` if both refuse).
+  - When `A` posts a public `"Public Warning: Embargo Against B"` bulletin (`sync_conflict_crisis_and_consequences`), reveals `A → B` and applies `-5` affinity / `-3` trust (`-5` valence + `known_gossip` note) to `B → A`.
+- **Unit Tests:** `tests/unit/test_v221_overt_grudge_visibility.py`.
+
 ### Queued Hardening Increment (`v1.3` — Pending `GATE_2A_PRE_CODE`)
 - **Step 1 (`WAF-01`, `SAIF-EDH`):** Implement `backend/world_sim/telemetry.py` (W3C `traceparent` / `X-Cloud-Trace-Context` OTel middleware + DLP-safe `CloudJsonLogFormatter` + `X-Trace-Id` header).
   - **Unit Tests:** Verify `traceparent` extraction, JSON Cloud Logging schema, `X-Trace-Id` header, and PII scrubbing.

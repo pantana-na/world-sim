@@ -407,6 +407,8 @@ class RelationshipEdge(BaseModel):
     reverse_trust: int | None = Field(alias="reverseTrust", default=None, ge=0, le=100)
     forward_label: str | None = Field(alias="forwardLabel", default=None, max_length=32)
     reverse_label: str | None = Field(alias="reverseLabel", default=None, max_length=32)
+    forward_grudge_hidden: bool = Field(alias="forwardGrudgeHidden", default=False)
+    reverse_grudge_hidden: bool = Field(alias="reverseGrudgeHidden", default=False)
     interactions: int = Field(default=0, ge=0)
     last_gossip: str | None = Field(alias="lastGossip", default=None, max_length=200)
 

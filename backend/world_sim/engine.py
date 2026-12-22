@@ -418,7 +418,26 @@ class VillageSimulation:
                     if my_tier == "HOSTILE"
                     else (" [RIVAL]" if my_tier == "RIVAL" else "")
                 )
-                if abs(my_aff - their_aff) >= 12:
+                is_open_conflict_opp = any(
+                    c.status == "ESCALATING"
+                    and c.is_open_conflict
+                    and (
+                        (villager.id in c.side_a_ids and counterpart_id in c.side_b_ids)
+                        or (villager.id in c.side_b_ids and counterpart_id in c.side_a_ids)
+                    )
+                    for c in self.conflicts
+                )
+                has_public_embargo_from_other = any(
+                    p.post_id.startswith("post-hostile-")
+                    and p.author.startswith(f"{other_name} ")
+                    and f"Against {villager.name}" in p.title
+                    for p in self.bulletin_board
+                )
+                their_hidden = (
+                    edge.reverse_grudge_hidden if edge.source_id == villager.id else edge.forward_grudge_hidden
+                )
+                can_see_their_view = (not their_hidden) or is_open_conflict_opp or has_public_embargo_from_other
+                if abs(my_aff - their_aff) >= 12 and can_see_their_view:
                     rel_parts = [
                         f"{other_name}: {my_label}{arch_note}{tier_tag} "
                         f"(Your view of {other_name}: {my_aff:+d} | {other_name}'s view of you: {their_aff:+d} (one-sided), trust={my_trust})"
@@ -688,8 +707,12 @@ class VillageSimulation:
                 self.player_avatar.reputation = max(0, self.player_avatar.reputation - 8)
             elif target_id in self.villagers:
                 self.villagers[target_id].reputation = max(0, self.villagers[target_id].reputation - 8)
+            fc_today = sum(
+                1 for p in self.bulletin_board if p.day == cur_day and p.post_id.startswith("post-factcheck-")
+            )
+            will_post_factcheck = bool(target_id and fc_today < 1)
             if target_id == "player" or target_id in self.villagers:
-                # v2.16 BUG-V215-04: Only the villager who discovered the lie loses trust/affinity toward the spreader!
+                # v2.16/v2.21: Only discoverer loses trust/affinity; stays hidden if no public Fact-Check bulletin posts!
                 adjust_directed_relationship(
                     self.relationships,
                     villager.id,
@@ -697,12 +720,10 @@ class VillageSimulation:
                     delta_affinity=-8,
                     delta_trust=-10,
                     gossip=f"Debunked false rumor: {belief.claim[:80]}",
+                    secret=not will_post_factcheck,
                 )
             # v2.11 FEAT-V211-3: Public Rumor Fact-Check Notice (bounded <= 1/day) on Town Board!
-            fc_today = sum(
-                1 for p in self.bulletin_board if p.day == cur_day and p.post_id.startswith("post-factcheck-")
-            )
-            if target_id and fc_today < 1:
+            if will_post_factcheck:
                 src_label = friendly_entity_name(target_id, {vid: v.name for vid, v in self.villagers.items()})
                 self.bulletin_board.append(
                     BulletinPost(
@@ -2357,7 +2378,7 @@ class VillageSimulation:
                                         break
                             if hostile_target:
                                 h_name = self.villagers[hostile_target].name
-                                # v2.15: Asymmetric gossip spillover — listener sours on target while target stays oblivious!
+                                # v2.15/v2.21: Asymmetric gossip spillover — listener sours secretly on target while target stays oblivious!
                                 adjust_directed_relationship(
                                     self.relationships,
                                     listener_id,
@@ -2365,6 +2386,7 @@ class VillageSimulation:
                                     delta_affinity=-4,
                                     delta_trust=-2,
                                     gossip=f"Heard {venter.name} vent about ongoing feud with {h_name}",
+                                    secret=True,
                                 )
                                 self._record_villager_action_locked(venter, "gossip_spillover")
                                 note = f"{venter.name} vented to {listener.name} about {h_name}."

@@ -17,6 +17,7 @@ from world_sim.living_world import (
     friendly_entity_name,
     lookup_directed_affinity,
     lookup_directed_trust,
+    reveal_directed_grudge,
     truncate_clean,
 )
 from world_sim.models import (
@@ -652,6 +653,18 @@ def maybe_npc_market_trade(
                 is_player_trade=False,
             )
             if not allowed:
+                # v2.21: Overt trade boycott/embargo reveals seller's hostility and stings buyer -> seller!
+                reveal_directed_grudge(relationships, seller.id, buyer.id)
+                adjust_directed_relationship(
+                    relationships,
+                    buyer.id,
+                    seller.id,
+                    delta_affinity=-3,
+                    delta_trust=-2,
+                    gossip=f"{seller.name} refused to trade {spec.name} with me",
+                    count_interaction=False,
+                )
+                buyer.emotion_valence = max(-100, buyer.emotion_valence - 4)
                 return policy_reason or f"{seller.name} boycotted {buyer.name}.", True
 
             # v2.10: Coalition allies get -10% solidarity discount; Master/Grandmaster artisans earn +1g/+2g premium!
@@ -858,11 +871,34 @@ def settle_villager_meal(
     host_id, meal_id = candidates[0]
     host = villagers.get(host_id)
     if host is not None and host.id != villager.id and _is_hostile(host.id, villager.id):
+        if relationships is not None:
+            # v2.21: Overt meal refusal reveals host's hostility and stings guest -> host!
+            reveal_directed_grudge(relationships, host.id, villager.id)
+            adjust_directed_relationship(
+                relationships,
+                villager.id,
+                host.id,
+                delta_affinity=-4,
+                delta_trust=-3,
+                gossip=f"{host.name} refused to serve me a meal",
+                count_interaction=False,
+            )
         alt_id, alt_meal = candidates[1]
         alt_host = villagers.get(alt_id)
         if alt_host is not None and alt_host.id != villager.id and not _is_hostile(alt_host.id, villager.id):
             host_id, meal_id, host = alt_id, alt_meal, alt_host
         elif alt_host is not None and alt_host.id != villager.id and _is_hostile(alt_host.id, villager.id):
+            if relationships is not None:
+                reveal_directed_grudge(relationships, alt_host.id, villager.id)
+                adjust_directed_relationship(
+                    relationships,
+                    villager.id,
+                    alt_host.id,
+                    delta_affinity=-4,
+                    delta_trust=-3,
+                    gossip=f"{alt_host.name} also refused to serve me a meal",
+                    count_interaction=False,
+                )
             villager.needs.hunger = clamp_need(villager.needs.hunger + 16)
             villager.emotion_valence = max(-100, villager.emotion_valence - 8)
             villager.emotion_drivers = [

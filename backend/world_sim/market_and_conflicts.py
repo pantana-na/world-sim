@@ -10,10 +10,12 @@ from world_sim.living_world import (
     ITEM_CATALOG,
     MAX_VILLAGER_ITEM_STOCK,
     VILLAGER_SIGNATURE_ITEM,
+    adjust_directed_relationship,
     adjust_relationship,
     canonical_pair,
     clamp_need,
     friendly_entity_name,
+    lookup_directed_affinity,
 )
 from world_sim.models import (
     AlliancePact,
@@ -618,8 +620,8 @@ def maybe_npc_market_trade(
             if not is_urgent_food and (buyer.gold - unit_price) < DISCRETIONARY_CASH_RESERVE:
                 continue
             if unit_price >= int(base_price * 1.55) and buyer.gold < unit_price * 3:
-                # Walk away over high price -> raises pricing friction!
-                adjust_relationship(
+                # Walk away over high price -> buyer resents seller (asymmetric, v2.15)!
+                adjust_directed_relationship(
                     relationships,
                     buyer.id,
                     seller.id,
@@ -744,11 +746,11 @@ def settle_villager_meal(
     """
     _ = steward_policy_code
 
-    def _is_hostile(a: str, b: str) -> bool:
-        if not relationships or a == b:
+    def _is_hostile(host_id_chk: str, guest_id_chk: str) -> bool:
+        """v2.15: Check host -> guest directed affinity so unilateral meal embargoes apply."""
+        if not relationships or host_id_chk == guest_id_chk:
             return False
-        s, t = canonical_pair(a, b)
-        return any(e.source_id == s and e.target_id == t and e.affinity <= -35 for e in relationships)
+        return lookup_directed_affinity(relationships, host_id_chk, guest_id_chk) <= -35
 
     prefer_hot_inn_dinner = (
         (villager.current_zone.value == "inn" or game_minute >= 1020)
@@ -756,7 +758,7 @@ def settle_villager_meal(
     )
     if prefer_hot_inn_dinner:
         nora = villagers.get("nora-innkeeper")
-        if nora is not None and not _is_hostile(villager.id, nora.id) and nora.inventory.get("hearth_stew", 0) > 0:
+        if nora is not None and not _is_hostile(nora.id, villager.id) and nora.inventory.get("hearth_stew", 0) > 0:
             price_entry = market.prices.get("hearth_stew")
             stew_price = price_entry.current_price if price_entry else BASE_ITEM_PRICES["hearth_stew"]
             if villager.gold >= stew_price + 10:
@@ -802,12 +804,12 @@ def settle_villager_meal(
     )
     host_id, meal_id = candidates[0]
     host = villagers.get(host_id)
-    if host is not None and host.id != villager.id and _is_hostile(villager.id, host.id):
+    if host is not None and host.id != villager.id and _is_hostile(host.id, villager.id):
         alt_id, alt_meal = candidates[1]
         alt_host = villagers.get(alt_id)
-        if alt_host is not None and alt_host.id != villager.id and not _is_hostile(villager.id, alt_host.id):
+        if alt_host is not None and alt_host.id != villager.id and not _is_hostile(alt_host.id, villager.id):
             host_id, meal_id, host = alt_id, alt_meal, alt_host
-        elif alt_host is not None and alt_host.id != villager.id and _is_hostile(villager.id, alt_host.id):
+        elif alt_host is not None and alt_host.id != villager.id and _is_hostile(alt_host.id, villager.id):
             villager.needs.hunger = clamp_need(villager.needs.hunger + 16)
             villager.emotion_valence = max(-100, villager.emotion_valence - 8)
             villager.emotion_drivers = [
@@ -815,6 +817,17 @@ def settle_villager_meal(
                 *[d for d in villager.emotion_drivers if "Refused meal" not in d],
             ][:4]
             return f"{villager.name} was refused service due to hostile embargoes and scraped together a meager meal."
+        else:
+            villager.needs.hunger = clamp_need(villager.needs.hunger + 16)
+            villager.emotion_valence = max(-100, villager.emotion_valence - 8)
+            villager.emotion_drivers = [
+                "Refused meal service (hostile embargo)",
+                *[d for d in villager.emotion_drivers if "Refused meal" not in d],
+            ][:4]
+            return (
+                f"{villager.name} was refused service by {host.name} due to a hostile embargo "
+                "and scraped together a meager meal."
+            )
     if host is None or host.id == villager.id:
         villager.needs.hunger = clamp_need(villager.needs.hunger + 38)
         return None
@@ -1776,7 +1789,7 @@ def maybe_award_seasonal_craft_champion(
     )
     winner.reputation = clamp_need(winner.reputation + 15)
     winner.emotion_valence = min(100, max(winner.emotion_valence + 25, 45))
-    if winner.needs.hunger > 18 and winner.needs.energy > 18:
+    if winner.needs.hunger > 18 and winner.needs.energy > 18 and winner.emotion_valence >= 10:
         winner.mood = "proud"
     summary = (
         f"Seasonal Craft Fair Champion (Day {day}): {winner.name} ({winner.role}) "
@@ -2053,7 +2066,7 @@ def contribute_to_project(
         for v in villagers.values():
             v.reputation = clamp_need(v.reputation + 4)
             v.emotion_valence = min(100, v.emotion_valence + 8)
-            if v.needs.hunger > 20 and v.needs.energy > 20 and v.name in project.contributors:
+            if v.needs.hunger > 20 and v.needs.energy > 20 and v.emotion_valence >= 10 and v.name in project.contributors:
                 v.mood = "proud"
         # v2.11 BUG-V210-01: Scope grudge thaw (+4) to contributors so genuine rivalries endure realistically!
         contributor_ids = {v.id for v in villagers.values() if v.name in project.contributors}
@@ -2233,7 +2246,7 @@ def run_seasonal_harvest_fair(
     for champ in (cul_champ, art_champ):
         champ.reputation = clamp_need(champ.reputation + 6)
         champ.emotion_valence = min(100, champ.emotion_valence + 18)
-        if champ.needs.hunger > 20 and champ.needs.energy > 20:
+        if champ.needs.hunger > 20 and champ.needs.energy > 20 and champ.emotion_valence >= 10:
             champ.mood = "proud"
 
     summary = (
@@ -2341,7 +2354,7 @@ def maybe_celebrate_villager_birthday(
         gossip=f"Gifted {ITEM_BY_ID[gift_item].name} for {celebrant.name}'s Celebration Day!",
     )
     celebrant.emotion_valence = min(100, celebrant.emotion_valence + 14)
-    if celebrant.needs.hunger > 20 and celebrant.needs.energy > 20:
+    if celebrant.needs.hunger > 20 and celebrant.needs.energy > 20 and celebrant.emotion_valence >= 10:
         celebrant.mood = "delighted"
     msg = f"{best_giver.name} gifted {ITEM_BY_ID[gift_item].name} to {celebrant.name} on their Celebration Day!"
     bulletin_board.append(
@@ -2401,13 +2414,22 @@ def maybe_issue_or_repay_community_loan(
             return repay_note
         if borrower and lender and age_days >= 3 and loan.overdue_warned_day != day:
             loan.overdue_warned_day = day
-            adjust_relationship(
+            # v2.15: Asymmetric overdue debt strain — lender loses far more trust than borrower resents reminder.
+            adjust_directed_relationship(
                 relationships,
                 lender.id,
                 borrower.id,
-                delta_affinity=-4,
-                delta_trust=-5,
+                delta_affinity=-5,
+                delta_trust=-6,
                 gossip=f"Overdue {repay_total}g loan ({age_days} days unpaid)",
+            )
+            adjust_directed_relationship(
+                relationships,
+                borrower.id,
+                lender.id,
+                delta_affinity=-2,
+                delta_trust=-1,
+                count_interaction=False,
             )
             borrower.emotion_valence = max(-100, borrower.emotion_valence - 6)
             lender.emotion_valence = max(-100, lender.emotion_valence - 5)

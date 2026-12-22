@@ -1324,12 +1324,26 @@ export function App() {
                     <div className="memory-peek-drawer">
                       <div className="row-between">
                         <strong>🧠 Inside {peekVillager.name}&apos;s Mind</strong>
-                        {peekRelationship && (
-                          <span className="mood">
-                            {peekRelationship.label} (aff {peekRelationship.affinity} / trust{' '}
-                            {peekRelationship.trust})
-                          </span>
-                        )}
+                        {peekRelationship && (() => {
+                          const fromVillager =
+                            peekRelationship.sourceId === peekVillager.id
+                              ? (peekRelationship.forwardAffinity ?? peekRelationship.affinity)
+                              : (peekRelationship.reverseAffinity ?? peekRelationship.affinity);
+                          const toVillager =
+                            peekRelationship.sourceId === peekVillager.id
+                              ? (peekRelationship.reverseAffinity ?? peekRelationship.affinity)
+                              : (peekRelationship.forwardAffinity ?? peekRelationship.affinity);
+                          const asymmetric = Math.abs(fromVillager - toVillager) >= 10;
+                          return (
+                            <span className="mood">
+                              {peekRelationship.label} (
+                              {asymmetric
+                                ? `→ ${fromVillager >= 0 ? `+${fromVillager}` : fromVillager} / ← ${toVillager >= 0 ? `+${toVillager}` : toVillager}`
+                                : `aff ${peekRelationship.affinity}`}{' '}
+                              / trust {peekRelationship.trust})
+                            </span>
+                          );
+                        })()}
                       </div>
                       {(peekVillager.beliefs?.length ?? 0) > 0 && (
                         <div className="peek-section">
@@ -1884,16 +1898,31 @@ export function App() {
                             {selectedRelationships.slice(0, 6).map((r) => {
                               const otherId =
                                 r.sourceId === selectedVillager.id ? r.targetId : r.sourceId;
+                              const myAff =
+                                r.sourceId === selectedVillager.id
+                                  ? (r.forwardAffinity ?? r.affinity)
+                                  : (r.reverseAffinity ?? r.affinity);
+                              const theirAff =
+                                r.sourceId === selectedVillager.id
+                                  ? (r.reverseAffinity ?? r.affinity)
+                                  : (r.forwardAffinity ?? r.affinity);
+                              const asymmetric = Math.abs(myAff - theirAff) >= 10;
                               return (
                                 <li
                                   key={`${r.sourceId}-${r.targetId}`}
                                   className={
-                                    r.label === 'Rival' ? 'sched-item rival' : 'sched-item'
+                                    r.label === 'Rival' || myAff <= -10
+                                      ? 'sched-item rival'
+                                      : 'sched-item'
                                   }
                                   title={r.lastGossip ?? ''}
                                 >
                                   <strong>{villagerNameById.get(otherId) ?? otherId}</strong> •{' '}
-                                  {r.label} (aff {r.affinity} / trust {r.trust})
+                                  {r.label} (
+                                  {asymmetric
+                                    ? `→ ${myAff >= 0 ? `+${myAff}` : myAff} / ← ${theirAff >= 0 ? `+${theirAff}` : theirAff}`
+                                    : `aff ${r.affinity}`}{' '}
+                                  / trust {r.trust})
                                 </li>
                               );
                             })}

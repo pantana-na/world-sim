@@ -330,6 +330,10 @@ class NpcConversationOutcome(BaseModel):
     v2_schedule_change: ScheduleMutation | None = Field(alias="v2ScheduleChange", default=None)
     affinity_delta: int = Field(alias="affinityDelta", default=0, ge=-15, le=15)
     trust_delta: int = Field(alias="trustDelta", default=0, ge=-10, le=10)
+    v1_to_v2_affinity_delta: int | None = Field(alias="v1ToV2AffinityDelta", default=None, ge=-15, le=15)
+    v2_to_v1_affinity_delta: int | None = Field(alias="v2ToV1AffinityDelta", default=None, ge=-15, le=15)
+    v1_to_v2_trust_delta: int | None = Field(alias="v1ToV2TrustDelta", default=None, ge=-10, le=10)
+    v2_to_v1_trust_delta: int | None = Field(alias="v2ToV1TrustDelta", default=None, ge=-10, le=10)
     v1_belief_update: BeliefUpdate | None = Field(alias="v1BeliefUpdate", default=None)
     v2_belief_update: BeliefUpdate | None = Field(alias="v2BeliefUpdate", default=None)
     proposed_event: EventProposal | None = Field(alias="proposedEvent", default=None)
@@ -380,7 +384,12 @@ class WeatherState(BaseModel):
 
 
 class RelationshipEdge(BaseModel):
-    """Undirected pairwise affinity & trust between two entities (villager-villager or player-villager)."""
+    """Pairwise affinity & trust between two entities with optional asymmetric directed views (v2.15).
+
+    `affinity`/`trust`/`label`/`hostility_tier` hold the symmetric average for backward compatibility.
+    When an interaction affects one side more than the other, `forward_*` (`source_id -> target_id`)
+    and `reverse_*` (`target_id -> source_id`) capture each entity's independent feeling.
+    """
 
     source_id: str = Field(alias="sourceId", min_length=1, max_length=64)
     target_id: str = Field(alias="targetId", min_length=1, max_length=64)
@@ -388,6 +397,12 @@ class RelationshipEdge(BaseModel):
     trust: int = Field(default=35, ge=0, le=100)
     label: str = Field(default="Acquaintance", max_length=32)
     hostility_tier: Literal["NORMAL", "RIVAL", "HOSTILE"] = Field(alias="hostilityTier", default="NORMAL")
+    forward_affinity: int | None = Field(alias="forwardAffinity", default=None, ge=-100, le=100)
+    reverse_affinity: int | None = Field(alias="reverseAffinity", default=None, ge=-100, le=100)
+    forward_trust: int | None = Field(alias="forwardTrust", default=None, ge=0, le=100)
+    reverse_trust: int | None = Field(alias="reverseTrust", default=None, ge=0, le=100)
+    forward_label: str | None = Field(alias="forwardLabel", default=None, max_length=32)
+    reverse_label: str | None = Field(alias="reverseLabel", default=None, max_length=32)
     interactions: int = Field(default=0, ge=0)
     last_gossip: str | None = Field(alias="lastGossip", default=None, max_length=200)
 

@@ -38,6 +38,7 @@ from world_sim.living_world import (
     ITEM_BY_ID,
     ITEM_CATALOG,
     WEATHER_DESCRIPTIONS,
+    adjust_directed_relationship,
     adjust_relationship,
     apply_weather_shelter,
     build_agent_affordances,
@@ -51,11 +52,16 @@ from world_sim.living_world import (
     create_scheduled_festival_event,
     extract_overused_topics,
     friendly_entity_name,
+    get_directed_affinity,
+    get_directed_trust,
+    hostility_tier_for_affinity,
+    lookup_directed_affinity,
     maybe_apply_need_detour,
     new_id,
     pick_freshness_hook,
     produce_villager_work_item,
     prune_stale_beliefs,
+    relationship_label,
     seed_villager_inventories,
     tick_villager_needs,
     upsert_villager_belief,
@@ -389,12 +395,23 @@ class VillageSimulation:
             edge = self._find_relationship_edge(villager.id, counterpart_id)
             other_name = friendly_entity_name(counterpart_id, villager_names)
             if edge is not None:
+                my_aff = get_directed_affinity(edge, villager.id, counterpart_id)
+                their_aff = get_directed_affinity(edge, counterpart_id, villager.id)
+                my_trust = get_directed_trust(edge, villager.id, counterpart_id)
+                my_tier = hostility_tier_for_affinity(my_aff)
+                my_label = relationship_label(my_aff)
                 tier_tag = (
                     " [HOSTILE — ACTIVE EMBARGO]"
-                    if edge.hostility_tier == "HOSTILE"
-                    else (" [RIVAL]" if edge.hostility_tier == "RIVAL" else "")
+                    if my_tier == "HOSTILE"
+                    else (" [RIVAL]" if my_tier == "RIVAL" else "")
                 )
-                rel_parts = [f"{other_name}: {edge.label}{tier_tag} (affinity={edge.affinity}, trust={edge.trust})"]
+                if abs(my_aff - their_aff) >= 12:
+                    rel_parts = [
+                        f"{other_name}: {my_label}{tier_tag} "
+                        f"(Your view of {other_name}: {my_aff:+d} | {other_name}'s view of you: {their_aff:+d} (one-sided), trust={my_trust})"
+                    ]
+                else:
+                    rel_parts = [f"{other_name}: {my_label}{tier_tag} (affinity={my_aff}, trust={my_trust})"]
             else:
                 rel_parts = [f"{other_name}: Acquaintance (affinity=15, trust=30)"]
             for c in self.conflicts:
@@ -765,8 +782,12 @@ class VillageSimulation:
         return list(fetched[:safe_limit])
 
     async def append_memory_cached(self, memory: MemoryEntry) -> None:
-        """Write-through memory persist: writes to repository and updates warm in-memory cache."""
-        await self._repo_call(self.repo.append_memory, self.world_id, memory)
+        """Write-through memory persist: writes to repository (degrading safely on transient error) and updates RAM cache."""
+        try:
+            await self._repo_call(self.repo.append_memory, self.world_id, memory)
+        except Exception as exc:
+            # v2.15 BUG-V214-03: Never crash background loops on a transient 5s Firestore memory timeout; retain RAM cache.
+            logger.warning("append_memory failed safely for %s (retained in RAM cache): %s", memory.villager_id, exc)
         async with self._lock:
             bucket = self._memory_cache.get(memory.villager_id)
             if bucket is not None:
@@ -1047,7 +1068,7 @@ class VillageSimulation:
             try:
                 raw_llm_scenario = await asyncio.wait_for(
                     self.cognitive.generate_dynamic_world_scenario(villagers_copy, previous_titles=prev_titles),
-                    timeout=20.0,
+                    timeout=26.0,
                 )
             except Exception as exc:
                 logger.warning("Dynamic reset scenario LLM skipped: %s", exc)
@@ -2054,7 +2075,19 @@ class VillageSimulation:
                     if self._world_epoch != epoch:
                         return []
                     cur_min = self.game_minute
-                    has_llm_deltas = outcome is not None and (outcome.affinity_delta != 0 or outcome.trust_delta != 0)
+                    has_directed_deltas = outcome is not None and any(
+                        x is not None
+                        for x in (
+                            outcome.v1_to_v2_affinity_delta,
+                            outcome.v2_to_v1_affinity_delta,
+                            outcome.v1_to_v2_trust_delta,
+                            outcome.v2_to_v1_trust_delta,
+                        )
+                    )
+                    has_llm_deltas = (
+                        has_directed_deltas
+                        or (outcome is not None and (outcome.affinity_delta != 0 or outcome.trust_delta != 0))
+                    )
                     aff_delta = outcome.affinity_delta if has_llm_deltas and outcome is not None else 0
                     trust_delta = outcome.trust_delta if has_llm_deltas and outcome is not None else 0
                     dialogue_gossip_line = f"{produced[-1].speaker_name}: {produced[-1].text[:110]}"
@@ -2063,7 +2096,45 @@ class VillageSimulation:
                     for i_idx in range(len(active_ids)):
                         for j_idx in range(i_idx + 1, len(active_ids)):
                             pid_i, pid_j = active_ids[i_idx], active_ids[j_idx]
-                            is_trade_pair = trade_note is not None and {pid_i, pid_j} == trading_pair
+                            is_primary_pair = {pid_i, pid_j} == trading_pair
+                            is_trade_pair = trade_note is not None and is_primary_pair
+                            pair_gossip = trade_note if is_trade_pair else dialogue_gossip_line
+                            f_aff, f_trust, f_note = compute_opposing_faction_friction(
+                                v1_id=pid_i,
+                                v2_id=pid_j,
+                                conflicts=self.conflicts,
+                                tension_delta=outcome_t_delta,
+                            )
+                            if f_aff < 0 and f_note and not is_trade_pair:
+                                pair_gossip = f_note
+                            if is_primary_pair and has_directed_deltas and outcome is not None:
+                                d12_a = outcome.v1_to_v2_affinity_delta if outcome.v1_to_v2_affinity_delta is not None else outcome.affinity_delta
+                                d21_a = outcome.v2_to_v1_affinity_delta if outcome.v2_to_v1_affinity_delta is not None else outcome.affinity_delta
+                                d12_t = outcome.v1_to_v2_trust_delta if outcome.v1_to_v2_trust_delta is not None else outcome.trust_delta
+                                d21_t = outcome.v2_to_v1_trust_delta if outcome.v2_to_v1_trust_delta is not None else outcome.trust_delta
+                                if f_aff < 0:
+                                    d12_a = (min(d12_a, 0) + f_aff) if d12_a > 0 else (d12_a + f_aff)
+                                    d21_a = (min(d21_a, 0) + f_aff) if d21_a > 0 else (d21_a + f_aff)
+                                    d12_t = (min(d12_t, 0) + f_trust) if d12_t > 0 else (d12_t + f_trust)
+                                    d21_t = (min(d21_t, 0) + f_trust) if d21_t > 0 else (d21_t + f_trust)
+                                adjust_directed_relationship(
+                                    self.relationships,
+                                    v1_id,
+                                    v2_id,
+                                    delta_affinity=d12_a,
+                                    delta_trust=d12_t,
+                                    gossip=pair_gossip,
+                                    count_interaction=True,
+                                )
+                                adjust_directed_relationship(
+                                    self.relationships,
+                                    v2_id,
+                                    v1_id,
+                                    delta_affinity=d21_a,
+                                    delta_trust=d21_t,
+                                    count_interaction=False,
+                                )
+                                continue
                             if has_llm_deltas:
                                 pair_aff = aff_delta
                                 pair_trust = trust_delta
@@ -2084,19 +2155,10 @@ class VillageSimulation:
                                     pair_aff, pair_trust = 3, 2
                                 else:
                                     pair_aff, pair_trust = 1, 1
-                            pair_gossip = trade_note if is_trade_pair else dialogue_gossip_line
-                            f_aff, f_trust, f_note = compute_opposing_faction_friction(
-                                v1_id=pid_i,
-                                v2_id=pid_j,
-                                conflicts=self.conflicts,
-                                tension_delta=outcome_t_delta,
-                            )
                             if f_aff < 0:
                                 # Real opposing-faction friction overrides default small-talk warmth
                                 pair_aff = min(pair_aff, 0) + f_aff if pair_aff > 0 else pair_aff + f_aff
                                 pair_trust = min(pair_trust, 0) + f_trust if pair_trust > 0 else pair_trust + f_trust
-                                if f_note and not is_trade_pair:
-                                    pair_gossip = f_note
                             adjust_relationship(
                                 self.relationships,
                                 pid_i,
@@ -2106,10 +2168,13 @@ class VillageSimulation:
                                 gossip=pair_gossip,
                             )
                     if outcome is not None:
-                        ev_val = max(-14, min(14, (outcome.affinity_delta * 2) - (outcome.tension_delta // 2)))
+                        v1_aff_for_ev = outcome.v1_to_v2_affinity_delta if outcome.v1_to_v2_affinity_delta is not None else outcome.affinity_delta
+                        v2_aff_for_ev = outcome.v2_to_v1_affinity_delta if outcome.v2_to_v1_affinity_delta is not None else outcome.affinity_delta
+                        ev_val_1 = max(-14, min(14, (v1_aff_for_ev * 2) - (outcome.tension_delta // 2)))
+                        ev_val_2 = max(-14, min(14, (v2_aff_for_ev * 2) - (outcome.tension_delta // 2)))
                         if v1_id in self.villagers:
                             adapted1, note1 = self._apply_villager_reaction_locked(
-                                self.villagers[v1_id], outcome.v1_mood, outcome.v1_schedule_change, cur_min, event_valence=ev_val
+                                self.villagers[v1_id], outcome.v1_mood, outcome.v1_schedule_change, cur_min, event_valence=ev_val_1
                             )
                             if adapted1 and note1:
                                 adaptation_notes.append((v1_id, note1))
@@ -2131,7 +2196,7 @@ class VillageSimulation:
                                 )
                         if v2_id in self.villagers:
                             adapted2, note2 = self._apply_villager_reaction_locked(
-                                self.villagers[v2_id], outcome.v2_mood, outcome.v2_schedule_change, cur_min, event_valence=ev_val
+                                self.villagers[v2_id], outcome.v2_mood, outcome.v2_schedule_change, cur_min, event_valence=ev_val_2
                             )
                             if adapted2 and note2:
                                 adaptation_notes.append((v2_id, note2))
@@ -2152,21 +2217,25 @@ class VillageSimulation:
                                     continue
                                 hostile_target: str | None = None
                                 for e in self.relationships:
-                                    if e.affinity <= -35 and venter_id in (e.source_id, e.target_id):
+                                    if venter_id in (e.source_id, e.target_id):
                                         cand = e.target_id if e.source_id == venter_id else e.source_id
-                                        if cand not in active_ids and cand in self.villagers:
-                                            l_edge = self._find_relationship_edge(listener_id, cand)
-                                            if l_edge is None or l_edge.affinity < 45:
-                                                hostile_target = cand
-                                                break
+                                        if (
+                                            cand not in active_ids
+                                            and cand in self.villagers
+                                            and get_directed_affinity(e, venter_id, cand) <= -35
+                                            and lookup_directed_affinity(self.relationships, listener_id, cand) < 45
+                                        ):
+                                            hostile_target = cand
+                                            break
                                 if hostile_target:
                                     h_name = self.villagers[hostile_target].name
-                                    adjust_relationship(
+                                    # v2.15: Asymmetric gossip spillover — listener sours on target while target stays oblivious!
+                                    adjust_directed_relationship(
                                         self.relationships,
                                         listener_id,
                                         hostile_target,
-                                        delta_affinity=-2,
-                                        delta_trust=-1,
+                                        delta_affinity=-4,
+                                        delta_trust=-2,
                                         gossip=f"Heard {venter.name} vent about ongoing feud with {h_name}",
                                     )
                                     self._record_villager_action_locked(venter, "gossip_spillover")
@@ -2535,7 +2604,8 @@ class VillageSimulation:
                 gossip=f"Received {item_spec.name} from Rowan!",
             )
             self.player_avatar.reputation = min(100, self.player_avatar.reputation + 2)
-            if v.needs.hunger > 18 and v.needs.energy > 18:
+            v.emotion_valence = min(100, v.emotion_valence + (14 if is_fav else 10))
+            if v.needs.hunger > 18 and v.needs.energy > 18 and v.emotion_valence >= 10:
                 v.mood = "delighted" if is_fav else "grateful"
             v.needs.social = min(100, v.needs.social + 15)
             v.needs.inspiration = min(100, v.needs.inspiration + 10)
@@ -2615,7 +2685,8 @@ class VillageSimulation:
                 target_v.inventory[quest.required_item_id] = (
                     target_v.inventory.get(quest.required_item_id, 0) + 1
                 )
-                if target_v.needs.hunger > 18 and target_v.needs.energy > 18:
+                target_v.emotion_valence = min(100, target_v.emotion_valence + 16)
+                if target_v.needs.hunger > 18 and target_v.needs.energy > 18 and target_v.emotion_valence >= 10:
                     target_v.mood = "delighted"
                 target_v.speech_bubble = f"Thank you for completing '{quest.title}'!"[:200]
                 self._bubble_ttl[target_v.id] = 16

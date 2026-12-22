@@ -479,6 +479,113 @@ def hostility_tier_for_affinity(affinity: int) -> str:
     return "NORMAL"
 
 
+def get_directed_affinity(edge: RelationshipEdge, from_id: str, to_id: str) -> int:
+    """Return `from_id`'s directed affinity toward `to_id`, falling back to symmetric `edge.affinity`."""
+    if edge.source_id == from_id and edge.target_id == to_id:
+        return edge.forward_affinity if edge.forward_affinity is not None else edge.affinity
+    if edge.target_id == from_id and edge.source_id == to_id:
+        return edge.reverse_affinity if edge.reverse_affinity is not None else edge.affinity
+    return edge.affinity
+
+
+def get_directed_trust(edge: RelationshipEdge, from_id: str, to_id: str) -> int:
+    """Return `from_id`'s directed trust toward `to_id`, falling back to symmetric `edge.trust`."""
+    if edge.source_id == from_id and edge.target_id == to_id:
+        return edge.forward_trust if edge.forward_trust is not None else edge.trust
+    if edge.target_id == from_id and edge.source_id == to_id:
+        return edge.reverse_trust if edge.reverse_trust is not None else edge.trust
+    return edge.trust
+
+
+def lookup_directed_affinity(
+    edges: list[RelationshipEdge],
+    from_id: str,
+    to_id: str,
+    default: int = 15,
+) -> int:
+    """Look up `from_id`'s directed affinity toward `to_id`, returning `default` if no edge exists."""
+    if from_id == to_id:
+        return default
+    s, t = canonical_pair(from_id, to_id)
+    for edge in edges:
+        if edge.source_id == s and edge.target_id == t:
+            return get_directed_affinity(edge, from_id, to_id)
+    return default
+
+
+def _sync_edge_summary(edge: RelationshipEdge) -> None:
+    """Recompute symmetric average fields & labels from directed scores when present."""
+    if edge.forward_affinity is not None or edge.reverse_affinity is not None:
+        fwd_a = edge.forward_affinity if edge.forward_affinity is not None else edge.affinity
+        rev_a = edge.reverse_affinity if edge.reverse_affinity is not None else edge.affinity
+        edge.forward_affinity = max(-100, min(100, fwd_a))
+        edge.reverse_affinity = max(-100, min(100, rev_a))
+        edge.forward_label = relationship_label(edge.forward_affinity)
+        edge.reverse_label = relationship_label(edge.reverse_affinity)
+        edge.affinity = max(-100, min(100, int(round((edge.forward_affinity + edge.reverse_affinity) / 2))))
+    if edge.forward_trust is not None or edge.reverse_trust is not None:
+        fwd_t = edge.forward_trust if edge.forward_trust is not None else edge.trust
+        rev_t = edge.reverse_trust if edge.reverse_trust is not None else edge.trust
+        edge.forward_trust = max(0, min(100, fwd_t))
+        edge.reverse_trust = max(0, min(100, rev_t))
+        edge.trust = max(0, min(100, int(round((edge.forward_trust + edge.reverse_trust) / 2))))
+    edge.label = relationship_label(edge.affinity)
+    edge.hostility_tier = hostility_tier_for_affinity(edge.affinity)  # type: ignore[assignment]
+
+
+def adjust_directed_relationship(
+    edges: list[RelationshipEdge],
+    from_id: str,
+    to_id: str,
+    *,
+    delta_affinity: int,
+    delta_trust: int,
+    gossip: str | None = None,
+    count_interaction: bool = True,
+) -> RelationshipEdge:
+    """Update only `from_id -> to_id` on the canonical edge and recompute symmetric summary fields."""
+    if from_id == to_id:
+        raise ValueError("Cannot create self-relationship edge")
+    s, t = canonical_pair(from_id, to_id)
+    target_edge: RelationshipEdge | None = None
+    for edge in edges:
+        if edge.source_id == s and edge.target_id == t:
+            target_edge = edge
+            break
+    if target_edge is None:
+        target_edge = RelationshipEdge(
+            sourceId=s,
+            targetId=t,
+            affinity=15,
+            trust=30,
+            label=relationship_label(15),
+            hostilityTier=hostility_tier_for_affinity(15),  # type: ignore[arg-type]
+            interactions=0,
+        )
+        edges.append(target_edge)
+
+    fwd_a = target_edge.forward_affinity if target_edge.forward_affinity is not None else target_edge.affinity
+    rev_a = target_edge.reverse_affinity if target_edge.reverse_affinity is not None else target_edge.affinity
+    fwd_t = target_edge.forward_trust if target_edge.forward_trust is not None else target_edge.trust
+    rev_t = target_edge.reverse_trust if target_edge.reverse_trust is not None else target_edge.trust
+    if from_id == s:
+        fwd_a = max(-100, min(100, fwd_a + delta_affinity))
+        fwd_t = max(0, min(100, fwd_t + delta_trust))
+    else:
+        rev_a = max(-100, min(100, rev_a + delta_affinity))
+        rev_t = max(0, min(100, rev_t + delta_trust))
+    target_edge.forward_affinity = fwd_a
+    target_edge.reverse_affinity = rev_a
+    target_edge.forward_trust = fwd_t
+    target_edge.reverse_trust = rev_t
+    _sync_edge_summary(target_edge)
+    if count_interaction:
+        target_edge.interactions += 1
+    if gossip:
+        target_edge.last_gossip = gossip[:200]
+    return target_edge
+
+
 def adjust_relationship(
     edges: list[RelationshipEdge],
     a: str,
@@ -488,16 +595,27 @@ def adjust_relationship(
     delta_trust: int,
     gossip: str | None = None,
 ) -> RelationshipEdge:
-    """Update or create the canonical undirected relationship edge between `a` and `b`."""
+    """Update or create the canonical relationship edge symmetrically between `a` and `b`."""
     if a == b:
         raise ValueError("Cannot create self-relationship edge")
     s, t = canonical_pair(a, b)
     for edge in edges:
         if edge.source_id == s and edge.target_id == t:
-            edge.affinity = max(-100, min(100, edge.affinity + delta_affinity))
-            edge.trust = max(0, min(100, edge.trust + delta_trust))
-            edge.label = relationship_label(edge.affinity)
-            edge.hostility_tier = hostility_tier_for_affinity(edge.affinity)  # type: ignore[assignment]
+            if edge.forward_affinity is not None or edge.reverse_affinity is not None:
+                fwd_a = edge.forward_affinity if edge.forward_affinity is not None else edge.affinity
+                rev_a = edge.reverse_affinity if edge.reverse_affinity is not None else edge.affinity
+                edge.forward_affinity = max(-100, min(100, fwd_a + delta_affinity))
+                edge.reverse_affinity = max(-100, min(100, rev_a + delta_affinity))
+            else:
+                edge.affinity = max(-100, min(100, edge.affinity + delta_affinity))
+            if edge.forward_trust is not None or edge.reverse_trust is not None:
+                fwd_t = edge.forward_trust if edge.forward_trust is not None else edge.trust
+                rev_t = edge.reverse_trust if edge.reverse_trust is not None else edge.trust
+                edge.forward_trust = max(0, min(100, fwd_t + delta_trust))
+                edge.reverse_trust = max(0, min(100, rev_t + delta_trust))
+            else:
+                edge.trust = max(0, min(100, edge.trust + delta_trust))
+            _sync_edge_summary(edge)
             edge.interactions += 1
             if gossip:
                 edge.last_gossip = gossip[:200]
@@ -589,16 +707,22 @@ def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
         if n.hunger > SLEEP_HUNGER_FLOOR:
             n.hunger = max(SLEEP_HUNGER_FLOOR, n.hunger - max(1, step // 4))
     elif villager.activity == ActivityType.EATING:
-        # v2.14 BUG-V213-06: Broke villagers carrying no food don't magically recover +70 free hunger during EATING!
+        # v2.14/v2.15: Tiered EATING recovery so wealth visibly affects nourishment (+14 full / +8 modest / +4 broke).
         has_food = any(
             villager.inventory.get(fid, 0) > 0
             for fid in ("hearth_stew", "river_trout", "rosemary_sourdough", "wild_berries")
         )
-        can_afford_meal = has_food or villager.gold >= 10 or (
+        own_eatery = (
             villager.id in ("nora-innkeeper", "clara-baker") and villager.current_zone == villager.work_zone
         )
-        n.hunger = clamp_need(n.hunger + step * (14 if can_afford_meal else 4))
-        n.energy = clamp_need(n.energy + step * (2 if can_afford_meal else 1))
+        if has_food or own_eatery or villager.gold >= 25:
+            h_rate, e_rate = 14, 2
+        elif villager.gold >= 12:
+            h_rate, e_rate = 8, 1
+        else:
+            h_rate, e_rate = 4, 1
+        n.hunger = clamp_need(n.hunger + step * h_rate)
+        n.energy = clamp_need(n.energy + step * e_rate)
     elif villager.activity == ActivityType.SOCIALIZING:
         n.social = clamp_need(n.social + step * 4)
         n.inspiration = clamp_need(n.inspiration + max(1, step))
@@ -664,6 +788,24 @@ def maybe_apply_need_detour(
             villager.schedule = updated
             villager.path = []
             villager.last_hunger_detour_minute = now_total
+            return True, mutation.reason
+
+    # v2.15 BUG-V214-01b: Emergency exhaustion (<= 12) overrides adapted blocks just like hunger <= 22.
+    if villager.needs.energy <= 12 and current_block.activity != ActivityType.SLEEPING:
+        mutation = ScheduleMutation(
+            startMinute=cur_min,
+            endMinute=min(1440, cur_min + 60),
+            zoneId=villager.home_zone,
+            activity=ActivityType.SLEEPING,
+            description=f"Taking an emergency restorative nap at {ZONE_BY_ID[villager.home_zone].name}",
+            reason="Critical exhaustion — resting immediately",
+        )
+        updated, applied = apply_same_day_schedule_mutation(
+            villager.schedule, mutation, cur_min, absorb_leading_sliver=True
+        )
+        if applied:
+            villager.schedule = updated
+            villager.path = []
             return True, mutation.reason
 
     if current_block.is_adapted:

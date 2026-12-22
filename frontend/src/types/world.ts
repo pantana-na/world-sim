@@ -63,6 +63,13 @@ export interface RelationshipEdge {
   affinity: number;
   trust: number;
   label: string;
+  hostilityTier?: 'NORMAL' | 'RIVAL' | 'HOSTILE';
+  forwardAffinity?: number | null;
+  reverseAffinity?: number | null;
+  forwardTrust?: number | null;
+  reverseTrust?: number | null;
+  forwardLabel?: string | null;
+  reverseLabel?: string | null;
   interactions: number;
   lastGossip?: string | null;
 }

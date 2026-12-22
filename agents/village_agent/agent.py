@@ -339,6 +339,14 @@ def parse_npc_conversation_outcome(raw: str) -> NpcConversationOutcome:
     data = _extract_json_dict(raw)
     if not data:
         return NpcConversationOutcome()
+    def _opt_clamp(raw_val: Any, lo: int, hi: int) -> int | None:
+        if raw_val is None or isinstance(raw_val, bool):
+            return None
+        try:
+            return max(lo, min(hi, int(round(float(raw_val)))))
+        except (TypeError, ValueError):
+            return None
+
     return NpcConversationOutcome(
         v1Mood=_sanitize_mood(data.get("v1Mood", data.get("v1_mood"))),
         v1ScheduleChange=_sanitize_mutation(data.get("v1ScheduleChange", data.get("v1_schedule_change"))),
@@ -346,6 +354,10 @@ def parse_npc_conversation_outcome(raw: str) -> NpcConversationOutcome:
         v2ScheduleChange=_sanitize_mutation(data.get("v2ScheduleChange", data.get("v2_schedule_change"))),
         affinityDelta=_clamp_int(data.get("affinityDelta", data.get("affinity_delta")), -15, 15, 0),
         trustDelta=_clamp_int(data.get("trustDelta", data.get("trust_delta")), -10, 10, 0),
+        v1ToV2AffinityDelta=_opt_clamp(data.get("v1ToV2AffinityDelta", data.get("v1_to_v2_affinity_delta")), -15, 15),
+        v2ToV1AffinityDelta=_opt_clamp(data.get("v2ToV1AffinityDelta", data.get("v2_to_v1_affinity_delta")), -15, 15),
+        v1ToV2TrustDelta=_opt_clamp(data.get("v1ToV2TrustDelta", data.get("v1_to_v2_trust_delta")), -10, 10),
+        v2ToV1TrustDelta=_opt_clamp(data.get("v2ToV1TrustDelta", data.get("v2_to_v1_trust_delta")), -10, 10),
         v1BeliefUpdate=_sanitize_belief_update(
             data.get("v1BeliefUpdate", data.get("v1_belief_update")), default_source="neighbor"
         ),
@@ -428,7 +440,7 @@ class ModelRuntimeConfig:
     thinking_level: str
     project_id: str
     max_output_tokens: int = DEFAULT_OUTPUT_TOKENS
-    timeout_sec: float = 8.0
+    timeout_sec: float = 12.0
     max_retries: int = 2
     max_llm_calls: int = 6
     max_concurrent_requests: int = 3
@@ -744,6 +756,7 @@ class VillageCognitiveClient:
         raw_response: str | None,
         started_mono: float,
         attempts: int,
+        queue_wait_ms: int = 0,
         actor_ids: list[str] | None = None,
         day: int | None = None,
         game_minute: int | None = None,
@@ -765,6 +778,7 @@ class VillageCognitiveClient:
                     "status": status,
                     "attempts": attempts,
                     "latencyMs": int(round((time.monotonic() - started_mono) * 1000)),
+                    "queueWaitMs": max(0, int(queue_wait_ms)),
                     "actorIds": list(actor_ids or []),
                     "day": day,
                     "gameMinute": game_minute,
@@ -791,7 +805,7 @@ class VillageCognitiveClient:
         timeout_override: float | None = None,
         max_output_tokens_override: int | None = None,
     ) -> str:
-        started_mono = time.monotonic()
+        enqueued_mono = time.monotonic()
         effective_cfg = (
             ModelRuntimeConfig(
                 model_id=self.config.model_id,
@@ -819,8 +833,9 @@ class VillageCognitiveClient:
                 system_prompt=system_prompt,
                 user_prompt=safe_prompt,
                 raw_response=None,
-                started_mono=started_mono,
+                started_mono=enqueued_mono,
                 attempts=0,
+                queue_wait_ms=0,
                 actor_ids=actor_ids,
                 day=day,
                 game_minute=game_minute,
@@ -837,8 +852,12 @@ class VillageCognitiveClient:
         last_usage: dict[str, int | None] | None = None
         attempts_used = 0
         settled = False
+        api_started_mono = enqueued_mono
+        queue_wait_ms = 0
         try:
             async with self._semaphore:
+                api_started_mono = time.monotonic()
+                queue_wait_ms = int(round((api_started_mono - enqueued_mono) * 1000))
                 for attempt in range(self.config.max_retries + 1):
                     attempts_used = attempt + 1
                     try:
@@ -859,8 +878,9 @@ class VillageCognitiveClient:
                             system_prompt=system_prompt,
                             user_prompt=safe_prompt,
                             raw_response=cleaned,
-                            started_mono=started_mono,
+                            started_mono=api_started_mono,
                             attempts=attempts_used,
+                            queue_wait_ms=queue_wait_ms,
                             actor_ids=actor_ids,
                             day=day,
                             game_minute=game_minute,
@@ -877,8 +897,9 @@ class VillageCognitiveClient:
                             system_prompt=system_prompt,
                             user_prompt=safe_prompt,
                             raw_response=None,
-                            started_mono=started_mono,
+                            started_mono=api_started_mono,
                             attempts=attempts_used,
+                            queue_wait_ms=queue_wait_ms,
                             actor_ids=actor_ids,
                             day=day,
                             game_minute=game_minute,
@@ -897,8 +918,9 @@ class VillageCognitiveClient:
                             system_prompt=system_prompt,
                             user_prompt=safe_prompt,
                             raw_response=None,
-                            started_mono=started_mono,
+                            started_mono=api_started_mono,
                             attempts=attempts_used,
+                            queue_wait_ms=queue_wait_ms,
                             actor_ids=actor_ids,
                             day=day,
                             game_minute=game_minute,
@@ -920,8 +942,9 @@ class VillageCognitiveClient:
                 system_prompt=system_prompt,
                 user_prompt=safe_prompt,
                 raw_response=None,
-                started_mono=started_mono,
+                started_mono=api_started_mono,
                 attempts=attempts_used,
+                queue_wait_ms=queue_wait_ms,
                 actor_ids=actor_ids,
                 day=day,
                 game_minute=game_minute,
@@ -1070,7 +1093,9 @@ class VillageCognitiveClient:
             f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
             f"Intent: {CanonicalIntent.REFLECT_AND_SUMMARIZE.value}\n"
             "Given a short conversation between two villagers, evaluate mood shifts, relationship deltas (USE negative affinityDelta "
-            "-4..-12 and negative trustDelta -3..-8 whenever villagers clash over opposing conflict sides, steep prices, or rumors!), "
+            "-4..-12 and negative trustDelta -3..-8 whenever villagers clash over opposing conflict sides, steep prices, or rumors; "
+            "when the exchange is one-sided—e.g. one side slights, snubs, or refuses the other—set distinct v1ToV2AffinityDelta and "
+            "v2ToV1AffinityDelta and matching trust deltas!), "
             "conflict tensionDelta (-20..+20), optional emergent goal updates, "
             "optional stanceShift (when a villager is persuaded, betrayed, or shifts loyalty on a conflict), "
             "optional proposedConflict (when a concrete new dispute erupts over pricing, wealth gaps, or false rumors), "
@@ -1079,6 +1104,8 @@ class VillageCognitiveClient:
             '{"v1Mood": "<mood or null>", "v1ScheduleChange": null | {...}, '
             '"v2Mood": "<mood or null>", "v2ScheduleChange": null | {...}, '
             '"affinityDelta": <int -15..15>, "trustDelta": <int -10..10>, '
+            '"v1ToV2AffinityDelta": <optional int -15..15 or null>, "v2ToV1AffinityDelta": <optional int -15..15 or null>, '
+            '"v1ToV2TrustDelta": <optional int -10..10 or null>, "v2ToV1TrustDelta": <optional int -10..10 or null>, '
             '"conflictId": "<active conflictId or null>", "tensionDelta": <int -20..20>, '
             '"v1GoalUpdate": null | {...}, "v2GoalUpdate": null | {...}, '
             '"v1StanceShift": null | {...}, "v2StanceShift": null | {...}, '
@@ -1149,7 +1176,7 @@ class VillageCognitiveClient:
                 actor_ids=list(villagers.keys()),
                 day=1,
                 game_minute=360,
-                timeout_override=18.0,
+                timeout_override=24.0,
                 max_output_tokens_override=2560,
             )
             return _extract_json_dict(raw)

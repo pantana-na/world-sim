@@ -360,18 +360,23 @@ class FirestoreAuditStore:
         return self._client.collection(self._collection_name).document(run_id)
 
     def upsert_run(self, run: AuditRunRecord) -> None:
+        is_resumed = bool(run.metadata.get("resumed"))
         doc: dict[str, Any] = {
             "runId": run.run_id,
             "worldId": run.world_id,
             "revision": run.revision,
             "writerId": run.writer_id,
             "env": run.env,
-            "startedAt": run.started_at,
-            "previousRunId": run.previous_run_id,
             "lastEventAt": run.started_at,
-            "initialConflicts": run.initial_conflicts,
             "metadata": run.metadata,
         }
+        if is_resumed:
+            # v2.15 BUG-V214-04: Preserve original startedAt / initialConflicts / previousRunId across container restarts.
+            doc["resumedAt"] = run.started_at
+        else:
+            doc["startedAt"] = run.started_at
+            doc["previousRunId"] = run.previous_run_id
+            doc["initialConflicts"] = run.initial_conflicts
         if run.expire_at is not None:
             doc["expireAt"] = run.expire_at
         self._run_doc(run.run_id).set(doc, merge=True, timeout=AUDIT_FIRESTORE_TIMEOUT_SEC)
@@ -1125,6 +1130,7 @@ class DetailedAuditLogger:
             "status": record.get("status", "ok"),
             "attempts": record.get("attempts", 1),
             "latencyMs": record.get("latencyMs"),
+            "queueWaitMs": record.get("queueWaitMs", 0),
             "error": record.get("error"),
             "tokenUsage": record.get("tokenUsage"),
             "systemPromptChars": sys_len,

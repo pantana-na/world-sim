@@ -9,10 +9,13 @@ from typing import Any, Literal
 
 from world_sim.living_world import (
     ITEM_BY_ID,
+    adjust_directed_relationship,
     adjust_relationship,
     canonical_pair,
     clamp_need,
     friendly_entity_name,
+    get_directed_affinity,
+    lookup_directed_affinity,
 )
 from world_sim.models import (
     ActivityType,
@@ -717,11 +720,18 @@ def compute_emotion_objective_behavior_detour(
                     return True, mut.reason
 
     # 2. Frustrated WEALTH / SUPPLY objective -> go work or visit producer zone!
+    # v2.15 BUG-V214-01b: Skip extra hustle when tired, hungry, or already flush (>= 160g) so villagers don't burn out.
     frustrated_wealth = next(
         (w for w in villager.wants if w.category == "WEALTH" and w.status == "FRUSTRATED"),
         None,
     )
-    if frustrated_wealth is not None and villager.activity in (ActivityType.IDLE, ActivityType.SOCIALIZING):
+    if (
+        frustrated_wealth is not None
+        and villager.activity in (ActivityType.IDLE, ActivityType.SOCIALIZING)
+        and villager.needs.energy >= 35
+        and villager.needs.hunger >= 35
+        and villager.gold < 160
+    ):
         target_zone = villager.work_zone if villager.current_zone != villager.work_zone else ZoneId.TOWN_SQUARE
         mut = ScheduleMutation(
             startMinute=cur_min,
@@ -798,8 +808,9 @@ def evaluate_trade_relationship_policy(
     relationships: list[RelationshipEdge],
     is_player_trade: bool = False,
 ) -> tuple[bool, int, str | None]:
-    """Return (allowed, adjusted_unit_price, policy_reason) linking conflicts & relationships to market trades."""
-    aff = _affinity_between(relationships, buyer_id, seller_id)
+    """Return (allowed, adjusted_unit_price, policy_reason) linking conflicts & directed relationships to market trades."""
+    # v2.15: Check seller -> buyer directed affinity so unilateral embargoes/boycotts work!
+    aff = lookup_directed_affinity(relationships, seller_id, buyer_id)
 
     # 1. Hostile breakdown (<= -35): Full shop lockout/embargo for BOTH NPCs and Player!
     if aff <= HOSTILE_AFFINITY_THRESHOLD:
@@ -966,43 +977,58 @@ def sync_conflict_crisis_and_consequences(
             conseqs.append(f"🧭 Rowan stance: {c.player_side.replace('_', ' ').title()}")
         c.active_consequences = conseqs[:8]
 
-    # Check for Hostile (<= -35) relationships -> surface embargoes & villager-authored public warning bulletin!
+    # Check for Hostile (<= -35) directed relationships -> surface embargoes & villager-authored public warning bulletin!
     hostile_posted_today = any(
         p.day == day and p.post_id.startswith("post-hostile-") for p in bulletin_board
     )
     for edge in relationships:
-        if edge.affinity <= HOSTILE_AFFINITY_THRESHOLD:
+        fwd_aff = get_directed_affinity(edge, edge.source_id, edge.target_id)
+        rev_aff = get_directed_affinity(edge, edge.target_id, edge.source_id)
+        fwd_hostile = fwd_aff <= HOSTILE_AFFINITY_THRESHOLD
+        rev_hostile = rev_aff <= HOSTILE_AFFINITY_THRESHOLD
+        if fwd_hostile or rev_hostile:
             s_name = friendly_entity_name(edge.source_id)
             t_name = friendly_entity_name(edge.target_id)
-            market_mods.append(f"🚫 Hostile Embargo: {s_name} ↔ {t_name} ({edge.affinity})")
-            if edge.source_id in villagers and edge.target_id != "player" and not hostile_posted_today:
-                # v2.14 BUG-V213-07: Deduplicate by target_id across a 3-day window so the board isn't spammed!
-                post_id = f"post-hostile-{edge.source_id[:6]}-{edge.target_id[:6]}-w{day // 4}"
-                target_recently_warned = any(
-                    p.post_id.startswith("post-hostile-")
-                    and (day - p.day) < 3
-                    and f"Against {t_name}" in p.title
-                    for p in bulletin_board
-                )
-                if not target_recently_warned and not any(p.post_id == post_id for p in bulletin_board):
-                    hostile_posted_today = True
-                    bulletin_board.append(
-                        BulletinPost(
-                            postId=post_id,
-                            author=f"{s_name} ({villagers[edge.source_id].role})",
-                            title=f"Public Warning: Embargo Against {t_name}",
-                            body=(
-                                f"Due to bitter disputes (affinity {edge.affinity}), I am halting all trade with {t_name} "
-                                "until the Village Council restores fair terms."
-                            ),
-                            zoneId=ZoneId.TOWN_SQUARE,
-                            day=day,
-                            gameMinute=game_minute,
-                            readBy=[edge.source_id],
-                        )
+            if fwd_hostile and rev_hostile:
+                market_mods.append(f"🚫 Hostile Embargo: {s_name} ↔ {t_name} ({edge.affinity})")
+                hostile_dirs: list[tuple[str, str, int]] = [(edge.source_id, edge.target_id, fwd_aff)]
+            elif fwd_hostile:
+                market_mods.append(f"🚫 Unilateral Embargo: {s_name} → {t_name} ({fwd_aff})")
+                hostile_dirs = [(edge.source_id, edge.target_id, fwd_aff)]
+            else:
+                market_mods.append(f"🚫 Unilateral Embargo: {t_name} → {s_name} ({rev_aff})")
+                hostile_dirs = [(edge.target_id, edge.source_id, rev_aff)]
+            for author_id, target_id, dir_aff in hostile_dirs:
+                if author_id in villagers and target_id != "player" and not hostile_posted_today:
+                    a_name = friendly_entity_name(author_id)
+                    tgt_name = friendly_entity_name(target_id)
+                    # v2.14 BUG-V213-07: Deduplicate by target_id across a 3-day window so the board isn't spammed!
+                    post_id = f"post-hostile-{author_id[:6]}-{target_id[:6]}-w{day // 4}"
+                    target_recently_warned = any(
+                        p.post_id.startswith("post-hostile-")
+                        and (day - p.day) < 3
+                        and f"Against {tgt_name}" in p.title
+                        for p in bulletin_board
                     )
-                    if len(bulletin_board) > 14:
-                        del bulletin_board[:-14]
+                    if not target_recently_warned and not any(p.post_id == post_id for p in bulletin_board):
+                        hostile_posted_today = True
+                        bulletin_board.append(
+                            BulletinPost(
+                                postId=post_id,
+                                author=f"{a_name} ({villagers[author_id].role})",
+                                title=f"Public Warning: Embargo Against {tgt_name}",
+                                body=(
+                                    f"Due to bitter disputes (affinity {dir_aff}), I am halting all trade with {tgt_name} "
+                                    "until the Village Council restores fair terms."
+                                ),
+                                zoneId=ZoneId.TOWN_SQUARE,
+                                day=day,
+                                gameMinute=game_minute,
+                                readBy=[author_id],
+                            )
+                        )
+                        if len(bulletin_board) > 14:
+                            del bulletin_board[:-14]
         elif edge.affinity <= RIVAL_AFFINITY_THRESHOLD and ("player" in (edge.source_id, edge.target_id)):
             other = edge.target_id if edge.source_id == "player" else edge.source_id
             market_mods.append(f"💸 +30% Rival Surcharge: {friendly_entity_name(other)} ({edge.affinity})")
@@ -1132,15 +1158,15 @@ def execute_conflict_lobbying_or_town_vote(
     for vid, v in villagers.items():
         in_a = vid in conflict.side_a_ids
         in_b = vid in conflict.side_b_ids
-        p_aff = _affinity_between(relationships, "player", vid)
+        p_aff = lookup_directed_affinity(relationships, vid, "player")
         if in_a:
-            opp_avg = sum(_affinity_between(relationships, vid, x) for x in conflict.side_b_ids) / max(1, len(conflict.side_b_ids))
+            opp_avg = sum(lookup_directed_affinity(relationships, vid, x) for x in conflict.side_b_ids) / max(1, len(conflict.side_b_ids))
             if conflict.tension <= 55 and opp_avg >= 55 and p_aff >= 30:
                 choice, reason = "compromise", "open to fair middle ground with neighbors"
             else:
                 choice, reason = "side_a", f"defending {conflict.side_a_label}"
         elif in_b:
-            opp_avg = sum(_affinity_between(relationships, vid, x) for x in conflict.side_a_ids) / max(1, len(conflict.side_a_ids))
+            opp_avg = sum(lookup_directed_affinity(relationships, vid, x) for x in conflict.side_a_ids) / max(1, len(conflict.side_a_ids))
             if conflict.tension <= 55 and opp_avg >= 55 and p_aff >= 30:
                 choice, reason = "compromise", "willing to settle amicably"
             else:
@@ -1161,8 +1187,8 @@ def execute_conflict_lobbying_or_town_vote(
                         ally_choice = "side_b"
                         ally_reason = f"standing with {pact.name} coalition allies"
                         break
-            avg_a = sum(_affinity_between(relationships, vid, x) for x in conflict.side_a_ids) / max(1, len(conflict.side_a_ids))
-            avg_b = sum(_affinity_between(relationships, vid, x) for x in conflict.side_b_ids) / max(1, len(conflict.side_b_ids))
+            avg_a = sum(lookup_directed_affinity(relationships, vid, x) for x in conflict.side_a_ids) / max(1, len(conflict.side_a_ids))
+            avg_b = sum(lookup_directed_affinity(relationships, vid, x) for x in conflict.side_b_ids) / max(1, len(conflict.side_b_ids))
             if ally_choice and ally_reason:
                 choice, reason = ally_choice, ally_reason
             elif avg_a - avg_b >= 15 and conflict.tension >= 60:
@@ -1480,10 +1506,10 @@ def run_village_steward_election(
         best_cid = candidates[0]
         best_score = -10**9
         for cid in candidates:
-            score = _affinity_between(relationships, vid, cid) + (villagers[cid].reputation // 3)
+            score = lookup_directed_affinity(relationships, vid, cid) + (villagers[cid].reputation // 3)
             if are_coalition_allies(alliances, vid, cid):
                 score += 25
-            if endorsed_candidate_id == cid and _affinity_between(relationships, "player", vid) >= 25:
+            if endorsed_candidate_id == cid and lookup_directed_affinity(relationships, vid, "player") >= 25:
                 score += 20
             if score > best_score:
                 best_score = score
@@ -1498,7 +1524,7 @@ def run_village_steward_election(
     )
     winner.reputation = clamp_need(winner.reputation + 8)
     winner.emotion_valence = min(100, winner.emotion_valence + 24)
-    if winner.needs.hunger > 20 and winner.needs.energy > 20:
+    if winner.needs.hunger > 20 and winner.needs.energy > 20 and winner.emotion_valence >= 10:
         winner.mood = "proud"
 
     term = StewardTerm(
@@ -1613,11 +1639,11 @@ def maybe_run_autonomous_town_vote(
                     lv.mood = "bitter" if lv.emotion_valence <= -40 else "frustrated"
             for wid in winners:
                 if lid != wid:
-                    adjust_relationship(
+                    adjust_directed_relationship(
                         relationships,
                         lid,
                         wid,
-                        delta_affinity=-5,
+                        delta_affinity=-6,
                         delta_trust=-3,
                         gossip=f"Resentful after losing council vote on {target.title[:50]}",
                     )

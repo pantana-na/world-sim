@@ -164,7 +164,7 @@ export interface TradeTransaction {
   quantity: number;
   unitPrice: number;
   totalGold: number;
-  kind: 'NPC_TRADE' | 'MEAL' | 'PLAYER_BUY' | 'PLAYER_SELL';
+  kind: 'NPC_TRADE' | 'MEAL' | 'PLAYER_BUY' | 'PLAYER_SELL' | 'WHOLESALE' | 'BARTER' | 'EXPORT';
   note?: string | null;
 }
 
@@ -173,6 +173,10 @@ export interface MarketState {
   tradeLedger: TradeTransaction[];
   totalVolumeGold: number;
   inflationIndex: number;
+  treasuryGold?: number;
+  totalExternalExportsGold?: number;
+  totalExternalSinksGold?: number;
+  totalMoneySupplyGold?: number;
   activeModifiers?: string[];
 }
 

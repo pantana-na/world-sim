@@ -513,6 +513,56 @@ def lookup_directed_affinity(
     return default
 
 
+def lookup_directed_trust(
+    edges: list[RelationshipEdge],
+    from_id: str,
+    to_id: str,
+    default: int = 30,
+) -> int:
+    """Look up `from_id`'s directed trust toward `to_id`, returning `default` if no edge exists."""
+    if from_id == to_id:
+        return default
+    s, t = canonical_pair(from_id, to_id)
+    for edge in edges:
+        if edge.source_id == s and edge.target_id == t:
+            return get_directed_trust(edge, from_id, to_id)
+    return default
+
+
+def relationship_archetype(affinity: int, trust: int) -> str:
+    """v2.16: 2D (affinity x trust) quadrant label distinguishing warmth from reliability."""
+    if affinity <= -35 and trust < 40:
+        return "Hostile"
+    if affinity <= -10 and trust >= 50:
+        return "Grudging Respect"
+    if affinity <= -10 and trust < 30:
+        return "Untrusted Rival"
+    if affinity <= -10:
+        return "Rival"
+    if affinity >= 25 and trust >= 50:
+        return "Trusted Friend"
+    if affinity >= 25 and trust < 50:
+        return "Wary Friend"
+    if trust < 25:
+        return "Distrusted"
+    if trust >= 60:
+        return "Reliable"
+    return relationship_label(affinity)
+
+
+def apply_valence_boost(villager: VillagerState, delta: int, *, floor: int | None = None) -> int:
+    """v2.16 BUG-V215-02: Apply an emotion valence boost while respecting severe hunger/exhaustion caps."""
+    val = villager.emotion_valence + int(delta)
+    if floor is not None:
+        val = max(val, int(floor))
+    if villager.needs.hunger <= 20:
+        val = min(val, -15)
+    if villager.needs.energy <= 20 and villager.activity != ActivityType.SLEEPING:
+        val = min(val, -12)
+    villager.emotion_valence = max(-100, min(100, val))
+    return villager.emotion_valence
+
+
 def _sync_edge_summary(edge: RelationshipEdge) -> None:
     """Recompute symmetric average fields & labels from directed scores when present."""
     if edge.forward_affinity is not None or edge.reverse_affinity is not None:

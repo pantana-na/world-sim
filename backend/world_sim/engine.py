@@ -40,6 +40,7 @@ from world_sim.living_world import (
     WEATHER_DESCRIPTIONS,
     adjust_directed_relationship,
     adjust_relationship,
+    apply_valence_boost,
     apply_weather_shelter,
     build_agent_affordances,
     build_chronicle_edition,
@@ -56,11 +57,13 @@ from world_sim.living_world import (
     get_directed_trust,
     hostility_tier_for_affinity,
     lookup_directed_affinity,
+    lookup_directed_trust,
     maybe_apply_need_detour,
     new_id,
     pick_freshness_hook,
     produce_villager_work_item,
     prune_stale_beliefs,
+    relationship_archetype,
     relationship_label,
     seed_villager_inventories,
     tick_villager_needs,
@@ -68,6 +71,7 @@ from world_sim.living_world import (
 )
 from world_sim.market_and_conflicts import (
     apply_conflict_tension_delta,
+    apply_daily_fiscal_policy_and_sinks,
     apply_daily_upkeep_and_shocks,
     apply_goal_update,
     apply_stance_shift,
@@ -400,6 +404,8 @@ class VillageSimulation:
                 my_trust = get_directed_trust(edge, villager.id, counterpart_id)
                 my_tier = hostility_tier_for_affinity(my_aff)
                 my_label = relationship_label(my_aff)
+                my_archetype = relationship_archetype(my_aff, my_trust)
+                arch_note = f" / {my_archetype}" if my_archetype != my_label else ""
                 tier_tag = (
                     " [HOSTILE — ACTIVE EMBARGO]"
                     if my_tier == "HOSTILE"
@@ -407,11 +413,11 @@ class VillageSimulation:
                 )
                 if abs(my_aff - their_aff) >= 12:
                     rel_parts = [
-                        f"{other_name}: {my_label}{tier_tag} "
+                        f"{other_name}: {my_label}{arch_note}{tier_tag} "
                         f"(Your view of {other_name}: {my_aff:+d} | {other_name}'s view of you: {their_aff:+d} (one-sided), trust={my_trust})"
                     ]
                 else:
-                    rel_parts = [f"{other_name}: {my_label}{tier_tag} (affinity={my_aff}, trust={my_trust})"]
+                    rel_parts = [f"{other_name}: {my_label}{arch_note}{tier_tag} (affinity={my_aff}, trust={my_trust})"]
             else:
                 rel_parts = [f"{other_name}: Acquaintance (affinity=15, trust=30)"]
             for c in self.conflicts:
@@ -592,15 +598,43 @@ class VillageSimulation:
         if update is None:
             return
         src = update.source or default_source
+        src_norm = "player" if src.lower() in ("player", "visitor", "rowan") else src
+        effective_confidence = update.confidence
+        # v2.16: Gate unverified rumors by listener -> speaker directed trust!
+        if (
+            not update.verified
+            and not update.debunked
+            and src_norm != villager.id
+            and (src_norm == "player" or src_norm in self.villagers)
+        ):
+            src_trust = lookup_directed_trust(self.relationships, villager.id, src_norm)
+            if src_trust < 25:
+                return
+            if src_trust < 40:
+                effective_confidence = min(effective_confidence, 0.35)
+        was_verified = any(
+            b.claim.lower() == update.claim.strip().lower() and b.verified for b in villager.beliefs
+        )
         belief, debunked_source = upsert_villager_belief(
             villager,
             claim=update.claim,
             source=src,
-            confidence=update.confidence,
+            confidence=effective_confidence,
             verified=update.verified,
             debunked=update.debunked,
             day=cur_day,
         )
+        if belief.verified and not was_verified and src_norm != villager.id and (src_norm == "player" or src_norm in self.villagers):
+            # Verified truth rewards source's credibility (directed)!
+            adjust_directed_relationship(
+                self.relationships,
+                villager.id,
+                src_norm,
+                delta_affinity=2,
+                delta_trust=4,
+                gossip=f"Verified truthful report: {belief.claim[:80]}",
+                count_interaction=False,
+            )
         status_tag = "Debunked" if belief.debunked else ("Verified" if belief.verified else "Rumor")
         gossip_entry = f"{status_tag}: {belief.claim[:90]}"
         if gossip_entry not in villager.known_gossip:
@@ -613,7 +647,8 @@ class VillageSimulation:
             elif target_id in self.villagers:
                 self.villagers[target_id].reputation = max(0, self.villagers[target_id].reputation - 8)
             if target_id == "player" or target_id in self.villagers:
-                adjust_relationship(
+                # v2.16 BUG-V215-04: Only the villager who discovered the lie loses trust/affinity toward the spreader!
+                adjust_directed_relationship(
                     self.relationships,
                     villager.id,
                     target_id,
@@ -1190,6 +1225,28 @@ class VillageSimulation:
             day=self.day,
             bulletin_board=self.bulletin_board,
         )
+        had_festival_prev = any(e.kind == "FESTIVAL" and e.day == prev_day for e in self.active_events)
+        fiscal = apply_daily_fiscal_policy_and_sinks(
+            market=self.market,
+            villagers=self.villagers,
+            day=self.day,
+            steward_policy_code=self.steward.policy_code if self.steward else None,
+            had_festival=had_festival_prev,
+            player_gold=self.player_avatar.gold,
+        )
+        if fiscal["levyCollected"] or fiscal["stipendsPaid"] or fiscal["externalSink"]:
+            self.audit.record_event(
+                category="trade",
+                event_type="daily_fiscal_settlement",
+                summary=(
+                    f"Day {self.day} fiscal: levy +{fiscal['levyCollected']}g, "
+                    f"stipends -{fiscal['stipendsPaid']}g, sink -{fiscal['externalSink']}g "
+                    f"(treasury={self.market.treasury_gold}g, M1={fiscal['moneySupply']}g)"
+                ),
+                payload={**fiscal, "treasuryGold": self.market.treasury_gold},
+                day=self.day,
+                game_minute=0,
+            )
         self.conflicts = archive_stale_emergent_conflicts(self.conflicts, self.day)
         apply_daily_reputation_equilibrium(self.villagers, self.relationships)
         decay_market_demand(self.market)
@@ -1207,6 +1264,7 @@ class VillageSimulation:
             self.active_events,
             conflicts=self.conflicts,
             steward_policy_code=self.steward.policy_code if self.steward else None,
+            player_gold=self.player_avatar.gold,
         )
         self._day_weather_counts = {self.weather.condition: 1}
         # v2.13: Prune day-keyed dicts & rolling lists so infinite runs stay bounded under Firestore 1 MiB.
@@ -1444,6 +1502,7 @@ class VillageSimulation:
                     self.active_events,
                     conflicts=self.conflicts,
                     steward_policy_code=self.steward.policy_code if self.steward else None,
+                    player_gold=self.player_avatar.gold,
                 )
             if civic_due:
                 sync_conflict_crisis_and_consequences(
@@ -1477,6 +1536,7 @@ class VillageSimulation:
                         self.active_events,
                         conflicts=self.conflicts,
                         steward_policy_code=self.steward.policy_code if self.steward else None,
+                        player_gold=self.player_avatar.gold,
                     )
                 spawned_em = maybe_spawn_emergent_world_conflict(
                     villagers=self.villagers,
@@ -1525,6 +1585,7 @@ class VillageSimulation:
                     bulletin_board=self.bulletin_board,
                     day=self.day,
                     game_minute=self.game_minute,
+                    market=self.market,
                 )
                 maybe_spawn_followup_guild_project(
                     projects=self.projects,
@@ -1548,6 +1609,8 @@ class VillageSimulation:
                     bulletin_board=self.bulletin_board,
                     day=self.day,
                     game_minute=self.game_minute,
+                    villagers=self.villagers,
+                    player_gold=self.player_avatar.gold,
                 )
                 season_day = ((self.day - 1) % 10) + 1
                 season_num = ((self.day - 1) // 10) + 1
@@ -1591,6 +1654,7 @@ class VillageSimulation:
                         bulletin_board=self.bulletin_board,
                         day=self.day,
                         game_minute=self.game_minute,
+                        market=self.market,
                     )
                 if season_day in (5, 10) and self.game_minute >= 1080:
                     maybe_award_seasonal_craft_champion(
@@ -2041,6 +2105,7 @@ class VillageSimulation:
             self.active_events,
             conflicts=self.conflicts,
             steward_policy_code=self.steward.policy_code if self.steward else None,
+            player_gold=self.player_avatar.gold,
         )
                             evaluate_villager_wants(v1_cur, self.conflicts, cur_day)
                             evaluate_villager_wants(v2_cur, self.conflicts, cur_day)
@@ -2152,9 +2217,10 @@ class VillageSimulation:
                                 if is_opp or (cur_edge is not None and cur_edge.affinity <= -10):
                                     pair_aff, pair_trust = -2, -1
                                 elif cur_edge is not None and cur_edge.affinity >= 35:
-                                    pair_aff, pair_trust = 3, 2
+                                    # v2.16: Hard-to-build trust — casual small talk builds warmth, not trust.
+                                    pair_aff, pair_trust = 3, 0
                                 else:
-                                    pair_aff, pair_trust = 1, 1
+                                    pair_aff, pair_trust = 1, 0
                             if f_aff < 0:
                                 # Real opposing-faction friction overrides default small-talk warmth
                                 pair_aff = min(pair_aff, 0) + f_aff if pair_aff > 0 else pair_aff + f_aff
@@ -2206,42 +2272,45 @@ class VillageSimulation:
                             apply_goal_update(self.villagers[v2_id], outcome.v2_goal_update, cur_day)
                             apply_stance_shift(self.conflicts, v2_id, outcome.v2_stance_shift)
 
-                    # v2.14: Bounded gossip spillover (<= 1/day per villager) — venting about a HOSTILE enemy to a close friend
+                    # v2.14/v2.16: Bounded gossip spillover (<= 1/day) — listener only absorbs venting if they TRUST venter (>= 40)!
                     if v1_id in self.villagers and v2_id in self.villagers:
-                        pair_edge = self._find_relationship_edge(v1_id, v2_id)
-                        if pair_edge is not None and pair_edge.affinity >= 45:
-                            for venter_id, listener_id in ((v1_id, v2_id), (v2_id, v1_id)):
-                                venter = self.villagers[venter_id]
-                                listener = self.villagers[listener_id]
-                                if not self._can_villager_act_locked(venter, "gossip_spillover"):
-                                    continue
-                                hostile_target: str | None = None
-                                for e in self.relationships:
-                                    if venter_id in (e.source_id, e.target_id):
-                                        cand = e.target_id if e.source_id == venter_id else e.source_id
-                                        if (
-                                            cand not in active_ids
-                                            and cand in self.villagers
-                                            and get_directed_affinity(e, venter_id, cand) <= -35
-                                            and lookup_directed_affinity(self.relationships, listener_id, cand) < 45
-                                        ):
-                                            hostile_target = cand
-                                            break
-                                if hostile_target:
-                                    h_name = self.villagers[hostile_target].name
-                                    # v2.15: Asymmetric gossip spillover — listener sours on target while target stays oblivious!
-                                    adjust_directed_relationship(
-                                        self.relationships,
-                                        listener_id,
-                                        hostile_target,
-                                        delta_affinity=-4,
-                                        delta_trust=-2,
-                                        gossip=f"Heard {venter.name} vent about ongoing feud with {h_name}",
-                                    )
-                                    self._record_villager_action_locked(venter, "gossip_spillover")
-                                    note = f"{venter.name} vented to {listener.name} about {h_name}."
-                                    listener.known_gossip = [*listener.known_gossip, note][-8:]
-                                    break
+                        for venter_id, listener_id in ((v1_id, v2_id), (v2_id, v1_id)):
+                            if (
+                                lookup_directed_affinity(self.relationships, listener_id, venter_id) < 35
+                                or lookup_directed_trust(self.relationships, listener_id, venter_id) < 40
+                            ):
+                                continue
+                            venter = self.villagers[venter_id]
+                            listener = self.villagers[listener_id]
+                            if not self._can_villager_act_locked(venter, "gossip_spillover"):
+                                continue
+                            hostile_target: str | None = None
+                            for e in self.relationships:
+                                if venter_id in (e.source_id, e.target_id):
+                                    cand = e.target_id if e.source_id == venter_id else e.source_id
+                                    if (
+                                        cand not in active_ids
+                                        and cand in self.villagers
+                                        and get_directed_affinity(e, venter_id, cand) <= -35
+                                        and lookup_directed_affinity(self.relationships, listener_id, cand) < 45
+                                    ):
+                                        hostile_target = cand
+                                        break
+                            if hostile_target:
+                                h_name = self.villagers[hostile_target].name
+                                # v2.15: Asymmetric gossip spillover — listener sours on target while target stays oblivious!
+                                adjust_directed_relationship(
+                                    self.relationships,
+                                    listener_id,
+                                    hostile_target,
+                                    delta_affinity=-4,
+                                    delta_trust=-2,
+                                    gossip=f"Heard {venter.name} vent about ongoing feud with {h_name}",
+                                )
+                                self._record_villager_action_locked(venter, "gossip_spillover")
+                                note = f"{venter.name} vented to {listener.name} about {h_name}."
+                                listener.known_gossip = [*listener.known_gossip, note][-8:]
+                                break
 
                 digest_text = format_conversation_memory(
                     zone_name=zone_name,
@@ -2604,7 +2673,7 @@ class VillageSimulation:
                 gossip=f"Received {item_spec.name} from Rowan!",
             )
             self.player_avatar.reputation = min(100, self.player_avatar.reputation + 2)
-            v.emotion_valence = min(100, v.emotion_valence + (14 if is_fav else 10))
+            apply_valence_boost(v, 14 if is_fav else 10)
             if v.needs.hunger > 18 and v.needs.energy > 18 and v.emotion_valence >= 10:
                 v.mood = "delighted" if is_fav else "grateful"
             v.needs.social = min(100, v.needs.social + 15)
@@ -2685,7 +2754,7 @@ class VillageSimulation:
                 target_v.inventory[quest.required_item_id] = (
                     target_v.inventory.get(quest.required_item_id, 0) + 1
                 )
-                target_v.emotion_valence = min(100, target_v.emotion_valence + 16)
+                apply_valence_boost(target_v, 16)
                 if target_v.needs.hunger > 18 and target_v.needs.energy > 18 and target_v.emotion_valence >= 10:
                     target_v.mood = "delighted"
                 target_v.speech_bubble = f"Thank you for completing '{quest.title}'!"[:200]
@@ -2998,7 +3067,7 @@ class VillageSimulation:
             recompute_market_prices(self.market, self.villagers, self.weather, self.active_events, self.conflicts)
             evaluate_villager_wants(seller, self.conflicts, self.day)
             adjust_relationship(
-                self.relationships, "player", seller.id, delta_affinity=4, delta_trust=3, gossip=tx.note
+                self.relationships, "player", seller.id, delta_affinity=4, delta_trust=1, gossip=tx.note
             )
             compute_holistic_emotion(
                 villager=seller, conflicts=self.conflicts, relationships=self.relationships, recent_event_valence=8
@@ -3074,7 +3143,7 @@ class VillageSimulation:
             recompute_market_prices(self.market, self.villagers, self.weather, self.active_events, self.conflicts)
             evaluate_villager_wants(buyer, self.conflicts, self.day)
             adjust_relationship(
-                self.relationships, "player", buyer.id, delta_affinity=4, delta_trust=3, gossip=tx.note
+                self.relationships, "player", buyer.id, delta_affinity=4, delta_trust=1, gossip=tx.note
             )
             compute_holistic_emotion(
                 villager=buyer, conflicts=self.conflicts, relationships=self.relationships, recent_event_valence=8
@@ -3180,6 +3249,7 @@ class VillageSimulation:
                 game_minute=self.game_minute,
                 item_id=item_id,
                 gold_amount=gold_amount,
+                market=self.market,
             )
             self.player_avatar.gold = new_gold
             self.player_avatar.reputation = min(100, self.player_avatar.reputation + 5)

@@ -457,7 +457,7 @@ class StateDiffTracker:
         self._loan_status: dict[str, str] = {}
         self._project_status: dict[str, tuple[str, int]] = {}
         self._conflict_state: dict[str, tuple[Any, ...]] = {}
-        self._rel_state: dict[str, tuple[int, int, str, str]] = {}
+        self._rel_state: dict[str, tuple[int, int, str, str, int | None, int | None, int | None, int | None]] = {}
         self._emotion_state: dict[str, tuple[str, int]] = {}
         self._weather_cond: str | None = None
         self._steward_key: tuple[str, int] | None = None
@@ -490,6 +490,10 @@ class StateDiffTracker:
                 r.trust,
                 r.label,
                 r.hostility_tier,
+                r.forward_affinity,
+                r.reverse_affinity,
+                r.forward_trust,
+                r.reverse_trust,
             )
         for v in snap.villagers:
             self._emotion_state[v.id] = (v.mood, v.emotion_valence)
@@ -569,10 +573,19 @@ class StateDiffTracker:
                 )
             self._conflict_state[c.conflict_id] = cur
 
-        # Relationships
+        # Relationships (v2.16 BUG-V215-04: include directed forward/reverse scores so balanced opposite shifts emit diffs)
         for r in snap.relationships:
             key = f"{r.source_id}::{r.target_id}"
-            cur_r = (r.affinity, r.trust, r.label, r.hostility_tier)
+            cur_r = (
+                r.affinity,
+                r.trust,
+                r.label,
+                r.hostility_tier,
+                r.forward_affinity,
+                r.reverse_affinity,
+                r.forward_trust,
+                r.reverse_trust,
+            )
             prev_r = self._rel_state.get(key)
             if prev_r is not None and prev_r != cur_r:
                 d_aff = r.affinity - prev_r[0]
@@ -592,6 +605,10 @@ class StateDiffTracker:
                                 "trust": prev_r[1],
                                 "label": prev_r[2],
                                 "hostilityTier": prev_r[3],
+                                "forwardAffinity": prev_r[4],
+                                "reverseAffinity": prev_r[5],
+                                "forwardTrust": prev_r[6],
+                                "reverseTrust": prev_r[7],
                             },
                             "current": r.model_dump(mode="json", by_alias=True),
                             "deltaAffinity": d_aff,
@@ -781,6 +798,10 @@ def build_compact_state_payload(snap: WorldSnapshot) -> dict[str, Any]:
         "market": {
             "totalVolumeGold": snap.market.total_volume_gold,
             "inflationIndex": snap.market.inflation_index,
+            "treasuryGold": snap.market.treasury_gold,
+            "totalExternalExportsGold": snap.market.total_external_exports_gold,
+            "totalExternalSinksGold": snap.market.total_external_sinks_gold,
+            "totalMoneySupplyGold": snap.market.total_money_supply_gold,
             "activeModifiers": list(snap.market.active_modifiers),
             "prices": {
                 k: {
@@ -1006,6 +1027,10 @@ class DetailedAuditLogger:
             "finalGameMinute": snap.game_minute,
             "totalVolumeGold": snap.market.total_volume_gold,
             "inflationIndex": snap.market.inflation_index,
+            "treasuryGold": snap.market.treasury_gold,
+            "totalExternalExportsGold": snap.market.total_external_exports_gold,
+            "totalExternalSinksGold": snap.market.total_external_sinks_gold,
+            "totalMoneySupplyGold": snap.market.total_money_supply_gold,
             "minWallet": wallets[0] if wallets else 0,
             "maxWallet": wallets[-1] if wallets else 0,
             "activeConflicts": len([c for c in snap.conflicts if c.status in ("ACTIVE", "ESCALATING")]),

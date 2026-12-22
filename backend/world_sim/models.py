@@ -220,19 +220,23 @@ class TradeTransaction(BaseModel):
     quantity: int = Field(ge=1, default=1)
     unit_price: int = Field(alias="unitPrice", ge=0)
     total_gold: int = Field(alias="totalGold", ge=0)
-    kind: Literal["NPC_TRADE", "MEAL", "PLAYER_BUY", "PLAYER_SELL", "WHOLESALE", "BARTER"] = "NPC_TRADE"
+    kind: Literal["NPC_TRADE", "MEAL", "PLAYER_BUY", "PLAYER_SELL", "WHOLESALE", "BARTER", "EXPORT"] = "NPC_TRADE"
     note: str | None = Field(default=None, max_length=180)
 
     model_config = ConfigDict(populate_by_name=True)
 
 
 class MarketState(BaseModel):
-    """Live village market quotes, rolling trade ledger, and macro indicators."""
+    """Live village market quotes, rolling trade ledger, and bounded semi-open macro indicators (v2.16)."""
 
     prices: dict[str, MarketPriceEntry] = Field(default_factory=dict)
     trade_ledger: list[TradeTransaction] = Field(alias="tradeLedger", default_factory=list, max_length=40)
     total_volume_gold: int = Field(alias="totalVolumeGold", ge=0, default=0)
     inflation_index: float = Field(alias="inflationIndex", ge=0.5, le=2.5, default=1.0)
+    treasury_gold: int = Field(alias="treasuryGold", ge=0, default=0)
+    total_external_exports_gold: int = Field(alias="totalExternalExportsGold", ge=0, default=0)
+    total_external_sinks_gold: int = Field(alias="totalExternalSinksGold", ge=0, default=0)
+    total_money_supply_gold: int = Field(alias="totalMoneySupplyGold", ge=0, default=1025)
     active_modifiers: list[str] = Field(alias="activeModifiers", default_factory=list, max_length=12)
 
     model_config = ConfigDict(populate_by_name=True)

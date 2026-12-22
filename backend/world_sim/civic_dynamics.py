@@ -11,11 +11,13 @@ from world_sim.living_world import (
     ITEM_BY_ID,
     adjust_directed_relationship,
     adjust_relationship,
+    apply_valence_boost,
     canonical_pair,
     clamp_need,
     friendly_entity_name,
     get_directed_affinity,
     lookup_directed_affinity,
+    lookup_directed_trust,
 )
 from world_sim.models import (
     ActivityType,
@@ -632,8 +634,9 @@ def compute_holistic_emotion(
         mood = "hungry"
     elif n.energy <= 20 and villager.activity != ActivityType.SLEEPING:
         mood = "exhausted"
-    elif near_hostile or (worst_conflict and worst_conflict.tension >= OPEN_CONFLICT_TENSION_THRESHOLD and valence <= -25):
+    elif (near_hostile and valence <= 5) or (worst_conflict and worst_conflict.tension >= OPEN_CONFLICT_TENSION_THRESHOLD and valence <= -25):
         mood = "angry" if valence <= -45 else "defiant"
+        valence = min(valence, -8)
     elif valence <= -45:
         mood = "bitter"
     elif valence <= -22:
@@ -809,8 +812,9 @@ def evaluate_trade_relationship_policy(
     is_player_trade: bool = False,
 ) -> tuple[bool, int, str | None]:
     """Return (allowed, adjusted_unit_price, policy_reason) linking conflicts & directed relationships to market trades."""
-    # v2.15: Check seller -> buyer directed affinity so unilateral embargoes/boycotts work!
+    # v2.15/v2.16: Check seller -> buyer directed affinity & trust (unilateral embargoes + Grudging Respect!).
     aff = lookup_directed_affinity(relationships, seller_id, buyer_id)
+    seller_trust = lookup_directed_trust(relationships, seller_id, buyer_id)
 
     # 1. Hostile breakdown (<= -35): Full shop lockout/embargo for BOTH NPCs and Player!
     if aff <= HOSTILE_AFFINITY_THRESHOLD:
@@ -833,12 +837,12 @@ def evaluate_trade_relationship_policy(
                     f"OPEN CONFLICT embargo ({c.title}): {friendly_entity_name(seller_id)} refuses to trade with opposing faction member {friendly_entity_name(buyer_id)}.",
                 )
 
-    # 3. NPC-to-NPC Rival Boycott (-10..-34)
-    if not is_player_trade and aff <= RIVAL_AFFINITY_THRESHOLD:
+    # 3. NPC-to-NPC Rival Boycott (-10..-34) — bypassed under "Grudging Respect" (trust >= 55)!
+    if not is_player_trade and aff <= RIVAL_AFFINITY_THRESHOLD and seller_trust < 55:
         return (
             False,
             base_unit_price,
-            f"Trade Boycott: {friendly_entity_name(seller_id)} refused to sell to Rival {friendly_entity_name(buyer_id)} (affinity {aff}).",
+            f"Trade Boycott: {friendly_entity_name(seller_id)} refused to sell to Rival {friendly_entity_name(buyer_id)} (affinity {aff}, trust {seller_trust}).",
         )
 
     # 4. Price adjustments: +30% Player Rival Grudge Surcharge / -15% Close-Friend Ally Discount + Policy Modifiers
@@ -1159,16 +1163,17 @@ def execute_conflict_lobbying_or_town_vote(
         in_a = vid in conflict.side_a_ids
         in_b = vid in conflict.side_b_ids
         p_aff = lookup_directed_affinity(relationships, vid, "player")
+        p_trust = lookup_directed_trust(relationships, vid, "player")
         if in_a:
             opp_avg = sum(lookup_directed_affinity(relationships, vid, x) for x in conflict.side_b_ids) / max(1, len(conflict.side_b_ids))
-            if conflict.tension <= 55 and opp_avg >= 55 and p_aff >= 30:
-                choice, reason = "compromise", "open to fair middle ground with neighbors"
+            if conflict.tension <= 55 and opp_avg >= 55 and p_aff >= 20 and p_trust >= 45:
+                choice, reason = "compromise", "open to fair middle ground with trusted mediator"
             else:
                 choice, reason = "side_a", f"defending {conflict.side_a_label}"
         elif in_b:
             opp_avg = sum(lookup_directed_affinity(relationships, vid, x) for x in conflict.side_a_ids) / max(1, len(conflict.side_a_ids))
-            if conflict.tension <= 55 and opp_avg >= 55 and p_aff >= 30:
-                choice, reason = "compromise", "willing to settle amicably"
+            if conflict.tension <= 55 and opp_avg >= 55 and p_aff >= 20 and p_trust >= 45:
+                choice, reason = "compromise", "willing to settle amicably with trusted mediator"
             else:
                 choice, reason = "side_b", f"defending {conflict.side_b_label}"
         else:
@@ -1509,7 +1514,7 @@ def run_village_steward_election(
             score = lookup_directed_affinity(relationships, vid, cid) + (villagers[cid].reputation // 3)
             if are_coalition_allies(alliances, vid, cid):
                 score += 25
-            if endorsed_candidate_id == cid and lookup_directed_affinity(relationships, vid, "player") >= 25:
+            if endorsed_candidate_id == cid and lookup_directed_trust(relationships, vid, "player") >= 40:
                 score += 20
             if score > best_score:
                 best_score = score
@@ -1523,7 +1528,7 @@ def run_village_steward_election(
         ("ARTISAN_APPRENTICE_GRANT", "Willowbrook Guild Grant", "+1 bonus craft XP on artisan sales"),
     )
     winner.reputation = clamp_need(winner.reputation + 8)
-    winner.emotion_valence = min(100, winner.emotion_valence + 24)
+    apply_valence_boost(winner, 24)
     if winner.needs.hunger > 20 and winner.needs.energy > 20 and winner.emotion_valence >= 10:
         winner.mood = "proud"
 

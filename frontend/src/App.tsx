@@ -2039,9 +2039,13 @@ export function App() {
                 <>
                   <div className="row-between">
                     <h3>Live Village Market</h3>
-                    <span className="muted">
+                    <span
+                      className="muted"
+                      title={`Exports: +${market?.totalExternalExportsGold ?? 0}g | Sinks: -${market?.totalExternalSinksGold ?? 0}g`}
+                    >
                       Vol: {market?.totalVolumeGold ?? 0}g • Idx:{' '}
-                      {(market?.inflationIndex ?? 1).toFixed(2)}×
+                      {(market?.inflationIndex ?? 1).toFixed(2)}× • Treasury:{' '}
+                      {market?.treasuryGold ?? 0}g • M1: {market?.totalMoneySupplyGold ?? 1025}g
                     </span>
                   </div>
                   <div className="market-grid">

@@ -1003,6 +1003,8 @@ class VillageCognitiveClient:
             "push back if someone backs the opposing side of an active conflict, or cooperate/compromise when offered a fair deal. "
             "If Rowan (your neighbor/traveler) shares an unverified rumor or suspicious claim, react with realistic skepticism based on trust "
             "and lower trustDelta/affinityDelta if rude, deceitful, or opposing your core interests. "
+            "Distinguish affinity (warmth/liking) from trust (reliability/credibility): keep trustDelta modest (0..+2) for casual chat, "
+            "reserve +4..+8 for kept promises/verified facts/real favors, and -4..-10 for lies or betrayals. "
             "Respond ONLY as a JSON object with keys: "
             '{"reply": "<1-2 natural spoken sentences>", "mood": "<1-2 word mood or null>", '
             '"affinityDelta": <int -15..15>, "trustDelta": <int -10..10>, '
@@ -1095,7 +1097,10 @@ class VillageCognitiveClient:
             "Given a short conversation between two villagers, evaluate mood shifts, relationship deltas (USE negative affinityDelta "
             "-4..-12 and negative trustDelta -3..-8 whenever villagers clash over opposing conflict sides, steep prices, or rumors; "
             "when the exchange is one-sided—e.g. one side slights, snubs, or refuses the other—set distinct v1ToV2AffinityDelta and "
-            "v2ToV1AffinityDelta and matching trust deltas!), "
+            "v2ToV1AffinityDelta and matching trust deltas! Distinguish affinity (liking) from trust (reliability/credibility): "
+            "keep trustDelta modest (0..+2) for casual chat; reserve +4..+8 for kept promises/verified facts/favors and -4..-10 for "
+            "lies, defaults, or betrayals; a neighbor can have Grudging Respect (negative affinity, high trust) or be a Wary Friend "
+            "(positive affinity, low trust)), "
             "conflict tensionDelta (-20..+20), optional emergent goal updates, "
             "optional stanceShift (when a villager is persuaded, betrayed, or shifts loyalty on a conflict), "
             "optional proposedConflict (when a concrete new dispute erupts over pricing, wealth gaps, or false rumors), "
@@ -1281,6 +1286,8 @@ class VillageCognitiveClient:
             "favors or casual warmth; if RIVAL or opposing on an active conflict, press your grievance or haggle sharply; "
             "if financially struggling while talking to a much wealthier neighbor, let that pressure color your words; "
             "if valence is deeply negative (<= -30), sound irritable or weary even with friends; if allied and calm, cooperate. "
+            "Respect 2D archetypes: if 'Grudging Respect' (low affinity, high trust), stay cool but acknowledge their reliability; "
+            "if 'Wary Friend' (high affinity, low trust), stay chatty yet skeptical of promises, rumors, or lending coin. "
             "Never claim it is sunny during rain/thunderstorm. Keep each line fresh and avoid repeating recent phrases."
         )
         group_line = (

@@ -12,10 +12,11 @@ from world_sim.living_world import (
     VILLAGER_SIGNATURE_ITEM,
     adjust_directed_relationship,
     adjust_relationship,
-    canonical_pair,
+    apply_valence_boost,
     clamp_need,
     friendly_entity_name,
     lookup_directed_affinity,
+    lookup_directed_trust,
 )
 from world_sim.models import (
     AlliancePact,
@@ -361,6 +362,42 @@ def seed_villager_economy_and_wants(villagers: dict[str, VillagerState], day: in
             v.wants = [w.model_copy(deep=True) for w in core_wants[vid]]
 
 
+INITIAL_WORLD_GOLD = 1025
+GOLD_SUPPLY_SOFT_FLOOR = 800
+GOLD_SUPPLY_SOFT_CAP = 2200
+_CARAVAN_EXPORT_ITEMS: tuple[str, ...] = (
+    "iron_hinges",
+    "linen_cloaks",
+    "glazed_lanterns",
+    "oak_planks",
+    "starlight_almanac",
+    "chamomile_tea",
+    "river_trout",
+)
+
+
+def compute_total_money_supply(
+    villagers: dict[str, VillagerState],
+    player_gold: int,
+    market: MarketState,
+) -> int:
+    """Return total M1 gold: all villager wallets + Rowan + Village Treasury."""
+    return sum(v.gold for v in villagers.values()) + max(0, int(player_gold)) + market.treasury_gold
+
+
+def verify_gold_ledger_invariant(
+    villagers: dict[str, VillagerState],
+    player_gold: int,
+    market: MarketState,
+    *,
+    initial_gold: int = INITIAL_WORLD_GOLD,
+) -> tuple[bool, int, int]:
+    """Return (matches, actual_m1, expected_m1) checking exact semi-open gold conservation."""
+    actual = compute_total_money_supply(villagers, player_gold, market)
+    expected = initial_gold + market.total_external_exports_gold - market.total_external_sinks_gold
+    return actual == expected, actual, expected
+
+
 def create_initial_market(villagers: dict[str, VillagerState]) -> MarketState:
     prices: dict[str, MarketPriceEntry] = {}
     for spec in ITEM_CATALOG:
@@ -376,7 +413,16 @@ def create_initial_market(villagers: dict[str, VillagerState]) -> MarketState:
             recentDemand=0,
             trend="STABLE",
         )
-    return MarketState(prices=prices, tradeLedger=[], totalVolumeGold=0, inflationIndex=1.0)
+    return MarketState(
+        prices=prices,
+        tradeLedger=[],
+        totalVolumeGold=0,
+        inflationIndex=1.0,
+        treasuryGold=0,
+        totalExternalExportsGold=0,
+        totalExternalSinksGold=0,
+        totalMoneySupplyGold=INITIAL_WORLD_GOLD,
+    )
 
 
 def recompute_market_prices(
@@ -386,6 +432,7 @@ def recompute_market_prices(
     active_events: list[WorldEvent],
     conflicts: list[VillageConflict] | None = None,
     steward_policy_code: str | None = None,
+    player_gold: int = 100,
 ) -> None:
     """Deterministically recompute dynamic supply-and-demand quotes clamped to [minPrice, maxPrice]."""
     has_active_festival = any(e.active and e.kind in ("FESTIVAL", "MERCHANT") for e in active_events)
@@ -393,6 +440,10 @@ def recompute_market_prices(
     open_conflicts = [
         c for c in (conflicts or []) if c.status == "ESCALATING" and c.tension >= 90
     ]
+    # v2.16: Gentle monetary coupling (1.00x at 1,025g baseline, 0.85x..1.30x across bounded M1 band).
+    m1 = compute_total_money_supply(villagers, player_gold, market)
+    market.total_money_supply_gold = m1
+    monetary_mult = max(0.85, min(1.30, 1.0 + ((m1 - INITIAL_WORLD_GOLD) / float(INITIAL_WORLD_GOLD)) * 0.20))
 
     ratios: list[float] = []
     for spec in ITEM_CATALOG:
@@ -444,6 +495,7 @@ def recompute_market_prices(
         if steward_policy_code == "FAIR_TRADE_REBATE":
             mult *= 0.95
 
+        mult *= monetary_mult
         raw_price = int(round(entry.base_price * mult))
         new_price = max(entry.min_price, min(entry.max_price, raw_price))
         entry.current_price = new_price
@@ -1061,8 +1113,20 @@ def create_initial_conflicts() -> list[VillageConflict]:
 
 
 def apply_conflict_tension_delta(conflict: VillageConflict, *, delta: int, day: int, note: str | None = None) -> None:
-    """Update conflict tension (0..100) and transition lifecycle state deterministically."""
+    """Update conflict tension (0..100) and transition lifecycle state deterministically with v2.16 truce hysteresis."""
     clamped_delta = max(-20, min(20, int(delta)))
+    prev_status = conflict.status
+    # v2.16 BUG-V215-03: Resolved/compromised conflicts ignore minor drift unless a major flare-up (delta >= 12) hits.
+    if prev_status == "RESOLVED" and clamped_delta < 12:
+        return
+    if (
+        prev_status == "COMPROMISED"
+        and clamped_delta > 0
+        and clamped_delta < 12
+        and conflict.resolved_day is not None
+        and (day - conflict.resolved_day) < 1
+    ):
+        return
     conflict.tension = max(0, min(100, conflict.tension + clamped_delta))
     if note:
         conflict.resolution_note = note[:200]
@@ -1071,7 +1135,7 @@ def apply_conflict_tension_delta(conflict: VillageConflict, *, delta: int, day: 
         conflict.crisis_level = "NORMAL"
         conflict.is_open_conflict = False
         conflict.resolved_day = day
-    elif conflict.tension <= 30:
+    elif conflict.tension <= 30 or (prev_status == "COMPROMISED" and conflict.tension < 45):
         conflict.status = "COMPROMISED"
         conflict.crisis_level = "NORMAL"
         conflict.is_open_conflict = False
@@ -1540,18 +1604,14 @@ def run_eatery_wholesale_orders(
             if sup is None or not sig or sup.inventory.get(sig, 0) < 2:
                 continue
             eligible.append(sup)
-        # v2.14 Req 8: Rank by storm-rush urgency, relationship/affinity, price, stock & mastery (NOT s.gold charity!)
-        def _sup_affinity(sid: str, bid: str = buyer.id) -> int:
-            s, t = canonical_pair(bid, sid)
-            for e in relationships:
-                if e.source_id == s and e.target_id == t:
-                    return e.affinity
-            return 15
+        # v2.14/v2.16: Rank by storm-rush urgency, directed (affinity + trust), stock, price & mastery!
+        def _sup_rel_score(sid: str, bid: str = buyer.id) -> int:
+            return lookup_directed_affinity(relationships, bid, sid) + lookup_directed_trust(relationships, bid, sid)
 
         eligible.sort(
             key=lambda s: (
                 0 if (is_storm and VILLAGER_SIGNATURE_ITEM.get(s.id, "") in _STORM_RUSH_ITEMS) else 1,
-                -_sup_affinity(s.id),
+                -_sup_rel_score(s.id),
                 -s.inventory.get(VILLAGER_SIGNATURE_ITEM.get(s.id, ""), 0),
                 market.prices[VILLAGER_SIGNATURE_ITEM[s.id]].current_price
                 if VILLAGER_SIGNATURE_ITEM.get(s.id, "") in market.prices
@@ -1719,7 +1779,7 @@ def maybe_spawn_reconciliation_quest_and_thaw(
                     edge.source_id,
                     edge.target_id,
                     delta_affinity=8,
-                    delta_trust=5,
+                    delta_trust=2,
                     gossip="Shared festival fellowship softened old grudges",
                 )
                 thawed += 1
@@ -1788,12 +1848,17 @@ def maybe_award_seasonal_craft_champion(
         key=lambda v: (sales_by_seller.get(v.id, 0) * 12 + v.reputation + v.gold // 10, v.id),
     )
     winner.reputation = clamp_need(winner.reputation + 15)
-    winner.emotion_valence = min(100, max(winner.emotion_valence + 25, 45))
+    apply_valence_boost(winner, 25, floor=45)
     if winner.needs.hunger > 18 and winner.needs.energy > 18 and winner.emotion_valence >= 10:
         winner.mood = "proud"
+    prize_note = ""
+    if market.treasury_gold >= 10:
+        market.treasury_gold -= 10
+        winner.gold += 10
+        prize_note = " (awarded 10g from Village Treasury)"
     summary = (
         f"Seasonal Craft Fair Champion (Day {day}): {winner.name} ({winner.role}) "
-        f"honored for outstanding craft & trade (reputation {winner.reputation}/100)!"
+        f"honored for outstanding craft & trade (reputation {winner.reputation}/100){prize_note}!"
     )
     bulletin_board.append(
         BulletinPost(
@@ -1972,6 +2037,7 @@ def contribute_to_project(
     game_minute: int,
     item_id: str | None = None,
     gold_amount: int = 0,
+    market: MarketState | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Apply a material or wage contribution to a CooperativeProject with strict gold conservation."""
     if project.status == "COMPLETED":
@@ -2065,9 +2131,17 @@ def contribute_to_project(
             del bulletin_board[:-14]
         for v in villagers.values():
             v.reputation = clamp_need(v.reputation + 4)
-            v.emotion_valence = min(100, v.emotion_valence + 8)
+            apply_valence_boost(v, 8)
             if v.needs.hunger > 20 and v.needs.energy > 20 and v.emotion_valence >= 10 and v.name in project.contributors:
                 v.mood = "proud"
+        if market is not None and market.treasury_gold >= 4:
+            contrib_vs = [v for v in villagers.values() if v.name in project.contributors]
+            contrib_vs.sort(key=lambda x: (x.gold, x.id))
+            for cv in contrib_vs[:3]:
+                if market.treasury_gold < 4:
+                    break
+                market.treasury_gold -= 4
+                cv.gold += 4
         # v2.11 BUG-V210-01: Scope grudge thaw (+4) to contributors so genuine rivalries endure realistically!
         contributor_ids = {v.id for v in villagers.values() if v.name in project.contributors}
         if "Rowan" in project.contributors:
@@ -2103,6 +2177,7 @@ def maybe_villager_contribute_to_project(
     bulletin_board: list[BulletinPost],
     day: int,
     game_minute: int,
+    market: MarketState | None = None,
 ) -> str | None:
     """Allow hopeful villagers with surplus materials or cash (>= 125g) to organically build village landmarks (paced 180m cooldown)."""
     if game_minute < 480 or game_minute > 1200:
@@ -2132,6 +2207,7 @@ def maybe_villager_contribute_to_project(
                     day=day,
                     game_minute=game_minute,
                     item_id=req_item,
+                    market=market,
                 )
                 v.gold = new_g
                 proj.last_npc_contrib_minute = now_total
@@ -2155,11 +2231,98 @@ def maybe_villager_contribute_to_project(
             day=day,
             game_minute=game_minute,
             gold_amount=15,
+            market=market,
         )
         donor.gold = new_g
         proj.last_npc_contrib_minute = now_total
         return str(info["summary"])
     return None
+
+
+def execute_caravan_exports(
+    *,
+    market: MarketState,
+    villagers: dict[str, VillagerState],
+    day: int,
+    game_minute: int,
+    player_gold: int = 100,
+) -> tuple[int, int, list[str]]:
+    """v2.16: Day 4 & Day 8 Traveling Caravan real external export faucet (strictly bounded by soft M1 cap).
+
+    Buys surplus signature/artisan goods (leaving >= 2 local units), minting external gold into
+    `totalExternalExportsGold`, depositing 10% stall duty into `treasuryGold`, and paying 90% to sellers.
+    Returns `(gross_exported_gold, treasury_duty_gold, notes)`.
+    """
+    m1 = compute_total_money_supply(villagers, player_gold, market)
+    if m1 >= GOLD_SUPPLY_SOFT_CAP:
+        return 0, 0, []
+    if m1 < 950:
+        budget = 75
+    elif m1 <= 1650:
+        budget = 60
+    elif m1 < 2000:
+        budget = 35
+    else:
+        budget = 15
+    budget = min(budget, GOLD_SUPPLY_SOFT_CAP - m1)
+
+    gross_total = 0
+    duty_total = 0
+    notes: list[str] = []
+    sellers = sorted(
+        villagers.values(),
+        key=lambda v: (-v.inventory.get(VILLAGER_SIGNATURE_ITEM.get(v.id, ""), 0), (day * 17 + len(v.id)) % 13, v.id),
+    )
+    for seller in sellers:
+        if budget <= 0:
+            break
+        sig = VILLAGER_SIGNATURE_ITEM.get(seller.id)
+        if not sig or sig not in _CARAVAN_EXPORT_ITEMS:
+            continue
+        qty_held = seller.inventory.get(sig, 0)
+        if qty_held < 3:
+            continue
+        entry = market.prices.get(sig)
+        unit_price = entry.current_price if entry else BASE_ITEM_PRICES.get(sig, 14)
+        if seller.craft_mastery_tier == "GRANDMASTER":
+            unit_price += 2
+        elif seller.craft_mastery_tier == "MASTER":
+            unit_price += 1
+        if unit_price > budget:
+            continue
+        max_sell = min(2, qty_held - 2, budget // unit_price)
+        if max_sell <= 0:
+            continue
+        gross = unit_price * max_sell
+        duty = max(1, gross // 10) if gross >= 10 else 0
+        net = gross - duty
+        seller.inventory[sig] -= max_sell
+        seller.gold += net
+        market.treasury_gold += duty
+        market.total_external_exports_gold += gross
+        market.total_volume_gold += gross
+        award_craft_xp(seller, max_sell)
+        tx = TradeTransaction(
+            txId=_new_id("tx-exp"),
+            day=day,
+            gameMinute=game_minute,
+            buyerId="traveling-caravan",
+            sellerId=seller.id,
+            itemId=sig,
+            quantity=max_sell,
+            unitPrice=unit_price,
+            totalGold=gross,
+            kind="EXPORT",
+            note=f"Caravan exported {max_sell}x {ITEM_BY_ID[sig].name} from {seller.name} ({net}g + {duty}g duty)",
+        )
+        market.trade_ledger = [*market.trade_ledger, tx][-40:]
+        gross_total += gross
+        duty_total += duty
+        budget -= gross
+        notes.append(f"{seller.name} exported {max_sell}× {ITEM_BY_ID[sig].name} for {gross}g ({duty}g duty)")
+
+    market.total_money_supply_gold = compute_total_money_supply(villagers, player_gold, market)
+    return gross_total, duty_total, notes
 
 
 def maybe_spawn_traveling_caravan(
@@ -2169,21 +2332,35 @@ def maybe_spawn_traveling_caravan(
     bulletin_board: list[BulletinPost],
     day: int,
     game_minute: int,
+    villagers: dict[str, VillagerState] | None = None,
+    player_gold: int = 100,
 ) -> WorldEvent | None:
-    """v2.11/v2.13: Spawn Traveling Merchant Caravan on Day 4 & Day 8 of every 10-day season."""
+    """v2.11/v2.13/v2.16: Spawn Traveling Merchant Caravan on Day 4 & Day 8 + settle bounded external exports."""
     season_day = ((day - 1) % 10) + 1
     if season_day not in (4, 8) or game_minute < 660 or game_minute > 960:
         return None
     caravan_id = f"evt-caravan-d{day}"
     if any(e.event_id == caravan_id for e in active_events):
         return None
+    export_note = ""
+    if villagers:
+        gross, duty, exp_notes = execute_caravan_exports(
+            market=market,
+            villagers=villagers,
+            day=day,
+            game_minute=game_minute,
+            player_gold=player_gold,
+        )
+        if gross > 0:
+            export_note = f" Purchased {gross}g in local exports ({duty}g stall duty to Treasury): {'; '.join(exp_notes[:3])}."
     evt = WorldEvent(
         eventId=caravan_id,
         title="🐪 Silk & Spice Traveling Merchant Caravan",
         description=(
             "Regional caravan traders set up colorful wagons in Town Square, eagerly bidding on "
             "Willowbrook's handmade lanterns, linen cloaks, iron hinges, and smoked trout!"
-        ),
+            + export_note
+        )[:240],
         kind="MERCHANT",
         zoneId=ZoneId.TOWN_SQUARE,
         day=day,
@@ -2202,7 +2379,10 @@ def maybe_spawn_traveling_caravan(
             postId=f"post-caravan-d{day}",
             author="Caravan Master Tariq's Guild",
             title=f"🐪 Day {day} Traveling Caravan Arrives!",
-            body="Out-of-town merchants are bidding briskly for Willowbrook lanterns, cloaks, planks & ironwork in Town Square!",
+            body=(
+                "Out-of-town merchants are bidding briskly for Willowbrook lanterns, cloaks, planks & ironwork in Town Square!"
+                + export_note
+            )[:320],
             zoneId=ZoneId.TOWN_SQUARE,
             day=day,
             gameMinute=game_minute,
@@ -2233,6 +2413,7 @@ def run_seasonal_harvest_fair(
     bulletin_board: list[BulletinPost],
     day: int,
     game_minute: int,
+    market: MarketState | None = None,
 ) -> HarvestFairResult:
     """v2.12 FEAT-V212-1: Crown Day 7 Harvest Fair Culinary & Artisan Champions with ribbons & morale boosts."""
     def _score(v: VillagerState) -> tuple[int, int, str]:
@@ -2243,11 +2424,20 @@ def run_seasonal_harvest_fair(
     cul_champ = max(culinary_pool, key=_score)
     art_champ = max(artisan_pool, key=_score)
 
+    prize_each = 0
+    if market is not None:
+        if market.treasury_gold >= 16:
+            prize_each = 8
+        elif market.treasury_gold >= 8:
+            prize_each = 4
     for champ in (cul_champ, art_champ):
         champ.reputation = clamp_need(champ.reputation + 6)
-        champ.emotion_valence = min(100, champ.emotion_valence + 18)
+        apply_valence_boost(champ, 18)
         if champ.needs.hunger > 20 and champ.needs.energy > 20 and champ.emotion_valence >= 10:
             champ.mood = "proud"
+        if prize_each > 0 and market is not None and market.treasury_gold >= prize_each:
+            market.treasury_gold -= prize_each
+            champ.gold += prize_each
 
     summary = (
         f"Day {day} Harvest Fair crowned {cul_champ.name} (Culinary Champion) & "
@@ -2350,10 +2540,10 @@ def maybe_celebrate_villager_birthday(
         best_giver.id,
         celebrant.id,
         delta_affinity=10,
-        delta_trust=6,
+        delta_trust=2,
         gossip=f"Gifted {ITEM_BY_ID[gift_item].name} for {celebrant.name}'s Celebration Day!",
     )
-    celebrant.emotion_valence = min(100, celebrant.emotion_valence + 14)
+    apply_valence_boost(celebrant, 14)
     if celebrant.needs.hunger > 20 and celebrant.needs.energy > 20 and celebrant.emotion_valence >= 10:
         celebrant.mood = "delighted"
     msg = f"{best_giver.name} gifted {ITEM_BY_ID[gift_item].name} to {celebrant.name} on their Celebration Day!"
@@ -2402,7 +2592,7 @@ def maybe_issue_or_repay_community_loan(
                 lender.id,
                 borrower.id,
                 delta_affinity=6,
-                delta_trust=8,
+                delta_trust=10 if loan.interest_gold == 0 else 8,
                 gossip=f"Repaid {repay_total}g community loan in full",
             )
             borrower.reputation = clamp_need(borrower.reputation + 4)
@@ -2455,12 +2645,9 @@ def maybe_issue_or_repay_community_loan(
         key=lambda x: -x.gold,
     )
     for lender in lenders:
-        aff = 15
-        for edge in relationships:
-            if {edge.source_id, edge.target_id} == {lender.id, borrower.id}:
-                aff = edge.affinity
-                break
-        if aff >= 20:
+        aff = lookup_directed_affinity(relationships, lender.id, borrower.id)
+        trust = lookup_directed_trust(relationships, lender.id, borrower.id)
+        if aff >= 20 and trust >= 40:
             amount = 20
             lender.gold -= amount
             borrower.gold += amount
@@ -2570,3 +2757,95 @@ def apply_daily_upkeep_and_shocks(
                 if len(bulletin_board) > 14:
                     del bulletin_board[:-14]
     return notes
+
+
+def apply_daily_fiscal_policy_and_sinks(
+    *,
+    market: MarketState,
+    villagers: dict[str, VillagerState],
+    day: int,
+    steward_policy_code: str | None = None,
+    had_festival: bool = False,
+    player_gold: int = 100,
+) -> dict[str, int]:
+    """v2.16: Daily progressive levy -> Village Treasury, Steward stipends, and bounded external import/road sinks.
+
+    Strictly preserves `sum(villagers) + player_gold + treasury == initial + exports - sinks` and anchors M1 in
+    roughly `[800g, 2200g]`. Returns summary dict `{levyCollected, stipendsPaid, externalSink, moneySupply}`.
+    """
+    _ = day
+    levy_collected = 0
+    stipends_paid = 0
+    for vid in sorted(villagers.keys()):
+        v = villagers[vid]
+        if v.gold >= 220:
+            tax = 4
+        elif v.gold >= 150:
+            tax = 2
+        else:
+            continue
+        v.gold -= tax
+        market.treasury_gold += tax
+        levy_collected += tax
+
+    if steward_policy_code == "FAIR_TRADE_REBATE" and market.treasury_gold >= 25:
+        needy = sorted((v for v in villagers.values() if v.gold < 35), key=lambda x: (x.gold, x.id))
+        if needy:
+            grant = 5
+            market.treasury_gold -= grant
+            needy[0].gold += grant
+            stipends_paid += grant
+    elif steward_policy_code == "ARTISAN_APPRENTICE_GRANT" and market.treasury_gold >= 20:
+        apprentices = sorted((v for v in villagers.values() if v.craft_xp < 15), key=lambda x: (x.craft_xp, x.gold, x.id))
+        if apprentices:
+            grant = 4
+            market.treasury_gold -= grant
+            apprentices[0].gold += grant
+            stipends_paid += grant
+    elif steward_policy_code == "HARVEST_FESTIVAL_SPIRIT" and had_festival and market.treasury_gold >= 20:
+        modest = sorted((v for v in villagers.values() if v.gold < 60), key=lambda x: (x.gold, x.id))
+        for mv in modest[:2]:
+            if market.treasury_gold < 3:
+                break
+            market.treasury_gold -= 3
+            mv.gold += 3
+            stipends_paid += 3
+
+    m1 = compute_total_money_supply(villagers, player_gold, market)
+    external_sink = 0
+    if m1 > 900:
+        if m1 <= 1150:
+            target_sink = 3
+        elif m1 <= 1500:
+            target_sink = 6
+        elif m1 <= 1850:
+            target_sink = 12
+        elif m1 <= 2100:
+            target_sink = 22
+        else:
+            target_sink = 35
+        target_sink = min(target_sink, max(0, m1 - GOLD_SUPPLY_SOFT_FLOOR))
+        from_treasury = min(market.treasury_gold, target_sink)
+        market.treasury_gold -= from_treasury
+        external_sink += from_treasury
+        shortfall = target_sink - from_treasury
+        if shortfall > 0 and m1 > 1400:
+            wealthy = sorted((v for v in villagers.values() if v.gold >= 180), key=lambda x: (-x.gold, x.id))
+            for wv in wealthy:
+                if shortfall <= 0:
+                    break
+                take = min(6, shortfall, wv.gold - 150)
+                if take > 0:
+                    wv.gold -= take
+                    external_sink += take
+                    shortfall -= take
+        market.total_external_sinks_gold += external_sink
+
+    new_m1 = compute_total_money_supply(villagers, player_gold, market)
+    market.total_money_supply_gold = new_m1
+    return {
+        "levyCollected": levy_collected,
+        "stipendsPaid": stipends_paid,
+        "externalSink": external_sink,
+        "moneySupply": new_m1,
+    }

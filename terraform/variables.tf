@@ -68,15 +68,68 @@ variable "require_live_model_armor" {
 }
 
 variable "min_instances" {
-  description = "Minimum Cloud Run instances (0 for nonprod scale-to-zero, >=1 for prod)."
+  description = "Minimum Cloud Run instances (1 for always-on background simulation)."
   type        = number
-  default     = 0
+  default     = 1
 }
 
 variable "max_instances" {
   description = "Maximum Cloud Run instances cap (1 for single-writer in-memory simulation consistency)."
   type        = number
   default     = 1
+}
+
+variable "request_timeout_seconds" {
+  description = "Per-HTTP/WebSocket request timeout in seconds (does not stop the background loop; 3600s max reduces WS reconnects)."
+  type        = number
+  default     = 3600
+
+  validation {
+    condition     = var.request_timeout_seconds >= 60 && var.request_timeout_seconds <= 3600
+    error_message = "request_timeout_seconds must be between 60 and 3600."
+  }
+}
+
+variable "reset_default_speed" {
+  description = "Simulation speed immediately after /api/v1/world/reset (0 = paused until Play)."
+  type        = number
+  default     = 0
+}
+
+variable "detailed_audit_log_enabled" {
+  description = "Enable persistent detailed troubleshooting audit logs in a separate Firestore collection (survives resets)."
+  type        = bool
+  default     = false
+}
+
+variable "detailed_audit_log_collection" {
+  description = "Top-level Firestore collection for detailed audit runs (must be distinct from 'worlds')."
+  type        = string
+  default     = "audit_runs"
+}
+
+variable "detailed_audit_log_retention_days" {
+  description = "Days until expireAt TTL timestamp on audit run/event docs (0 disables expireAt)."
+  type        = number
+  default     = 30
+}
+
+variable "detailed_audit_log_include_prompts" {
+  description = "Store full post-DLP-sanitized Gemini systemPrompt, userPrompt, and rawResponse."
+  type        = bool
+  default     = true
+}
+
+variable "detailed_audit_log_snapshot_interval_minutes" {
+  description = "In-game minutes between full periodic state snapshots (60 = hourly, 0 = disabled)."
+  type        = number
+  default     = 60
+}
+
+variable "detailed_audit_log_max_prompt_chars" {
+  description = "Per-field character truncation cap for stored prompts/responses."
+  type        = number
+  default     = 16000
 }
 
 variable "cost_center" {

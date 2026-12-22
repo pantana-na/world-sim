@@ -99,6 +99,7 @@ resource "google_cloud_run_v2_service" "gateway" {
 
   template {
     service_account = google_service_account.gateway.email
+    timeout         = "${var.request_timeout_seconds}s"
 
     scaling {
       min_instance_count = var.min_instances
@@ -113,6 +114,9 @@ resource "google_cloud_run_v2_service" "gateway" {
           cpu    = "1"
           memory = "1Gi"
         }
+        # Always-allocated CPU (instance-based billing) so the background simulation loop
+        # keeps ticking 24/7 even when zero browsers/WebSockets are connected.
+        cpu_idle          = false
         startup_cpu_boost = true
       }
 
@@ -167,6 +171,34 @@ resource "google_cloud_run_v2_service" "gateway" {
       env {
         name  = "IAP_AUDIENCE"
         value = "/projects/${data.google_project.current.number}/locations/${var.region}/services/world-sim-gateway-${var.env}"
+      }
+      env {
+        name  = "RESET_DEFAULT_SPEED"
+        value = tostring(var.reset_default_speed)
+      }
+      env {
+        name  = "DETAILED_AUDIT_LOG_ENABLED"
+        value = tostring(var.detailed_audit_log_enabled)
+      }
+      env {
+        name  = "DETAILED_AUDIT_LOG_COLLECTION"
+        value = var.detailed_audit_log_collection
+      }
+      env {
+        name  = "DETAILED_AUDIT_LOG_RETENTION_DAYS"
+        value = tostring(var.detailed_audit_log_retention_days)
+      }
+      env {
+        name  = "DETAILED_AUDIT_LOG_INCLUDE_PROMPTS"
+        value = tostring(var.detailed_audit_log_include_prompts)
+      }
+      env {
+        name  = "DETAILED_AUDIT_LOG_SNAPSHOT_INTERVAL_MINUTES"
+        value = tostring(var.detailed_audit_log_snapshot_interval_minutes)
+      }
+      env {
+        name  = "DETAILED_AUDIT_LOG_MAX_PROMPT_CHARS"
+        value = tostring(var.detailed_audit_log_max_prompt_chars)
       }
 
       liveness_probe {

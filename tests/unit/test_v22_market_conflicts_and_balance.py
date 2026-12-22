@@ -349,7 +349,8 @@ def test_two_tier_conflicts_emergent_cap_stance_shift_and_rest_apis(monkeypatch:
         )
         assert pij_med.status_code == 403
 
-        # Unified /api/v1/agent/act supports buy/sell/mediate_conflict
+        # Advance to Day 2 before testing a second mediation via unified /api/v1/agent/act (v2.14: 1 mediation/day)
+        sim.day += 1
         act = client.post(
             "/api/v1/agent/act",
             json={

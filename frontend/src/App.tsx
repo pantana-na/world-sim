@@ -11,6 +11,7 @@ import {
   manhattanDistance,
   searchConversationThreads,
 } from './state/conversationThreads';
+import { formatRelationshipView } from './state/relationshipFormat';
 import {
   formatGameClock,
   getLatestRelevantTurnId,
@@ -448,9 +449,11 @@ export function App() {
 
   const selectedRelationships = useMemo(() => {
     if (!selectedVillager || !state.snapshot?.relationships) return [];
+    const directedAff = (r: NonNullable<WorldSnapshot['relationships']>[number]) =>
+      r.sourceId === selectedVillager.id ? (r.forwardAffinity ?? r.affinity) : (r.reverseAffinity ?? r.affinity);
     return state.snapshot.relationships
       .filter((r) => r.sourceId === selectedVillager.id || r.targetId === selectedVillager.id)
-      .sort((a, b) => b.affinity - a.affinity);
+      .sort((a, b) => directedAff(b) - directedAff(a));
   }, [selectedVillager, state.snapshot]);
 
   function focusThread(threadId: string): void {
@@ -550,7 +553,11 @@ export function App() {
         setChatDrafts({});
         setChatFeedbackById({});
         setFocusedThreadId(null);
-        setActionToast('Willowbrook reset to Day 1 (06:00)');
+        setActionToast(
+          snap.speed === 0
+            ? 'Willowbrook reset to Day 1 (06:00) — paused. Press Play to begin.'
+            : 'Willowbrook reset to Day 1 (06:00)',
+        );
       }
     } catch (err) {
       setActionToast(`Reset failed: ${String(err)}`);
@@ -638,6 +645,8 @@ export function App() {
     const body = await safeJson(res);
     if (res.ok) {
       setActionToast(`🔔 Town Bell rang! Summoned ${String(body.gatheredCount ?? 0)} villagers to Town Square.`);
+    } else {
+      setActionToast(String(body.detail ?? 'Could not ring Town Bell'));
     }
   }
 
@@ -669,6 +678,9 @@ export function App() {
     });
     if (res.ok) {
       setActionToast(`${WEATHER_ICON[condition]} Weather changed to ${condition}`);
+    } else {
+      const err = await safeJson(res);
+      setActionToast(String(err.detail ?? 'Could not change weather'));
     }
   }
 
@@ -1315,12 +1327,21 @@ export function App() {
                     <div className="memory-peek-drawer">
                       <div className="row-between">
                         <strong>🧠 Inside {peekVillager.name}&apos;s Mind</strong>
-                        {peekRelationship && (
-                          <span className="mood">
-                            {peekRelationship.label} (aff {peekRelationship.affinity} / trust{' '}
-                            {peekRelationship.trust})
-                          </span>
-                        )}
+                        {peekRelationship && (() => {
+                          const view = formatRelationshipView(peekRelationship, peekVillager.id);
+                          return (
+                            <span className="mood" title={view.tooltip}>
+                              {view.myLabel}
+                              {view.archetype && view.archetype !== view.myLabel ? ` · ${view.archetype}` : ''} (
+                              {view.affText} / {view.trustText})
+                              {view.hiddenBadge && (
+                                <span className="hidden-grudge-badge" title={view.hiddenTitle ?? ''}>
+                                  {view.hiddenBadge}
+                                </span>
+                              )}
+                            </span>
+                          );
+                        })()}
                       </div>
                       {(peekVillager.beliefs?.length ?? 0) > 0 && (
                         <div className="peek-section">
@@ -1870,21 +1891,28 @@ export function App() {
                       )}
                       {selectedRelationships.length > 0 && (
                         <div className="schedule-strip">
-                          <h3>Relationships</h3>
-                          <ul>
-                            {selectedRelationships.slice(0, 6).map((r) => {
-                              const otherId =
-                                r.sourceId === selectedVillager.id ? r.targetId : r.sourceId;
+                          <h3>Relationships ({selectedRelationships.length})</h3>
+                          <ul className="rel-list">
+                            {selectedRelationships.map((r) => {
+                              const view = formatRelationshipView(r, selectedVillager.id);
+                              const itemClass = view.severityClass
+                                ? `sched-item ${view.severityClass}`
+                                : 'sched-item';
                               return (
                                 <li
                                   key={`${r.sourceId}-${r.targetId}`}
-                                  className={
-                                    r.label === 'Rival' ? 'sched-item rival' : 'sched-item'
-                                  }
-                                  title={r.lastGossip ?? ''}
+                                  className={itemClass}
+                                  title={view.tooltip}
                                 >
-                                  <strong>{villagerNameById.get(otherId) ?? otherId}</strong> •{' '}
-                                  {r.label} (aff {r.affinity} / trust {r.trust})
+                                  <strong>{villagerNameById.get(view.otherId) ?? view.otherId}</strong> •{' '}
+                                  {view.myLabel}
+                                  {view.archetype && view.archetype !== view.myLabel ? ` · ${view.archetype}` : ''} (
+                                  {view.affText} / {view.trustText})
+                                  {view.hiddenBadge && (
+                                    <span className="hidden-grudge-badge" title={view.hiddenTitle ?? ''}>
+                                      {view.hiddenBadge}
+                                    </span>
+                                  )}
                                 </li>
                               );
                             })}
@@ -2001,9 +2029,13 @@ export function App() {
                 <>
                   <div className="row-between">
                     <h3>Live Village Market</h3>
-                    <span className="muted">
+                    <span
+                      className="muted"
+                      title={`Exports: +${market?.totalExternalExportsGold ?? 0}g | Sinks: -${market?.totalExternalSinksGold ?? 0}g`}
+                    >
                       Vol: {market?.totalVolumeGold ?? 0}g • Idx:{' '}
-                      {(market?.inflationIndex ?? 1).toFixed(2)}×
+                      {(market?.inflationIndex ?? 1).toFixed(2)}× • Treasury:{' '}
+                      {market?.treasuryGold ?? 20}g • M1: {market?.totalMoneySupplyGold ?? 1045}g
                     </span>
                   </div>
                   <div className="market-grid">

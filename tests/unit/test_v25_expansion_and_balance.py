@@ -230,7 +230,10 @@ def test_storm_shelter_preserves_eating_and_home_kitchen_fallback_prevents_starv
     )
     assert meal_note is not None
     assert "home" in meal_note.lower() or "pantry" in meal_note.lower()
-    assert elena.needs.hunger >= 45
+    # v2.14 Req 8: Broke villager gets meager scrap meal (+18 -> 33, -6 valence) — prevents 0 starvation
+    # while still visibly hurting hunger & mood compared to a paid hot meal (+45 -> 60).
+    assert 30 <= elena.needs.hunger <= 38
+    assert elena.emotion_valence < 15
     assert elena.gold + nora.gold == start_total_gold
 
 

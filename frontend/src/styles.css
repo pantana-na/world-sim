@@ -977,6 +977,25 @@ body {
   color: #fecaca;
 }
 
+.sched-item.hostile {
+  background: rgba(127, 29, 29, 0.35);
+  border-color: rgba(239, 68, 68, 0.9);
+  color: #fee2e2;
+  font-weight: 600;
+}
+
+.schedule-strip ul.rel-list {
+  flex-direction: column;
+  max-height: 230px;
+  overflow-y: auto;
+  padding-right: 0.15rem;
+}
+
+.hidden-grudge-badge {
+  margin-left: 0.25rem;
+  font-size: 0.72rem;
+}
+
 .chat-hub-card {
   display: flex;
   flex: 1;

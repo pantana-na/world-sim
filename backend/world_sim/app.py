@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -21,7 +22,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agents.village_agent.agent import CognitiveDegradedError, VillageCognitiveClient
 from agents.village_agent.guardrails import GuardrailBlockedError
-from world_sim.engine import VillageSimulation
+from world_sim.audit_log import DetailedAuditLogger, build_default_audit_logger, build_noop_audit_logger
+from world_sim.engine import ActionLimitExceededError, VillageSimulation
 from world_sim.living_world import ITEM_CATALOG
 from world_sim.models import (
     AgentActionRequest,
@@ -149,11 +151,20 @@ def create_app(
     enable_background_loop: bool = True,
     tick_interval_sec: float = 0.5,
     tts_service: GeminiTtsService | None = None,
+    audit_logger: DetailedAuditLogger | None = None,
 ) -> FastAPI:
+    resolved_audit = audit_logger if audit_logger is not None else (
+        simulation.audit if simulation is not None else build_default_audit_logger()
+    )
     sim = simulation or VillageSimulation(
         repository=_build_default_repository(),
         cognitive_client=VillageCognitiveClient(),
+        audit_logger=resolved_audit,
     )
+    if simulation is not None and audit_logger is not None:
+        sim.audit = audit_logger
+        if audit_logger.enabled and sim.cognitive.on_llm_call is None:
+            sim.cognitive.on_llm_call = audit_logger.record_llm_call
     tts = tts_service or GeminiTtsService()
     sandbox_worlds: OrderedDict[str, VillageSimulation] = OrderedDict()
     ws_hub = WebSocketHub()
@@ -177,6 +188,7 @@ def create_app(
             repository=SqliteWorldRepository(":memory:"),
             cognitive_client=sim.cognitive,
             world_id=slug,
+            audit_logger=build_noop_audit_logger(),
         )
         sandbox_worlds[slug] = created
         return created
@@ -198,18 +210,53 @@ def create_app(
 
     sim.on_snapshot_updated = _broadcast_async_snapshot
 
+    last_tick_mono: float | None = None
+    last_tick_iso: str | None = None
+
+    def _audit_interaction(
+        target: VillageSimulation,
+        event_type: str,
+        summary: str,
+        *,
+        caller: str,
+        actor_ids: list[str] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        if target is not sim or not target.audit.enabled:
+            return
+        target.audit.record_event(
+            category="player_interaction",
+            event_type=event_type,
+            actor_ids=actor_ids or ["player"],
+            summary=summary,
+            payload={"caller": caller, **(payload or {})},
+            day=target.day,
+            game_minute=target.game_minute,
+            speed=target.speed,
+        )
+
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        nonlocal last_tick_mono, last_tick_iso
         tick_task: asyncio.Task[None] | None = None
         if enable_background_loop:
             async def _loop() -> None:
+                nonlocal last_tick_mono, last_tick_iso
                 while True:
                     await asyncio.sleep(tick_interval_sec)
+                    tick_start = time.monotonic()
                     try:
                         # Skip idle tick work when paused and no clients are listening
                         if sim.speed == 0 and ws_hub.client_count == 0 and sse_hub.subscriber_count == 0:
+                            last_tick_mono = time.monotonic()
+                            last_tick_iso = datetime.now(tz=UTC).isoformat()
                             continue
                         pairs, snap = await sim.step_async(ticks=1)
+                        last_tick_mono = time.monotonic()
+                        last_tick_iso = datetime.now(tz=UTC).isoformat()
+                        elapsed = last_tick_mono - tick_start
+                        if elapsed > 5.0:
+                            logger.warning("Slow simulation tick: %.2fs (day=%d speed=%d)", elapsed, snap.day, snap.speed)
                         for a_id, b_id in pairs:
                             sim.schedule_npc_conversation(a_id, b_id)
                         if ws_hub.client_count > 0 or sse_hub.subscriber_count > 0:
@@ -268,6 +315,37 @@ def create_app(
         )
         return response
 
+    @app.exception_handler(ActionLimitExceededError)
+    async def _action_limit_exception_handler(request: Request, exc: ActionLimitExceededError) -> JSONResponse:
+        if sim.audit.enabled:
+            sim.audit.record_event(
+                category="player_interaction",
+                event_type="action_limit_reached",
+                actor_ids=["player"],
+                summary=f"Blocked {exc.action} ({exc.used}/{exc.limit}) on {request.url.path}",
+                payload={
+                    "action": exc.action,
+                    "used": exc.used,
+                    "limit": exc.limit,
+                    "resetsOnDay": exc.resets_on_day,
+                    "path": request.url.path,
+                },
+                day=sim.day,
+                game_minute=sim.game_minute,
+                speed=sim.speed,
+            )
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={
+                "error": "DAILY_ACTION_LIMIT_REACHED",
+                "action": exc.action,
+                "used": exc.used,
+                "limit": exc.limit,
+                "resetsOnDay": exc.resets_on_day,
+                "detail": exc.detail,
+            },
+        )
+
     @app.exception_handler(Exception)
     async def _safe_exception_handler(_request: Any, exc: Exception) -> JSONResponse:
         logger.exception("Unhandled error in world-sim gateway: %s", type(exc).__name__)
@@ -277,8 +355,22 @@ def create_app(
         )
 
     @app.get("/health", tags=["Health"])
-    async def health() -> dict[str, str]:
-        return {"status": "ok", "service": "svc-world-sim-gateway"}
+    async def health() -> dict[str, Any]:
+        age_sec = round(time.monotonic() - last_tick_mono, 2) if last_tick_mono is not None else None
+        return {
+            "status": "ok",
+            "service": "svc-world-sim-gateway",
+            "simDay": sim.day,
+            "gameMinute": sim.game_minute,
+            "simSpeed": sim.speed,
+            "runId": sim.run_id,
+            "writerId": sim.writer_id,
+            "lastTickAt": last_tick_iso,
+            "lastTickAgeSec": age_sec,
+            "auditLogEnabled": sim.audit.enabled,
+            "auditEventsWritten": sim.audit.written_count,
+            "auditEventsDropped": sim.audit.dropped_count,
+        }
 
     @app.get("/healthz", tags=["Health"])
     async def healthz() -> JSONResponse:
@@ -364,6 +456,14 @@ def create_app(
                 status_code=status.HTTP_403_FORBIDDEN,
                 content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
             )
+        _audit_interaction(
+            target,
+            "market_buy",
+            f"Bought {body.quantity}x {body.item_id} from {body.villager_id}",
+            caller=caller,
+            actor_ids=["player", body.villager_id],
+            payload={"itemId": body.item_id, "quantity": body.quantity, "transaction": res.get("transaction")},
+        )
         await _broadcast_event({"type": "market_trade", "trade": res["transaction"]}, target_sim=target)
         return JSONResponse(status_code=status.HTTP_200_OK, content=res)
 
@@ -391,6 +491,14 @@ def create_app(
                 status_code=status.HTTP_403_FORBIDDEN,
                 content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
             )
+        _audit_interaction(
+            target,
+            "market_sell",
+            f"Sold {body.quantity}x {body.item_id} to {body.villager_id}",
+            caller=caller,
+            actor_ids=["player", body.villager_id],
+            payload={"itemId": body.item_id, "quantity": body.quantity, "transaction": res.get("transaction")},
+        )
         await _broadcast_event({"type": "market_trade", "trade": res["transaction"]}, target_sim=target)
         return JSONResponse(status_code=status.HTTP_200_OK, content=res)
 
@@ -424,6 +532,14 @@ def create_app(
                 status_code=status.HTTP_403_FORBIDDEN,
                 content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
             )
+        _audit_interaction(
+            target,
+            "conflict_mediate",
+            f"Mediated {conflict_id} with stance {body.stance}",
+            caller=caller,
+            actor_ids=["player"],
+            payload={"conflictId": conflict_id, "stance": body.stance, "result": res},
+        )
         await _broadcast_event({"type": "conflict_update", "detail": res}, target_sim=target)
         return JSONResponse(status_code=status.HTTP_200_OK, content=res)
 
@@ -455,6 +571,13 @@ def create_app(
                 content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
             )
         payload = post.model_dump(mode="json", by_alias=True)
+        _audit_interaction(
+            target,
+            "bulletin_post",
+            f"Posted bulletin: {post.title}",
+            caller=caller,
+            payload=payload,
+        )
         await _broadcast_event({"type": "bulletin_post", "post": payload}, target_sim=target)
         return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
 
@@ -484,6 +607,13 @@ def create_app(
                 content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
             )
         payload = evt.model_dump(mode="json", by_alias=True)
+        _audit_interaction(
+            target,
+            "inject_event",
+            f"Injected event: {evt.title} ({evt.kind})",
+            caller=caller,
+            payload=payload,
+        )
         await _broadcast_event({"type": "world_event", "event": payload}, target_sim=target)
         return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
 
@@ -497,6 +627,13 @@ def create_app(
         target = _resolve_sim(request)
         weather = await target.set_weather_async(condition=body.condition, description=body.description)
         payload = weather.model_dump(mode="json", by_alias=True)
+        _audit_interaction(
+            target,
+            "set_weather",
+            f"Set weather to {weather.condition.value}",
+            caller=caller,
+            payload=payload,
+        )
         await _broadcast_event({"type": "weather_change", "weather": payload}, target_sim=target)
         return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
 
@@ -524,7 +661,9 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-        return quest.model_dump(mode="json", by_alias=True)
+        res_q = quest.model_dump(mode="json", by_alias=True)
+        _audit_interaction(target, "quest_accept", f"Accepted quest {quest_id}", caller="authenticated", payload=res_q)
+        return res_q
 
     @app.post("/api/v1/world/quests/{quest_id}/complete", tags=["Quests"])
     async def complete_quest(
@@ -534,7 +673,9 @@ def create_app(
     ) -> dict[str, Any]:
         target = _resolve_sim(request)
         try:
-            return await target.complete_quest_async(quest_id)
+            res_c = await target.complete_quest_async(quest_id)
+            _audit_interaction(target, "quest_complete", f"Completed quest {quest_id}", caller="authenticated", payload=res_c)
+            return res_c
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
@@ -556,7 +697,15 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-        return avatar.model_dump(mode="json", by_alias=True)
+        av_payload = avatar.model_dump(mode="json", by_alias=True)
+        _audit_interaction(
+            target,
+            "player_move",
+            f"Moved Rowan to ({avatar.position.x},{avatar.position.y}) in {avatar.current_zone.value}",
+            caller="authenticated",
+            payload={"x": body.x, "y": body.y, "zoneId": body.zone_id.value if body.zone_id else None, "direction": body.direction},
+        )
+        return av_payload
 
     @app.post("/api/v1/player/ring-bell", tags=["Player"])
     async def ring_town_bell(
@@ -565,6 +714,7 @@ def create_app(
     ) -> dict[str, Any]:
         target = _resolve_sim(request)
         res = await target.ring_town_bell_async(caller_email=caller)
+        _audit_interaction(target, "ring_bell", f"Rang town bell (gathered={res.get('gatheredCount', 0)})", caller=caller, payload=res)
         await _broadcast_event({"type": "town_bell", "detail": res}, target_sim=target)
         return res
 
@@ -608,7 +758,16 @@ def create_app(
                 status_code=status.HTTP_403_FORBIDDEN,
                 content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
             )
-        return JSONResponse(status_code=status.HTTP_200_OK, content=resp.model_dump(mode="json", by_alias=True))
+        res_payload = resp.model_dump(mode="json", by_alias=True)
+        _audit_interaction(
+            target,
+            "gift",
+            f"Gifted {body.item_id} to {villager_id} (affinity={resp.affinity})",
+            caller=caller,
+            actor_ids=["player", villager_id],
+            payload=res_payload,
+        )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=res_payload)
 
     @app.post("/api/v1/world/control", tags=["World"])
     async def control_world(
@@ -785,6 +944,7 @@ def create_app(
                 content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
             )
         payload = item.model_dump(mode="json", by_alias=True)
+        _audit_interaction(sim, "submit_feedback", f"Feedback ({item.kind}): {item.title}", caller=caller, payload=payload)
         await _broadcast_event({"type": "agent_feedback", "feedback": payload})
         return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
 
@@ -938,6 +1098,13 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
         obs = target.get_agent_observation()
+        _audit_interaction(
+            target,
+            f"agent_act_{action}",
+            f"Agent action {action}: {summary}",
+            caller=caller,
+            payload={"action": action, "params": p, "summary": summary},
+        )
         result = AgentActionResult(ok=True, action=action, summary=summary, data=data, observation=obs)
         return JSONResponse(status_code=status.HTTP_200_OK, content=result.model_dump(mode="json", by_alias=True))
 
@@ -1001,6 +1168,13 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        _audit_interaction(
+            target,
+            "project_contribute",
+            f"Contributed to project {project_id}",
+            caller=caller,
+            payload={"projectId": project_id, "itemId": body.item_id, "goldAmount": body.gold_amount, "summary": res.get("summary")},
+        )
         return JSONResponse(status_code=status.HTTP_200_OK, content=res)
 
     @app.post("/api/v1/world/steward/endorse", tags=["World"])
@@ -1019,6 +1193,14 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        _audit_interaction(
+            target,
+            "steward_endorse",
+            f"Endorsed {body.candidate_id} for Village Steward",
+            caller=caller,
+            actor_ids=["player", body.candidate_id],
+            payload=res,
+        )
         return JSONResponse(status_code=status.HTTP_200_OK, content=res)
 
     @app.get("/api/v1/tts/voices", tags=["Voice & Audio"])

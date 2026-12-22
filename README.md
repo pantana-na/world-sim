@@ -1,50 +1,483 @@
-# World-Sim: Willowbrook 2D AI Village Life Simulation
+# World-Sim: Willowbrook — 2D AI Village Life Simulation (`v2.21`)
 
-A browser-based **2D Village Life Simulation** powered by **Phaser 3 + React/Vite/TypeScript** on the frontend and **FastAPI/WebSockets + Google ADK 2.0 / Gemini 4 Hydrogen (`gemini-4-hydrogen`)** on the backend, built under the **3-Phase AI-SDLC**, **Google Cloud Well-Architected Framework (WAF 6 Pillars)**, and **Google Secure AI Framework (SAIF 2.0)**.
+An always-on, autonomous **2D AI Village Life Simulation** powered by **Phaser 3 + React 18 / Vite / TypeScript** on the frontend and **FastAPI (REST, SSE & WebSockets) + Google ADK 2.0 / Gemini 4 Hydrogen (`gemini-4-hydrogen`) + Gemini TTS (`gemini-3.8-flash-tts`)** on the backend. Built under the **3-Phase AI-SDLC**, **Google Cloud Well-Architected Framework (WAF 6 Pillars)**, and **Google Secure AI Framework (SAIF 2.0)**.
 
-## Features
-- **32×24 Pixel-Art Village (`Phaser 3`):** Procedural pixel-art tilesets & 6 animated villager spritesheets across 8 zones (*Sunlit Bakery, Willowbrook Farm, Ember Forge, Whispering Park, Town Square, Dewdrop Apothecary, Lantern Inn, Starlight Library*) with layered roof depth sorting, subtle day/night lighting, camera pan/zoom, activity badges, and floating speech bubbles.
-- **Autonomous Daily Activities & Natural Conversations (`gemini-4-hydrogen`):** 6 villagers follow deterministic 24-hour routines via A* pathfinding while holding natural multi-turn NPC-to-NPC and Player-to-NPC conversations grounded in episodic memories and protected by 4-point SAIF 2.0 Model Armor + Cloud DLP guardrails.
-- **WAF-03 Graceful Degradation:** Deterministic movement and daily schedules never stutter or freeze if Vertex AI is unavailable, surfacing transparent `DEGRADED` status instead of fabricated dialogue.
+---
 
-## Live Non-Prod Deployment (Google Cloud Run — Direct IAP)
-- **Live App URL:** https://world-sim-gateway-nonprod-xgj5z7s6ha-as.a.run.app *(GCP Project `world-sim-np-202612`, `asia-southeast1`, revision `world-sim-gateway-nonprod-00002-mlg`, Pattern 1B Direct Cloud Run IAP)*
-- **Consolidation PR Branch:** https://github.com/pantana-na/world-sim/pull/new/feat/waf-saif-best-practices
+## Table of Contents
+1. [Live Deployment & Architecture](#1-live-deployment--architecture)
+2. [World Map & 12 Zones (`40×30`)](#2-world-map--12-zones-4030)
+3. [Cast: 10 Villagers & Playable Avatar Rowan](#3-cast-10-villagers--playable-avatar-rowan)
+4. [Detailed Game Mechanics](#4-detailed-game-mechanics)
+5. [Always-On Cloud Run, Timeouts & Persistence](#5-always-on-cloud-run-timeouts--persistence)
+6. [Audio, TTS & Frontend UI](#6-audio-tts--frontend-ui)
+7. [Complete REST, SSE & WebSocket API Reference](#7-complete-rest-sse--websocket-api-reference)
+8. [Configuration Reference (`.env`)](#8-configuration-reference-env)
+9. [Detailed Firestore Audit Logging & Troubleshooting Guide](#9-detailed-firestore-audit-logging--troubleshooting-guide)
+10. [Local Development, Testing & Deployment](#10-local-development-testing--deployment)
+11. [Governance & Specifications](#11-governance--specifications)
 
-## Quickstart: Run Locally in Your Browser
+---
+
+## 1. Live Deployment & Architecture
+
+- **Live Non-Prod URL:** https://world-sim-gateway-nonprod-xgj5z7s6ha-as.a.run.app
+- **GCP Project / Region:** `world-sim-np-202612` / `asia-southeast1`
+- **Cloud Run Service:** `world-sim-gateway-nonprod` (`min_instances=1`, `max_instances=1`, `--no-cpu-throttling` / `cpu_idle=false`, `1 vCPU / 1 GiB`, `timeout=3600s`)
+- **Zero-Trust Auth:** Pattern 1B **Direct Cloud Run IAP** (zero `allUsers` / `allAuthenticatedUsers`). Programmatic agents authenticate via ADC-signed JWTs (`sa-world-sim-agent-nonprod@world-sim-np-202612.iam.gserviceaccount.com`).
+- **Storage:** Google Cloud Firestore (Native, `(default)` database) in GCP; SQLite (`./data/world_sim.sqlite3`) for local development.
+- **Repository:** `pantana-na/world-sim` (branch `fix/sim-loop-v2.21-overt-grudge-visibility` → PR into `main`).
+
+```text
+Browser (Phaser 3 + React SPA) ──(HTTPS + WSS / IAP)──► Cloud Run Gateway (min=1, max=1, no CPU throttling)
+External AI Agent (ADC signJwt) ─(REST + SSE / IAP)───►   ├─ FastAPI REST/WS/SSE + Static SPA (frontend/dist)
+                                                          ├─ Deterministic 2Hz Engine (asyncio lifespan loop)
+                                                          ├─ ADK 2.0 Cognitive Client (Gemini 4 Hydrogen, Vertex AI)
+                                                          │    └─ 4-Point SAIF 2.0 Guardrails (Model Armor + Cloud DLP)
+                                                          ├─ Gemini TTS Service (gemini-3.8-flash-tts, WAV + cache)
+                                                          ├─ Firestore `worlds/{worldId}` (active world, dialogue, memories)
+                                                          └─ Firestore `audit_runs/{runId}/events/*` (optional, survives reset)
+```
+
+---
+
+## 2. World Map & 12 Zones (`40×30`)
+
+Every tile is `32×32` px (`40×30` grid). Villagers and Rowan navigate via deterministic **A\* pathfinding** over walkable tiles, avoiding blocked tiles and roofs.
+
+| Zone ID | Display Name | Bounds (`x, y, w×h`) | Role / Producer |
+| :--- | :--- | :--- | :--- |
+| `bakery` | Sunlit Bakery | `(2, 2, 6×5)` | Clara's home & bakery (`rosemary_sourdough`) |
+| `farm` | Willowbrook Farm | `(12, 2, 8×5)` | Tariq's home & farm (`wild_berries`) |
+| `forge` | Ember Forge | `(24, 2, 6×5)` | Bram's home & smithy (`iron_hinges`) |
+| `park` | Whispering Park | `(2, 9, 8×6)` | Meadow, pond & gathering space |
+| `town_square` | Town Square | `(12, 9, 8×6)` | Central plaza, fountain, Bulletin Board, Town Bell, festivals & councils |
+| `herbal_shop` | Dewdrop Apothecary | `(2, 17, 6×5)` | Mei's home & apothecary (`chamomile_tea`) |
+| `inn` | Lantern Inn | `(12, 17, 8×5)` | Nora's home & tavern (`hearth_stew`) |
+| `library` | Starlight Library | `(24, 17, 6×5)` | Owen's home & archive (`starlight_almanac`) |
+| `mill` | Timber Mill | `(33, 2, 6×5)` | Darius's home & sawmill (`oak_planks`) |
+| `tailor` | Loom House | `(33, 9, 6×5)` | Elena's home & weaving cottage (`linen_cloaks`) |
+| `kiln` | Clay Kiln | `(33, 17, 6×5)` | Priya's home & pottery studio (`glazed_lanterns`) |
+| `dock` | Willow Creek Dock | `(12, 24, 10×5)` | Mateo's home & river pier (`river_trout`) |
+
+---
+
+## 3. Cast: 10 Villagers & Playable Avatar Rowan
+
+Total conserved village gold at start is **`1,045g`** (`925g` across 10 villagers + `100g` for Rowan + `20g` starting Village Treasury).
+
+| ID | Name | Role | Home / Work | Signature Item | Start Gold | TTS Voice (Gender) | Core Personality |
+| :--- | :--- | :--- | :--- | :--- | ---: | :--- | :--- |
+| `player` | **Rowan** | Resident Traveler | — (starts Square) | — (playable) | `100g` | `Orus` (M) | Playable avatar (human or external AI agent) |
+| `clara-baker` | Clara | Baker | `bakery` | `rosemary_sourdough` | `95g` | `Aoede` (F) | Warm, early riser; sourdough & honey buns |
+| `bram-blacksmith` | Bram | Blacksmith | `forge` | `iron_hinges` | `110g` | `Charon` (M) | Stoic, steady craftsman; dry humor, proud of ironwork |
+| `mei-herbalist` | Mei | Herbalist | `herbal_shop` | `chamomile_tea` | `85g` | `Kore` (F) | Observant botanist; wild flora, teas, natural remedies |
+| `owen-librarian` | Owen | Librarian | `library` | `starlight_almanac` | `90g` | `Fenrir` (M) | Thoughtful village historian; folklore & chronicles |
+| `tariq-farmer` | Tariq | Farmer | `farm` | `wild_berries` | `80g` | `Puck` (M) | Upbeat, generous grower; soil & weather watcher |
+| `nora-innkeeper` | Nora | Innkeeper | `inn` | `hearth_stew` | `105g` | `Leda` (F) | Hospitable, lively tavern heart |
+| `darius-carpenter` | Darius | Carpenter | `mill` | `oak_planks` | `95g` | `Iapetus` (M) | Pragmatic, booming-voiced millwright |
+| `elena-tailor` | Elena | Weaver | `tailor` | `linen_cloaks` | `90g` | `Zephyr` (F) | Artistic, poised botanical-dye tailor |
+| `mateo-fisher` | Mateo | Fisher | `dock` | `river_trout` | `85g` | `Enceladus` (M) | Easygoing, sharp-eyed river boatman |
+| `priya-potter` | Priya | Ceramicist | `kiln` | `glazed_lanterns` | `90g` | `Autonoe` (F) | Expressive, enterprising potter |
+
+---
+
+## 4. Detailed Game Mechanics
+
+### 4.1 Clock, Tick Rate & Speed Invariance
+- The backend runs a `0.5s` (`2 Hz`) async loop (`tick_interval_sec = 0.5`). Each tick advances the village clock by `speed` in-game minutes (`0`, `1`, `2`, or `4`).
+- All physiological, production, and civic cadence gates are **game-minute-driven** (needs every `8` game-min, production/emotion every `60` game-min, civic/market events every `120` game-min), ensuring identical behavior at `1×`, `2×`, and `4×`.
+
+| Speed | Game-Min / Real Sec | Real Time / Game-Day (`1,440m`) | Game-Days / 24 Real Hours | Est. Gemini Calls / 24 Real Hours* |
+| :---: | :---: | :---: | :---: | :---: |
+| `0×` | Paused | — | `0` | `0` |
+| `1×` | `2` min/s | `12` min | `120` | ~`7,800` |
+| `2×` | `4` min/s | `6` min | `240` | ~`15,600` |
+| `4×` | `8` min/s | `3` min | `480` | ~`31,200` |
+
+*\*Grounded in `v2.12.2` live telemetry (~`65` Gemini calls per game-day across NPC chats, outcomes, and nightly replanning).*
+
+- **Pause & Reset:** Setting `speed=0` persists immediately to Firestore. Pressing **Reset** (`/api/v1/world/reset`) generates a fresh `runId`, clears the active `worlds/{worldId}` doc/subcollections (preserving `audit_runs/`), generates 3 fresh `MAJOR` conflicts + tailored villager goals, and sets `speed` to `RESET_DEFAULT_SPEED` (**default `0` = paused until you press Play**).
+- **Overnight Quiet Hours:** Between `23:15` (`1395m`) and `05:30` (`330m`), autonomous NPC-to-NPC small talk is suppressed so villagers rest cleanly.
+
+### 4.2 Needs, Schedules & Meal Settlement
+- Each villager tracks 4 needs (`0..100`): `energy`, `hunger`, `social`, `inspiration`.
+- **Circadian Detours:** Low `hunger` (`<= 22`) or critical exhaustion (`energy <= 16`) triggers emergency schedule detours (even overriding adapted/leisure blocks), while `frustrated_wealth` extra work shifts are skipped when tired (`energy < 35`), hungry (`hunger < 35`), or already flush (`gold >= 160`). Severe hunger/exhaustion (`<= 20`) clamps valence negative (`<= -15` / `<= -12`) via `apply_valence_boost`, `near_hostile` defiant mood is gated on `valence <= 5`, and direct `proud`/`delighted` mood assignments require `emotionValence >= 10` so mood and valence never desync.
+- **Meal Settlement & Poverty Impact:** Eating blocks (`EATING`) or critically hungry arrivals (`<= 25`) settle meals (`60` game-min cooldown, max `3/day` per villager) with Baker/Innkeeper supply. Hostile embargoes (`host → guest <= -35`, including unilateral embargoes) are respected on meal service (falling back to the alternate eatery). Passive `EATING` recovery is tiered by wealth when carrying no food (`+14/step` at `>= 25g` or own eatery, `+8/step` at `12–24g`, `+4/step` at `< 12g`), unpaid scrap meals grant only **`+18` hunger** (`-6` valence, `"Could not afford..."` driver), and the midnight sleep snack floor drops from `30` to `18` so poverty visibly drives recurring hunger without permanent `0` starvation.
+- **Dynamic Schedules:** Baseline 24-hour routines cover `[0, 1440)`. Same-day mutations splice into the current day with leading-sliver absorption (no `< 30m` slivers). At midnight rollover, `run_next_day_replanning` (`PLAN_DAILY_ROUTINE`) re-plans the next day for villagers active on the prior day and consolidates reflections into `coreMemories`.
+
+### 4.3 Economy, Trade & Craft Mastery
+- **Bounded Semi-Open Gold Economy & Exact Ledger (`v2.16` / `v2.22`):** Starts at **`1,045g`** across Rowan (`100g`), 10 villagers (`925g`), and the **Village Treasury (`20g` seed)**, obeying the exact accounting invariant: `sum(villagers) + player + treasury == 1,045 + totalExternalExportsGold - totalExternalSinksGold`.
+  - **External Faucet (Day 4 & Day 8 Caravan Exports):** Each Traveling Caravan purchases surplus artisan/signature goods (leaving `≥ 2` local stock) up to an M1-responsive budget (`75g` if `M1 < 950`, `60g` for `950–1,650`, `35g` for `1,651–1,999`, `15g` for `≥ 2,000`, hard-capped at `2,200g`), roughly **`60g–120g/season`**. `85%` goes to the seller and `15%` (min `2g` if `≥ 10g`) flows into **`Village Treasury`** as stall duty. Logged as `TradeTransaction.kind = "EXPORT"`.
+  - **Village Treasury & Steward Fiscal Policy (Internal, Zero Net M1):** Starts seeded with **`20g`**. At midnight rollover, wealthy shops pay a progressive market levy (`2g` at `≥ 130g`, `4g` at `≥ 220g`) into `treasuryGold`. Treasury funds active Steward stipends (`FAIR_TRADE_REBATE`: `4g` hardship grant to poorest `< 40g` when treasury `≥ 12g`; `ARTISAN_APPRENTICE_GRANT`: `4g` grant to lowest-XP `< 20` when treasury `≥ 12g`; `HARVEST_FESTIVAL_SPIRIT`: `3g` × 2 after festivals when treasury `≥ 10g`), **Harvest Fair prizes** (`8g` each to Culinary & Artisan Champions when treasury `≥ 16g`, else `4g` each when `≥ 8g`), **Artisan of the Season** (`10g` when treasury `≥ 10g`), and **Guild project completion bonuses** (`4g` × up to 2 lowest-gold contributors, `8g` max).
+  - **External Sink (Regional Road & Import Levy):** When `M1 > 900g`, midnight rollover drains `3g/day` (`≤ 1,150`), `6g/day` (`≤ 1,500`), `12g/day` (`≤ 1,850`), `22g/day` (`≤ 2,100`), or `35g/day` (`> 2,100`) from `treasuryGold` (preserving an **`8g` civic award reserve** while `M1 ≤ 1,400g`, and spilling onto wealthy `≥ 180g` shops above `1,400g`), keeping total M1 anchored inside the soft **`~800g–2,200g`** band (sinks disable near `800g`).
+  - **Monetary Coupling:** `recompute_market_prices` applies a gentle multiplier `1.0 + ((M1 - 1045) / 1045) × 0.20` (clamped `0.85×..1.30×`) so expanding money supply gently nudges prices & `inflationIndex` upward.
+- **10-Item Catalog & Dynamic Pricing:**
+
+| Item ID | Name | Icon | Base Price | Producer Zone | Preferred By |
+| :--- | :--- | :---: | ---: | :--- | :--- |
+| `wild_berries` | Wild Meadow Berries | 🫐 | `8g` | `farm` | Clara, Mei, Nora |
+| `rosemary_sourdough` | Rosemary Sourdough | 🥖 | `10g` | `bakery` | Owen, Tariq, Nora |
+| `river_trout` | Smoked River Trout | 🐟 | `11g` | `dock` | Nora, Darius, Elena, Clara |
+| `chamomile_tea` | Chamomile Tea | 🍵 | `12g` | `herbal_shop` | Owen, Clara, Bram |
+| `hearth_stew` | Lantern Hearth Stew | 🍲 | `14g` | `inn` | Bram, Tariq, Clara, Darius, Mateo |
+| `oak_planks` | Seasoned Oak Planks | 🪵 | `16g` | `mill` | Bram, Tariq, Mateo, Priya |
+| `starlight_almanac` | Starlight Almanac | 📘 | `18g` | `library` | Mei, Bram |
+| `glazed_lanterns` | Glazed Clay Lantern | 🏮 | `18g` | `kiln` | Nora, Elena, Owen, Mei |
+| `linen_cloaks` | Woven Linen Cloak | 🧣 | `20g` | `tailor` | Clara, Mei, Owen, Nora |
+| `iron_hinges` | Forged Iron Hinges | 🔩 | `22g` | `forge` | Tariq, Nora |
+
+- **Channels:** Direct NPC-to-NPC retail trades (during conversations), scheduled meals (`MEAL`), eatery wholesale restocking (`WHOLESALE`), craft-for-meal barter swaps (`BARTER`), Traveling Caravan external exports (`EXPORT`), and player trades (`PLAYER_BUY` / `PLAYER_SELL`).
+- **Dynamic Price Formula:** Recomputed from village supply, decaying recent demand, weather, active Traveling Caravans, conflict policy modifiers, and Steward policies. Tracks rolling `tradeLedger` (last `40` trades), `totalVolumeGold`, and `inflationIndex` (`0.5..2.5`).
+- **Wholesale & Wealth Accumulation / Loss:** Eatery wholesale restocking ranks suppliers by a composite score combining **directed `affinity + trust`**, a **`+15` storm-rush bonus** (soft, inside the score rather than a hard outer tier), and a **3-day recency/rotation tie-breaker (`-25` per recent order, capped at `-100`)**, followed by stock, price, and mastery, keeping demand circulating across all 8 artisans without overriding trust or embargoes. At midnight rollover, a **balanced 10-villager daily workshop upkeep cycle** (`4g` per shop with `≥ 25g`, where every villager both pays 1 neighbor and is paid by 1 neighbor for `0g/day` structural drift; broke shops miss upkeep for `-2` rep / `-5` valence) and **thunderstorm repair shocks** (`10g` paid by up to 2 villagers: `5g` to Darius, `5g` to Bram) shift wealth strictly conserving `M1`.
+- **Craft Mastery Tiers:** Earned on completed sales (including `MEAL`) and guild builds — `APPRENTICE` (`0–7` XP) → `JOURNEYMAN` (`8+`) → `MASTER` (`20+`) → `GRANDMASTER` (`40+`), granting `+1g/+2g` masterwork pricing bonuses.
+- **Cooperative Micro-Loans & Overdue Debt:** Neighbor loans (`CommunityLoan`, up to `2` active, rolling cap `10`, `20g`) are zero-interest when repaid within `2` days (`>= 85g` borrower balance). If unpaid at **`>= 3` days**, a **`+3g` late fee** applies, trust/affinity erode **asymmetrically** daily (`lender → borrower`: `-5` aff / `-6` trust; `borrower → lender`: `-2` aff / `-1` trust), valence drops, and an **Overdue Loan Row** emergent dispute can erupt. Active loans are pinned directly into `WorldContextBrief.known_gossip`.
+
+### 4.4 Social Graph, Emotions, Conflicts & Coalitions
+- **Asymmetric Directed Relationships & Decoupled Trust (`v2.15`–`v2.16`):** Pairwise edges (`55` total for 10 NPCs + Rowan) store symmetric summary fields (`affinity` `-100..+100`, `trust` `0..100`, `label`, `hostilityTier`) **plus** optional directed views (`forwardAffinity`/`reverseAffinity`, `forwardTrust`/`reverseTrust`, `forwardLabel`/`reverseLabel`) whenever feelings diverge (`A → B` vs `B → A`). Steep-price walkaways (`buyer → seller` `-5/-3`), overdue loans, autonomous vote losing-side resentment (`loser → winner` `-6/-3`), gossip spillover (`listener → target` `-4/-2`, keeping the target oblivious), debunked false rumors (`discoverer → spreader` `-8/-10`), verified facts (`+2/+4`), and one-sided LLM conversation outcomes (`v1ToV2*`/`v2ToV1*`) update each direction independently. Trade embargoes (`seller → buyer`), meal refusals (`host → guest`), embargo warning bulletin authorship (showing unilateral `→` vs mutual `↔`), Town Council votes, and Steward voting all evaluate the actor's **outgoing** scores. Prompts expose both perspectives when `|my - theirs| >= 12` **only when observable** (secret grudges formed via third-party gossip spillover or unposted private debunks set `forwardGrudgeHidden`/`reverseGrudgeHidden` so the target cannot "mind-read" them until a direct chat, `OPEN_CONFLICT`, or overt snub occurs). When `A` openly boycotts `B` (`-3/-2` to `B → A`), refuses `B` a meal (`-4/-3`), or posts a public `"Embargo Against B"` warning (`-5/-3`), `A`'s grudge is immediately revealed and `B` reacts in kind. The UI shows `→ my / ← theirs` when `|my - theirs| >= 10`.
+  - **Distinct Trust Mechanics (Hard to Build, Easy to Break):** `affinity` (liking) and `trust` (reliability/credibility) now drive separate deterministic rules and 2D quadrants (`relationship_archetype`: *Trusted Friend*, *Wary Friend*, *Grudging Respect*, *Untrusted Rival*, *Hostile*, *Distrusted*, *Reliable*). Micro-loans require `lender → borrower` **`affinity ≥ 20` AND `trust ≥ 40`**; gossip spillover requires `listener → venter` **`trust ≥ 40`**; unverified rumors are rejected when `listener → source` **`trust < 25`** (and capped at `0.35` confidence for `25–39`); NPC rival boycotts (`-10..-34`) are bypassed under ***Grudging Respect*** (`seller → buyer trust ≥ 55`), and non-hostile `OPEN_CONFLICT` opposing embargoes soften into a `+15%` conflict-tension surcharge when `trust ≥ 55` or both share an active `AlliancePact`; wholesale ranking weighs `directed_affinity + directed_trust`; Town Council faction compromise requires `villager → mediator` `trust ≥ 45`; Steward endorsement bonus checks `trust ≥ 40`. Casual chat fallback (`+1/0`, `+3/0`), routine player trades (`+4/+1`), birthday gifts (`+10/+2`), and festival thaws (`+8/+2`) build warmth far faster than trust, while kept commitments (on-time loan repayment `+10`, quests `+12`, verified reports `+4`) earn strong trust and betrayals (flip-flop `-12`, debunked rumor `-10`, overdue loan `-6`) sharply erode it.
+- **Holistic Emotion Engine:** `compute_holistic_emotion` computes `emotionValence` (`-100..+100`), `emotionDrivers`, and grounded `mood` from needs (clamping `hunger <= 20` to `<= -15` and `energy <= 20` to `<= -12` so mood and valence never desync), weather (`-12` in storms), **relative wealth standing** (vs village median + envy near neighbors `>= 2.5×` wealthier), active conflicts, nearby friend/rival presence, and recent conversation/trade-friction impulses.
+- **2-Tier Conflicts (`VillageConflict`):**
+  - `MAJOR` (3 persistent civic/economic issues generated dynamically on reset with `2560`-token budget; preserved separately from archival truncation).
+  - `EMERGENT` (up to `1/day`, rolling cap `3`, triggered by price spikes `>= 1.45×`, wealth gaps `>= 140g vs <= 40g` or `>= 3.5×` ratio, **overdue loans `>= 3` days**, or LLM proposals).
+  - States: `DORMANT` → `ACTIVE` → `ESCALATING` → `COMPROMISED` / `RESOLVED`; crisis tiers: `NORMAL` / `TENSE` / `ESCALATING` / `OPEN_CONFLICT`.
+  - **Consequences & Coupling:** Opposing `MAJOR` pairs start gently strained (`0` on 1 conflict, `-14` `RIVAL` on 2+). During `OPEN_CONFLICT`, passive erosion pulls opposing pairs gently down to a **`-28` (`RIVAL`) floor**; actual conversations (with opposing-faction friction starting at `tension >= 55` and relationship-aware neutral fallbacks), trade friction/boycotts (`-8` valence, `+3` tension), bounded gossip spillover (`1/day` per villager), and overdue debt push rivals across `-35` into `HOSTILE` embargoes. Hostile embargo warning bulletins are deduplicated per target across a 3-day window.
+  - **Resolution:** Democratic Town Council majority votes (`BACK_A` / `BACK_B` / `COMPROMISE`), plus player mediation (`POST /api/v1/world/conflicts/{id}/mediate`), **autonomous Town Council votes** (automatically convened once/day by the Steward or highest-reputation villager when an `OPEN_CONFLICT` lingers `>= 2` days, applying `-12` valence & `-5` affinity resentment to the losing faction), and Peace-Offering reconciliation quests.
+- **Beliefs & Fact-Checks:** Villagers hold `VillagerBelief` records (`claim`, `source`, `confidence`, `verified`, `debunked`, pruned after 3 days). Debunked rumors post public `🔍 Fact-Check` notices on the Town Board (`<= 1/day`).
+- **Village Coalitions (`AlliancePact`):** Up to `3` alliances formed by close friends sharing civic causes; grants coordinated Town Council voting (`+25` weight) and `-10%` ally trade terms.
+- **Reputation:** `0..100` (starts `65`), boosted by builds/awards/Steward wins, dragged by hostile embargoes, and mean-reverted (`-2/day` above `75`) for equilibrium.
+
+### 4.5 Repeating 10-Day Seasons (Forever Mode)
+Every 10 in-game days forms a repeating season (`season_day = ((day - 1) % 10) + 1`, `season_num = ((day - 1) // 10) + 1`):
+- **Days 1–10:** `10/10` rotating Villager Celebration Days (organic friend gift from warmest ally by directed `giver → celebrant` affinity `> 15` holding `>= 2` signature items).
+- **Days 4 & 8 (each season):** *Silk & Spice Traveling Merchant Caravan* in Town Square (`11:00–16:00`), boosting craft demand.
+- **Day 5 (each season, `12:00`):** Coalition-aware **Village Steward Election** (top 3 reputation candidates + optional Rowan endorsement). Policies: `FAIR_TRADE_REBATE`, `HARVEST_FESTIVAL_SPIRIT`, or `ARTISAN_APPRENTICE_GRANT`.
+- **Days 5 & 10 (each season, `18:00`):** *Artisan of the Season* award (`+15` rep, `proud` mood).
+- **Day 7 (each season, `14:00`):** *Seasonal Harvest Fair & Craft Contest* crowning Culinary & Artisan Champions.
+- **Cooperative Guild Projects:** 4 rotating landmark builds per season (*Willow Creek Footbridge*, *Starlight Square Lantern Canopy*, *Starlight Library Observatory Dome*, *Willowbrook Harvest Granary Annex*; `14–16` points, `180m` NPC cooldown, split builder wages; Season 2+ auto-cycles with `-s{season_num}` IDs, rolling cap `8`).
+- **Day 11, 21, ... Rollover:** Clears prior Steward endorsement; if all `MAJOR` conflicts are `RESOLVED`/`COMPROMISED`, introduces a fresh dynamic `MAJOR` conflict arc, and if only `1` active `MAJOR` conflict lingers, tops up `1` fresh `MAJOR` conflict so multi-season runs stay active.
+- **Weather & Chronicle:** Multi-day regional weather fronts (*Golden Harvest Sunburst*, *Silver Creek Mist*, *Autumn Gale Front*) plus automated morning *Willowbrook Chronicle* editions (rolling cap `10`) displaying the **exact** persisted `dayDialogueCount` from the prior day (not the 40-turn ring buffer cap) and day-filtered new notices.
+
+### 4.5b Per-Game-Day Action Limits & Quotas (Persisted Across Restarts)
+To prevent unlimited spamming by either Rowan (via UI or `/api/v1/agent/act`) or villagers, per-game-day counters (`dailyActionDay`, `dailyActionCounts`) are enforced inside `VillageSimulation` and persisted in `WorldSnapshot`, resetting automatically at in-game midnight rollover. Blocked SAIF/PIJ or invalid requests never consume quota. Exceeding a limit returns **HTTP `429 DAILY_ACTION_LIMIT_REACHED`** with `{action, used, limit, resetsOnDay, detail}` and is logged to `audit_runs`.
+
+| Actor | Action | Daily Limit | Per-Target Limit |
+| :--- | :--- | :---: | :---: |
+| **Rowan** | Conflict siding (`side_a` / `side_b`) | `1 / day` | `1 / conflict / day` |
+| **Rowan** | Conflict mediation / council vote (`compromise`) | `1 / day` | `1 / conflict / day` |
+| **Rowan** | Chat (`/chat`) | `8 / day` | `2 / villager / day` |
+| **Rowan** | Gift (`/gift`) | `2 / day` | `1 / villager / day` |
+| **Rowan** | Market buy / sell (combined) | `4 / day` | `2 / villager / day` |
+| **Rowan** | Bulletin post | `1 / day` | — |
+| **Rowan** | Guild project contribution | `2 / day` | — |
+| **Rowan** | Town bell | `1 / day` | — |
+| **Rowan** | Quest accept / complete | `2 / day` each | — |
+| **Rowan** | Steward endorsement | `1 / season` | — |
+| **Rowan (Director)** | Inject event / set weather | `2 / day` each | — |
+| **Rowan** | Movement | Unlimited | — |
+| **Villager (NPC)** | Conversations | `4 / day` | `120m` cooldown |
+| **Villager (NPC)** | Market trades | `3 / day` | — |
+| **Villager (NPC)** | Meals | `3 / day` | `60m` cooldown |
+| **Villager (NPC)** | Project contributions | `2 / day` | — |
+| **Villager (NPC)** | Stance shift / gossip spillover / bulletin / loan / emergent conflict | `1 / day` each | — |
+| **Village-wide** | Autonomous Town Council vote | `1 / day` | — |
+
+### 4.6 AI Cognitive Engine & 4-Point SAIF 2.0 Guardrails
+- **Model:** `gemini-4-hydrogen` (`MODEL_LOCATION=global`, regional fallback `gemini-4-argon`), `THINKING_LEVEL_DIALOGUE=LOW`, semaphore-bounded concurrency (`3`), `12s` default timeout (`16s` conversation outcome / `1,536` max tokens, `20s` next-day schedule replan, `24s` dynamic reset scenario), up to `2` jittered retries. Audit `llm_call` records separate semaphore `queueWaitMs` from `latencyMs` (API execution time).
+- **5 Canonical Intents:** `PLAN_DAILY_ROUTINE`, `NPC_TO_NPC_DIALOGUE`, `PLAYER_TO_NPC_DIALOGUE`, `REFLECT_AND_SUMMARIZE`, `OTHERS`.
+- **Proximity & Roundtable Conversations:** Up to `3` concurrent conversations (`dist <= 3` Manhattan, `120m` per-villager cooldown, `300m` per-pair cooldown so villagers mingle across the cast instead of repeating the same 1-on-1 chat, blocked when either villager has `energy <= 18`). Auto-expands to `3–4` villager roundtables during active zone events or Town Bell gatherings.
+- **4-Point Guardrails (`agents/village_agent/guardrails.py`):**
+  1. `before_agent_callback` — direct prompt-injection (PIJ) detection + Cloud DLP PII tokenization.
+  2. `before_model_callback` — pre-model prompt inspection & Model Armor check.
+  3. `after_tool_callback` — indirect PIJ quarantine on retrieved memories.
+  4. `after_model_callback` — outbound DLP redaction, URL/markdown-image stripping, and memory-poisoning check.
+- **Circuit Breaker & `HALF_OPEN` Auto-Recovery:** 3-state breaker (`CLOSED` → `OPEN` after 2 failures → `HALF_OPEN` after `30s`). While `HALF_OPEN`, `cognitiveStatus` transparently stays `DEGRADED` until a single probe succeeds; `can_attempt_background_cognition()` permits unattended background tasks (capped to `1` pair at a time) to probe automatically so an unattended instance never deadlocks in `DEGRADED` mode.
+
+---
+
+## 5. Always-On Cloud Run, Timeouts & Persistence
+
+- **Always-On Execution:** Cloud Run runs with `min_instances=1`, `max_instances=1`, and `cpu_idle=false` (`--no-cpu-throttling`, instance-based billing). Closing the browser or disconnecting WebSocket/SSE **never pauses** the simulation; it continues at your exact selected speed (`1×`, `2×`, or `4×`) until you press Pause (`0×`) or Reset. On container restart/revision rollout, `FirestoreAuditStore.upsert_run` preserves the original `startedAt` and `initialConflicts` (stamping `resumedAt` instead).
+- **What happens if Cloud Run times out?**
+  - `timeoutSeconds` (`3600s` = 1 hour max) is strictly a **per-HTTP-request / per-WebSocket-connection** timeout — **not** a container lifetime limit. The `uvicorn` process and `asyncio` background simulation loop continue running independently when an idle WebSocket/SSE connection hits 3600s, and the browser automatically reconnects with exponential backoff (`1s → 15s`).
+  - **Container Recycle / Host Maintenance (`SIGTERM`):** Cloud Run grants a `10s` shutdown window. `flush_on_shutdown()` sets `_shutting_down=True`, cancels transient tasks, clears mid-chat locks/bubbles, saves the snapshot (including `day`, `gameMinute`, `speed`, `runId`, `savedSeq`), and flushes pending audit logs. The replacement `min_instances=1` instance loads the snapshot from Firestore and resumes automatically.
+  - **Hard Crash / OOM (`SIGKILL`):** Worst-case loss is at most `15s` of ticks (periodic snapshots save every `30` subticks = `15s`, plus immediately on every conversation, trade, pause, reset, and day rollover).
+  - **Rolling-Deploy Overlap Guard:** Every `WorldSnapshot` carries a chronological `runId`, monotonic `savedSeq`, and `writerId` (`K_REVISION-<uuid>`). `save_snapshot()` executes a transactional check rejecting stale writes from an outgoing revision (or an older pre-reset `runId`) during the ~10–30s deploy overlap.
+  - **Bounded Storage (1 MiB Firestore Safety):** On every day rollover, `bulletin_board` (`<= 20`), `active_events` (`<= 12`), `projects` (`<= 8`), `chronicle` (`<= 10`), `quests` (`<= 12`), `trade_ledger` (`<= 40`), `community_loans` (`<= 10`), and day-keyed dicts are pruned. Per-villager memories are stored in subcollections (`<= 200`/villager + `90d` `expireAt`).
+
+---
+
+## 6. Audio, TTS & Frontend UI
+
+- **Rendering:** HiDPI Phaser 3 canvas (`40×30`), procedural pixel-art tilesets & animated spritesheets, depth-sorted roofs, day/night tinting, weather overlays, camera pan/zoom, clamped speech bubbles, and activity badges.
+- **Live Voice (`gemini-3.8-flash-tts`, fallback `gemini-3.8-flash-lite-tts`):** 11 gender-matched consistent voices returning 24 kHz WAV with LRU caching (`64` entries) and pure verbatim synthesis (no spoken instruction prefixes).
+- **Music & Spatial SFX:**
+  - `3` bundled Kevin MacLeod MP3 tracks (`frontend/public/music/`) with non-repeating shuffle, auto-advance, Skip button, and `30%` TTS ducking.
+  - `12` preloaded seamless spatial SFX MP3 clips (`frontend/public/sfx/`): creek, festival, forge, inn hearth, library, park birds, square bustle, workshop, chime, town bell, rain, thunder.
+- **Audio Mixer:** Top-bar **🎚️ Mixer** popover with independent `0–100%` sliders and mute toggles for **Music**, **SFX**, and **Voice**, persisted in `localStorage`.
+
+---
+
+## 7. Complete REST, SSE & WebSocket API Reference
+
+All `/api/*` and `/ws/*` endpoints require IAP authentication (bypassed only when `ENV=local` and `K_SERVICE` is unset). Routes marked **Director** additionally require the caller to be in `DIRECTOR_ALLOWED_EMAILS` (when configured). Append `?world_id=<slug>` (or `X-World-Id`) on supported endpoints to operate in an isolated in-memory sandbox (up to `5` LRU sandboxes).
+
+### Health
+| Method | Path | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/health` | Probe / IAP | Fast (`<1ms`, zero DB I/O) liveness + `simDay`, `gameMinute`, `simSpeed`, `runId`, `writerId`, `lastTickAt`, `lastTickAgeSec`, `auditLogEnabled`, `auditEventsWritten`, `auditEventsDropped`. |
+| `GET` | `/healthz` | Probe / IAP | Startup/readiness probe checking repository health and `cognitiveStatus` (`200` or `503 UPSTREAM_UNAVAILABLE_DEGRADED`). |
+
+### World & Civic
+| Method | Path | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/world/map` | User | Full `40×30` tile layers, walkability matrix, and 12 zone metadata objects. |
+| `GET` | `/api/v1/world/state` | User | Current `WorldSnapshot` (clock, villagers, weather, market, conflicts, projects, alliances, steward, loans, etc.). |
+| `GET` | `/api/v1/world/items` | User | 10-item `ITEM_CATALOG` metadata. |
+| `GET` | `/api/v1/world/relationships` | User | All pairwise `RelationshipEdge` records. |
+| `GET` | `/api/v1/world/chronicle` | User | Rolling *Willowbrook Chronicle* editions (last 10). |
+| `GET` | `/api/v1/world/bulletin` | User | Pinned Town Square bulletin board notices (last 20). |
+| `POST` | `/api/v1/world/bulletin` | User | Post a notice (`{title, body, zoneId?}`). |
+| `POST` | `/api/v1/world/control` | **Director** | Set simulation speed (`{speed: 0\|1\|2\|4}`). Supports `X-Idempotency-Key`. |
+| `POST` | `/api/v1/world/reset` | **Director** | Reset world to Day 1 `06:00` (`{confirm: true}`). Starts at `RESET_DEFAULT_SPEED` (`0`). Preserves `audit_runs/`. Supports `X-Idempotency-Key`. |
+| `POST` | `/api/v1/world/projects/{project_id}/contribute` | User | Contribute an item (`itemId`) and/or `goldAmount` to an active Guild Project. |
+| `POST` | `/api/v1/world/steward/endorse` | User | Endorse a candidate (`{candidateId}`) for the current season's Steward Election. |
+
+### Economy, Social & Quests
+| Method | Path | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/world/market` | User | Live prices, trade ledger, volume, inflation index, player & villager wallets. |
+| `POST` | `/api/v1/world/market/buy` | User | Buy item from villager (`{villagerId, itemId, quantity, note?}`). |
+| `POST` | `/api/v1/world/market/sell` | User | Sell item to villager (`{villagerId, itemId, quantity, note?}`). |
+| `GET` | `/api/v1/world/conflicts` | User | Active & resolved `MAJOR` and `EMERGENT` conflicts. |
+| `POST` | `/api/v1/world/conflicts/{conflict_id}/mediate` | User | Mediate or side (`{stance: "BACK_A"\|"BACK_B"\|"COMPROMISE", note?}`). |
+| `GET` | `/api/v1/world/quests` | User | Open, active, and completed quests + player inventory. |
+| `POST` | `/api/v1/world/quests/{quest_id}/accept` | User | Accept an open quest. |
+| `POST` | `/api/v1/world/quests/{quest_id}/complete` | User | Complete an active quest (transfers required item & awards reward). |
+
+### Director Controls
+| Method | Path | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/v1/world/events` | **Director** | Inject a world event (`{title, description, kind, zoneId, durationMinutes, weatherOverride?, startMinute?, scheduledDay?}`). |
+| `POST` | `/api/v1/world/weather` | **Director** | Override weather (`{condition, description?}`). |
+
+### Player Avatar & Villagers
+| Method | Path | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/v1/player/move` | User | Move Rowan via `(x, y)`, `zoneId`, or `direction` (`up\|down\|left\|right`). |
+| `POST` | `/api/v1/player/ring-bell` | User | Ring Town Square bell to summon nearby villagers. |
+| `GET` | `/api/v1/villagers/{villager_id}/memories` | User | List villager episodic memories (`?limit=10`, max 40). |
+| `POST` | `/api/v1/villagers/{villager_id}/gift` | User | Gift an inventory item (`{itemId, note?}`). |
+| `POST` | `/api/v1/villagers/{villager_id}/chat` | User | Chat with a villager (`{message}`). Rate-limited `10 req/min`. Supports `X-Idempotency-Key`. |
+
+### External AI Agent API (UI-as-API)
+| Method | Path | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/agent/observation` | User | Snapshot + structured action affordances for headless agents. |
+| `GET` | `/api/v1/agent/history` | User | Dialogue, events, chronicle, relationships, adapted schedules, beliefs, core memories, market, conflicts, wallets, wants. |
+| `GET` | `/api/v1/agent/feedback` | User | List submitted agent/QA bug reports and suggestions. |
+| `POST` | `/api/v1/agent/feedback` | User | File a `BUG_REPORT` or `FEATURE_SUGGESTION`. |
+| `POST` | `/api/v1/agent/act` | User | Unified action dispatch (`control`, `move`, `ring_bell`, `chat`, `gift`, `buy`, `sell`, `mediate_conflict`, `post_bulletin`, `inject_event`, `set_weather`, `accept_quest`, `complete_quest`, `submit_feedback`, `step_ticks`, `reset`). |
+| `GET` | `/api/v1/agent/stream` | User | Real-time SSE stream (`world_snapshot`, `world_tick`, `dialogue_turn`, `market_trade`, `conflict_update`, `bulletin_post`, `world_event`, `weather_change`, `town_bell`, `agent_feedback`). |
+| `GET` | `/api/v1/docs/agent-api` | User | Markdown guide (`docs/AGENT_PLAYABLE_API.md`). |
+
+### Voice & Realtime WebSocket
+| Method | Path | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/tts/voices` | User | Catalog of all 11 gender-matched Gemini TTS voices. |
+| `POST` | `/api/v1/tts/speak` | User | Synthesize `audio/wav` (`{speakerId, text, mood?}`). Rate-limited `24 req/min`. |
+| `WS` | `/ws/world` | User | Realtime bidirectional socket (4 KiB max msg, `ping` → `{"type":"pong"}`, broadcasts snapshots/ticks/events). |
+
+OpenAPI interactive schema is served at `/openapi.json` and `/docs` when authenticated.
+
+---
+
+## 8. Configuration Reference (`.env`)
+
+Copy [`.env.example`](./.env.example) → `.env` (never commit `.env`).
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `ENV` | `local` | Runtime environment (`local`, `nonprod`, `prod`). |
+| `STORAGE_BACKEND` | `sqlite` | `sqlite` (local) or `firestore` (GCP). |
+| `LOCAL_SQLITE_PATH` | `./data/world_sim.sqlite3` | SQLite file path when `STORAGE_BACKEND=sqlite`. |
+| `FIRESTORE_DATABASE` | `(default)` | Firestore database name. |
+| `GOOGLE_CLOUD_PROJECT` | — | GCP project ID for Vertex AI, Firestore, DLP, Model Armor. |
+| `GCP_REGION` / `AI_REGION` | `asia-southeast1` | Primary GCP region. |
+| `MODEL_LOCATION` | `global` | Vertex AI location (`global` uses `MODEL_ORCHESTRATOR`, else `MODEL_REGIONAL_FALLBACK`). |
+| `MODEL_ORCHESTRATOR` | `gemini-4-hydrogen` | Primary Gemini 4 model ID. |
+| `MODEL_REGIONAL_FALLBACK` | `gemini-4-argon` | Regional fallback model ID. |
+| `THINKING_LEVEL_DIALOGUE` | `LOW` | `LOW`, `MEDIUM`, `HIGH`, or `XHIGH`. |
+| `MODEL_MAX_OUTPUT_TOKENS` | `1024` | Clamped `256..2048`. |
+| `GEMINI_TTS_MODEL` | `gemini-3.8-flash-tts` | Primary TTS model (`GEMINI_TTS_FALLBACK_MODEL=gemini-3.8-flash-lite-tts`). |
+| `IAP_AUDIENCE` | — | Expected IAP JWT audience on Cloud Run. |
+| `DIRECTOR_ALLOWED_EMAILS` | — | Comma-separated emails allowed to call Director routes (control/reset/events/weather). |
+| `MODEL_ARMOR_TEMPLATE` | `""` | Optional Model Armor template resource name. |
+| `DLP_DEIDENTIFY_TEMPLATE` / `DLP_INSPECT_TEMPLATE` | `""` | Optional Cloud DLP templates. |
+| `REQUIRE_LIVE_MODEL_ARMOR` | `false` (`true` in prod) | Fail closed if `MODEL_ARMOR_TEMPLATE` is unset. |
+| `RESET_DEFAULT_SPEED` | `0` | Speed immediately after `/api/v1/world/reset` (`0`=paused, `1`, `2`, `4`). |
+| `DETAILED_AUDIT_LOG_ENABLED` | `false` (`true` on nonprod Cloud Run) | Master toggle for persistent detailed audit logging. |
+| `DETAILED_AUDIT_LOG_COLLECTION` | `audit_runs` | Isolated top-level Firestore collection (must not be `worlds`). |
+| `DETAILED_AUDIT_LOG_RETENTION_DAYS` | `30` | Days until `expireAt` TTL timestamp (`0` omits `expireAt`). |
+| `DETAILED_AUDIT_LOG_INCLUDE_PROMPTS` | `true` | Store full post-DLP-sanitized `systemPrompt`, `userPrompt`, and `rawResponse`. |
+| `DETAILED_AUDIT_LOG_SNAPSHOT_INTERVAL_MINUTES` | `60` | In-game minutes between periodic full `state_snapshot` docs (`0` disables). |
+| `DETAILED_AUDIT_LOG_MAX_PROMPT_CHARS` | `16000` | Per-field truncation cap (`500..100000`); records original char length + `truncated` flag. |
+| `DISABLE_BG_LOOP` | `false` | Set `true` in unit tests to disable the 2 Hz background loop. |
+| `NONPROD_MIN_INSTANCES` / `NONPROD_MAX_INSTANCES` | `1` / `1` | Non-prod Cloud Run scaling (always-on single-writer). |
+| `PROD_MIN_INSTANCES` / `PROD_MAX_INSTANCES` | `1` / `1` | Prod Cloud Run scaling. |
+
+---
+
+## 9. Detailed Firestore Audit Logging & Troubleshooting Guide
+
+When `DETAILED_AUDIT_LOG_ENABLED=true`, World-Sim records every Gemini LLM prompt/response, dialogue turn, player interaction, trade, conflict change, relationship shift, emotion shift, schedule mutation, civic event, lifecycle event, and periodic full state snapshot via a non-blocking, batched background worker (`25` docs/batch, `1s` flush, `2,500`-item bounded queue). **Audit writes can never block or crash the simulation.**
+
+### 9.1 Turning Logging On or Off
+- **Local (`.env`):** Set `DETAILED_AUDIT_LOG_ENABLED=true` (or `false`) and restart `uvicorn`.
+- **Cloud Run (without rebuilding):**
+  ```bash
+  # Turn OFF
+  gcloud run services update world-sim-gateway-nonprod \
+    --project=world-sim-np-202612 --region=asia-southeast1 \
+    --update-env-vars=DETAILED_AUDIT_LOG_ENABLED=false
+
+  # Turn ON (with metadata-only LLM logs to cut storage size)
+  gcloud run services update world-sim-gateway-nonprod \
+    --project=world-sim-np-202612 --region=asia-southeast1 \
+    --update-env-vars=DETAILED_AUDIT_LOG_ENABLED=true,DETAILED_AUDIT_LOG_INCLUDE_PROMPTS=false
+  ```
+- **Via Cloud Build deploy:** Override `_DETAILED_AUDIT_LOG_ENABLED=false` in `--substitutions`.
+
+### 9.2 Schema & Why Logs Survive Resets
+Active game state lives under `worlds/{worldId}`. Detailed audit logs live in a **separate top-level collection** (`audit_runs` by default, validated never to equal `worlds`), so `clear_world()` during `/api/v1/world/reset` **never touches it**. Each reset marks the previous run with `endedAt`, `endReason: "reset"`, and `endSummary`, then creates a new `runId` linked via `previousRunId`.
+
+**Zero composite indexes are required:**
+- **Run document:** `audit_runs/{runId}` (where `runId = run-YYYYMMDDTHHMMSSffffffZ-<8hex>`)
+  - `runId`, `worldId`, `revision`, `writerId`, `env`, `startedAt`, `endedAt`, `endReason`, `previousRunId`, `lastEventAt`, `lastDay`, `lastGameMinute`, `eventCount`, `llmCallCount`, `dialogueCount`, `tradeCount`, `initialConflicts`, `metadata`, `endSummary`, `expireAt`.
+- **Event subcollection:** `audit_runs/{runId}/events/{seq:08d}-{6hex}`
+  - `eventId`, `seq`, `runId`, `worldId`, `recordedAt`, `day`, `gameMinute`, `clock`, `speed`, `category`, `eventType`, `actorIds`, `summary`, `payload`, `expireAt`.
+- **Local SQLite mirror:** Uses separate `audit_runs` and `audit_events` tables in `LOCAL_SQLITE_PATH` (also untouched by `clear_world()`).
+- **Privacy (SAIF-EDH):** Stored Gemini prompts and responses are strictly **post-DLP-sanitized** (`before_agent_callback` / `before_model_callback` / `after_model_callback`).
+
+### 9.3 Event Categories & Types
+| Category | `eventType` values | What's inside `payload` |
+| :--- | :--- | :--- |
+| `lifecycle` | `run_started`, `run_resumed`, `run_reset`, `speed_changed`, `shutdown_flush` | `writerId`, `previousRunId`, `initialConflicts`, speed transition, final run summary |
+| `llm_call` | `generate_npc_dialogue_turn`, `evaluate_npc_conversation_outcome`, `generate_player_reaction`, `plan_next_day_schedule`, `generate_dynamic_world_scenario` | `modelId`, `thinkingLevel`, `status`, `attempts`, `latencyMs`, `tokenUsage`, `error`, `systemPrompt`, `userPrompt`, `rawResponse` (when `INCLUDE_PROMPTS=true`) |
+| `dialogue` | `npc_turn`, `npc_conversation_outcome`, `player_chat` | Full turn text, `conversationId`, moods/valence, reaction deltas, `tradeNote`, `adaptationNotes` |
+| `player_interaction` | `market_buy`, `market_sell`, `conflict_mediate`, `bulletin_post`, `inject_event`, `set_weather`, `gift`, `quest_accept`, `quest_complete`, `player_move`, `ring_bell`, `project_contribute`, `steward_endorse`, `submit_feedback`, `agent_act_*` | `caller` email + sanitized parameters & result |
+| `trade` | `npc_trade`, `meal`, `wholesale`, `barter`, `player_buy`, `player_sell`, `loan_issued`, `loan_repaid` | Full `TradeTransaction` or `CommunityLoan` |
+| `conflict` | `conflict_created`, `conflict_updated` | `previous` & `current` tension, status, crisisLevel, `sideAIds`, `sideBIds`, `winningSide` |
+| `relationship` | `relationship_changed` | `sourceId`, `targetId`, `previous`, `current`, `deltaAffinity`, `deltaTrust` |
+| `emotion` | `emotion_changed` | Emitted on mood label change or `|Δvalence| >= 8`; includes `emotionDrivers`, `gold`, `needs` |
+| `schedule` | `schedule_mutation`, `next_day_replan` | Adaptation reason/summary or nightly reflection |
+| `civic` | `weather_changed`, `bulletin_posted`, `world_event_created`, `chronicle_published`, `alliance_formed`, `project_progress`, `project_completed`, `steward_elected`, `harvest_fair_completed` | Full corresponding domain object |
+| `state_snapshot` | `snapshot_run_started`, `snapshot_run_resumed`, `snapshot_periodic`, `snapshot_before_reset`, `snapshot_shutdown` | Full compact world state (all villagers, wallets, needs, wants, beliefs, market, conflicts, relationships, alliances, steward, loans, projects) |
+
+### 9.4 Investigating Logs with `scripts/inspect_audit_logs.py`
+Authenticate ADC once (`gcloud auth application-default login`), then run *(automatically uses the Firestore Python SDK if installed, or falls back seamlessly to the Firestore REST API v1 using `google-auth` + `urllib` with zero extra packages)*:
+
 ```bash
-# 1. Configure local environment (set GOOGLE_CLOUD_PROJECT for live Gemini 4 Hydrogen via Vertex AI ADC)
+# 1. List all runs (including ended runs from BEFORE a reset!)
+.venv/bin/python scripts/inspect_audit_logs.py --project world-sim-np-202612 runs
+
+# 2. High-level summary of a run (event counts, LLM latency/tokens, Gini wealth, mood/conflict breakdown)
+.venv/bin/python scripts/inspect_audit_logs.py --project world-sim-np-202612 summary --run latest
+# Or inspect a specific older run from step 1:
+.venv/bin/python scripts/inspect_audit_logs.py --project world-sim-np-202612 summary --run run-20261222T060000000000Z-a1b2c3d4
+
+# 3. Inspect exact Gemini system/user prompts and raw responses
+.venv/bin/python scripts/inspect_audit_logs.py --project world-sim-np-202612 prompts \
+  --run latest --actor clara-baker --day 3 --limit 5
+
+# 4. Trace why two villagers fell out (dialogue + conflict + relationship + emotion timeline)
+.venv/bin/python scripts/inspect_audit_logs.py --project world-sim-np-202612 events \
+  --run latest --category dialogue,conflict,relationship,emotion --actor bram-blacksmith --min-day 2 --max-day 4 --limit 60
+
+# 5. Inspect all trades & loans (full JSON payloads)
+.venv/bin/python scripts/inspect_audit_logs.py --project world-sim-np-202612 events \
+  --run latest --category trade --limit 30 --full
+
+# 6. Find LLM errors or guardrail blocks
+.venv/bin/python scripts/inspect_audit_logs.py --project world-sim-np-202612 events \
+  --run latest --category llm_call --search '"status": "error"' --full
+
+# 7. Export an entire run to JSONL for offline analysis (Python / jq)
+.venv/bin/python scripts/inspect_audit_logs.py --project world-sim-np-202612 export \
+  --run latest --out /tmp/willowbrook_run.jsonl
+
+# 8. Inspect local SQLite audit logs instead of Firestore
+.venv/bin/python scripts/inspect_audit_logs.py --backend sqlite --sqlite ./data/world_sim.sqlite3 runs
+```
+
+### 9.5 Inspecting in Google Cloud Console (Firestore Studio)
+1. Open **Google Cloud Console → Firestore → Databases → `(default)` → Data** for project `world-sim-np-202612`.
+2. Open the **`audit_runs`** collection. Sort/browse documents by `runId` (newest timestamps are at the bottom, or filter/order by `startedAt DESC`).
+3. Click any run document to check `startedAt`, `endedAt`, `previousRunId`, `eventCount`, `llmCallCount`, and `initialConflicts`.
+4. Expand its **`events`** subcollection; documents are lexicographically ordered by `seq` (`00000001-...`). Add a single-field filter such as `category == "llm_call"` or `actorIds array-contains "clara-baker"` or `day == 4` (no composite index needed).
+
+### 9.6 Quick One-Liner Python Query & Firestore TTL Policy
+```bash
+# Quick check of audit health counters on the live Cloud Run instance (via IAP or local):
+curl -s http://127.0.0.1:8000/health | jq '{runId, simDay, simSpeed, auditLogEnabled, auditEventsWritten, auditEventsDropped}'
+
+# Enable automatic Firestore TTL cleanup using `expireAt` (one-time per project):
+gcloud firestore fields ttls update expireAt \
+  --project=world-sim-np-202612 --database='(default)' \
+  --collection-group=events --enable-ttl
+
+gcloud firestore fields ttls update expireAt \
+  --project=world-sim-np-202612 --database='(default)' \
+  --collection-group=audit_runs --enable-ttl
+
+# Check Cloud Run container/application logs for warnings or slow ticks:
+gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="world-sim-gateway-nonprod" AND severity>=WARNING' \
+  --project=world-sim-np-202612 --limit=50 --format='table(timestamp,severity,textPayload)'
+```
+
+---
+
+## 10. Local Development, Testing & Deployment
+
+### Run Locally
+```bash
 cp .env.example .env
-# Ensure Vertex AI ADC is authenticated:
 gcloud auth application-default login
 
-# 2. Run the FastAPI + Phaser 3 single-origin server (serves pre-built frontend/dist automatically)
-ENV=local STORAGE_BACKEND=sqlite GOOGLE_CLOUD_PROJECT="<YOUR_GCP_PROJECT>" \
+# Single-origin FastAPI + built Phaser 3 SPA (http://127.0.0.1:8000)
+ENV=local STORAGE_BACKEND=sqlite DETAILED_AUDIT_LOG_ENABLED=true \
+  GOOGLE_CLOUD_PROJECT="world-sim-np-202612" \
   .venv/bin/uvicorn world_sim.app:app --host 127.0.0.1 --port 8000
-# Open http://127.0.0.1:8000 in your browser!
 
-# Or run Vite HMR dev server alongside FastAPI:
-# Terminal 1: .venv/bin/uvicorn world_sim.app:app --host 127.0.0.1 --port 8000 --reload
-# Terminal 2: cd frontend && npm run dev   # http://127.0.0.1:5173
+# Optional Vite HMR dev server (Terminal 2, http://127.0.0.1:5173)
+cd frontend && npm run dev
 ```
 
-## Verification & Testing
+### Verification Suite
 ```bash
-.venv/bin/ruff check backend/ agents/ tests/
-.venv/bin/mypy backend/ agents/
+.venv/bin/ruff check backend/ agents/ evals/ tests/ scripts/
+.venv/bin/mypy backend/ agents/ evals/
 .venv/bin/pytest -v
-cd frontend && npm run test && npm run build
+PYTHONPATH=backend:. .venv/bin/python evals/run_eval.py
+cd frontend && npm run typecheck && npm run test && npm run build
 ```
 
-## Deploy to a Dedicated New GCP Project (Phase 3)
+### Deploy to Non-Prod (Cloud Build — Always via `cloudbuild.yaml`)
 ```bash
-./scripts/bootstrap-gcp-project.sh --project world-sim-nonprod-001 --billing <BILLING_ACCOUNT_ID>
-# Then deploy via Cloud Build (`cloudbuild.yaml`) + Terraform Infrastructure Manager (`terraform/`).
+SHA="$(git rev-parse --short HEAD)"
+BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+gcloud builds submit --config=cloudbuild.yaml \
+  --project=world-sim-np-202612 --region=asia-southeast1 \
+  --substitutions="_BUILD_TAG=v213-${SHA},_MERGED_BRANCH=${BRANCH}" .
 ```
+For provisioning a brand-new GCP project, run `./scripts/bootstrap-gcp-project.sh` and apply `terraform/` (which configures Pattern 1B Direct IAP, `min_instance_count=1`, `max_instance_count=1`, `cpu_idle=false`, and `timeout=3600s`). Never push directly to `main` or promote to `prod` without a reviewed PR and `GATE_3_PROD_DEPLOY`.
 
-## Governance & Specifications
+---
+
+## 11. Governance & Specifications
 - **Unified Feature SDD:** [`specs/features/SPEC-20261221-WORLD-SIM-UNIFIED.md`](./specs/features/SPEC-20261221-WORLD-SIM-UNIFIED.md)
 - **Re-Baselined System Spec:** [`specs/baseline/world-sim-baseline.md`](./specs/baseline/world-sim-baseline.md)
+- **Agent-Playable API Guide:** [`docs/AGENT_PLAYABLE_API.md`](./docs/AGENT_PLAYABLE_API.md)
 - **WAF & SAIF 2.0 Review:** [`docs/waf-saif-review_world-sim.md`](./docs/waf-saif-review_world-sim.md)
 - **Architecture:** [`docs/world-sim-architecture.md`](./docs/world-sim-architecture.md) & [`docs/world-sim-architecture.html`](./docs/world-sim-architecture.html)
 - **Progress Report:** [`specs/plan/PROGRESS_REPORT_20261221.md`](./specs/plan/PROGRESS_REPORT_20261221.md)

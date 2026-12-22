@@ -36,6 +36,16 @@ substitutions:
   _ENFORCE_CVE_SCAN: "true"
   _IAP_PROGRAMMATIC_CLIENT_ID: ""  # Optional custom OAuth client ID registered in IAP programmaticClients
   _BUILD_TAG: "manual"
+  _MIN_INSTANCES: "1"              # Always-on single-writer instance so background sim runs without a browser
+  _MAX_INSTANCES: "1"
+  _REQUEST_TIMEOUT: "3600"         # Per-HTTP/WS timeout (s); reduces WebSocket reconnects without affecting bg loop
+  _RESET_DEFAULT_SPEED: "0"        # Start paused (0x) after /api/v1/world/reset until Play is pressed
+  _DETAILED_AUDIT_LOG_ENABLED: "true"
+  _DETAILED_AUDIT_LOG_COLLECTION: "audit_runs"
+  _DETAILED_AUDIT_LOG_RETENTION_DAYS: "30"
+  _DETAILED_AUDIT_LOG_INCLUDE_PROMPTS: "true"
+  _DETAILED_AUDIT_LOG_SNAPSHOT_INTERVAL_MINUTES: "60"
+  _DETAILED_AUDIT_LOG_MAX_PROMPT_CHARS: "16000"
 
 options:
   requestedVerifyOption: VERIFIED
@@ -251,15 +261,15 @@ steps:
           --format='value(status.latestReadyRevisionName)' 2>/dev/null || true)"
         echo "$${PREV_REV}" > /workspace/.previous_cloud_run_rev
 
-        MAX_INST_FLAG=""
-        if [[ "${_ENVIRONMENT}" == "nonprod" ]]; then
-          MAX_INST_FLAG="--max-instances=1"
-        fi
         gcloud run services update "${_SERVICE_NAME}" \
           --project="${_GCP_PROJECT}" \
           --region="${_GCP_REGION}" \
           --image="$${IMAGE_PINNED}" \
-          $${MAX_INST_FLAG} \
+          --min-instances="${_MIN_INSTANCES}" \
+          --max-instances="${_MAX_INSTANCES}" \
+          --no-cpu-throttling \
+          --timeout="${_REQUEST_TIMEOUT}" \
+          --update-env-vars="RESET_DEFAULT_SPEED=${_RESET_DEFAULT_SPEED},DETAILED_AUDIT_LOG_ENABLED=${_DETAILED_AUDIT_LOG_ENABLED},DETAILED_AUDIT_LOG_COLLECTION=${_DETAILED_AUDIT_LOG_COLLECTION},DETAILED_AUDIT_LOG_RETENTION_DAYS=${_DETAILED_AUDIT_LOG_RETENTION_DAYS},DETAILED_AUDIT_LOG_INCLUDE_PROMPTS=${_DETAILED_AUDIT_LOG_INCLUDE_PROMPTS},DETAILED_AUDIT_LOG_SNAPSHOT_INTERVAL_MINUTES=${_DETAILED_AUDIT_LOG_SNAPSHOT_INTERVAL_MINUTES},DETAILED_AUDIT_LOG_MAX_PROMPT_CHARS=${_DETAILED_AUDIT_LOG_MAX_PROMPT_CHARS}" \
           --quiet
 
         gcloud run services update-traffic "${_SERVICE_NAME}" \

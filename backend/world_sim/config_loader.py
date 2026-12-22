@@ -3,12 +3,36 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 _ALLOWED_IAM_PRINCIPAL_RE = re.compile(r"^(user|group|serviceAccount|domain):[^\s,]+$")
 _VALID_GCP_PROJECT_RE = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+_VALID_COLLECTION_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{1,62}$")
+
+
+class AuditLogConfig(BaseModel):
+    """Configuration for toggleable persistent detailed audit logging (Firestore / SQLite)."""
+
+    enabled: bool = False
+    collection: str = Field(default="audit_runs")
+    retention_days: int = Field(default=30, ge=0, le=3650)
+    include_prompts: bool = True
+    snapshot_interval_minutes: int = Field(default=60, ge=0, le=1440)
+    max_prompt_chars: int = Field(default=16000, ge=500, le=100000)
+
+    @field_validator("collection")
+    @classmethod
+    def _validate_collection(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not _VALID_COLLECTION_RE.match(cleaned) or cleaned == "worlds":
+            raise ValueError(
+                f"Invalid DETAILED_AUDIT_LOG_COLLECTION {v!r}: must be alphanumeric/_/- and distinct from 'worlds'"
+            )
+        return cleaned
 
 
 class EnvironmentBlock(BaseModel):
@@ -71,6 +95,50 @@ def parse_env_file(path: Path) -> dict[str, str]:
         k, v = line.split("=", 1)
         values[k.strip()] = v.strip().strip('"').strip("'")
     return values
+
+
+def parse_bool_env(raw: str | None, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned in ("1", "true", "yes", "on"):
+        return True
+    if cleaned in ("0", "false", "no", "off", ""):
+        return False
+    return default
+
+
+def load_audit_log_config(env_map: Mapping[str, str]) -> AuditLogConfig:
+    """Parse detailed audit logging parameters from `.env` or `os.environ`."""
+    def _int_val(key: str, default: int) -> int:
+        raw = env_map.get(key, "").strip()
+        if not raw:
+            return default
+        try:
+            return int(raw)
+        except ValueError:
+            return default
+
+    return AuditLogConfig(
+        enabled=parse_bool_env(env_map.get("DETAILED_AUDIT_LOG_ENABLED"), default=False),
+        collection=env_map.get("DETAILED_AUDIT_LOG_COLLECTION", "audit_runs").strip() or "audit_runs",
+        retention_days=max(0, min(3650, _int_val("DETAILED_AUDIT_LOG_RETENTION_DAYS", 30))),
+        include_prompts=parse_bool_env(env_map.get("DETAILED_AUDIT_LOG_INCLUDE_PROMPTS"), default=True),
+        snapshot_interval_minutes=max(0, min(1440, _int_val("DETAILED_AUDIT_LOG_SNAPSHOT_INTERVAL_MINUTES", 60))),
+        max_prompt_chars=max(500, min(100000, _int_val("DETAILED_AUDIT_LOG_MAX_PROMPT_CHARS", 16000))),
+    )
+
+
+def load_reset_default_speed(env_map: Mapping[str, str]) -> Literal[0, 1, 2, 4]:
+    """Return validated simulation speed applied after `/api/v1/world/reset` (default 0 = paused)."""
+    raw = env_map.get("RESET_DEFAULT_SPEED", "0").strip()
+    if raw == "1":
+        return 1
+    if raw == "2":
+        return 2
+    if raw == "4":
+        return 4
+    return 0
 
 
 def load_unified_config(env_map: dict[str, str]) -> UnifiedDeploymentConfig:

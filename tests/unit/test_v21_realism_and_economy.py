@@ -244,9 +244,12 @@ async def test_p1_rumor_debunking_villager_events_group_chat_and_core_memories(
     assert len(turns) == 3
     assert {t.speaker_id for t in turns} == {clara.id, mei.id, tariq.id}
 
-    # Rumor debunked -> player trust penalized!
+    # Rumor debunked -> Clara's directed trust in player penalized (-10); player -> Clara stays unchanged (v2.16)!
+    from world_sim.living_world import get_directed_trust
+
     assert clara.beliefs[0].debunked is True
-    assert player_edge_before.trust == trust_before - 10
+    assert get_directed_trust(player_edge_before, "clara-baker", "player") == trust_before - 10
+    assert get_directed_trust(player_edge_before, "player", "clara-baker") == trust_before
 
     # Villager-initiated event created and capped at <= 1/day
     npc_events = [e for e in sim.active_events if e.event_id.startswith("evt-npc-")]

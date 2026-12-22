@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
@@ -16,6 +17,22 @@ FIRESTORE_TIMEOUT_SEC = 5.0
 FIRESTORE_BATCH_LIMIT = 400
 RETENTION_DAYS = 90
 MAX_MEMORIES_PER_VILLAGER = 200
+
+
+def _is_stale_snapshot_write(prev_snap: dict[str, object], incoming: WorldSnapshot) -> bool:
+    """Reject stale writes during rolling deploys so an outgoing revision cannot clobber newer state."""
+    prev_run = str(prev_snap.get("runId") or "")
+    prev_seq_raw = prev_snap.get("savedSeq")
+    prev_seq = int(prev_seq_raw) if isinstance(prev_seq_raw, int | float | str) and str(prev_seq_raw).isdigit() else 0
+    prev_writer = prev_snap.get("writerId")
+    if prev_run and incoming.run_id and prev_run != incoming.run_id:
+        # Both timestamped `run-<UTC>-<hex>` IDs compare chronologically; reject an older run overwriting a newer reset.
+        return prev_run.startswith("run-2") and incoming.run_id.startswith("run-2") and prev_run > incoming.run_id
+    if prev_run == incoming.run_id:
+        if prev_writer and incoming.writer_id and prev_writer != incoming.writer_id:
+            return prev_seq >= incoming.saved_seq
+        return prev_seq > incoming.saved_seq
+    return False
 
 
 class WorldRepository(Protocol):
@@ -96,6 +113,22 @@ class SqliteWorldRepository:
     def save_snapshot(self, snapshot: WorldSnapshot) -> None:
         payload = snapshot.model_dump_json(by_alias=True)
         with self._lock, self._conn:
+            if snapshot.saved_seq > 0:
+                existing = self._conn.execute(
+                    "SELECT payload_json FROM world_snapshots WHERE world_id = ?",
+                    (snapshot.world_id,),
+                ).fetchone()
+                if existing and _is_stale_snapshot_write(
+                    json.loads(existing["payload_json"]),
+                    snapshot,
+                ):
+                    logger.warning(
+                        "Skipping stale SQLite snapshot write (runId=%s seq=%d writer=%s)",
+                        snapshot.run_id,
+                        snapshot.saved_seq,
+                        snapshot.writer_id,
+                    )
+                    return
             self._conn.execute(
                 """
                 INSERT INTO world_snapshots(world_id, payload_json, updated_at)
@@ -258,11 +291,32 @@ class FirestoreWorldRepository:
         return WorldSnapshot.model_validate(data["snapshot"])
 
     def save_snapshot(self, snapshot: WorldSnapshot) -> None:
-        self._world_doc(snapshot.world_id).set(
-            {"snapshot": snapshot.model_dump(mode="json", by_alias=True)},
-            merge=True,
-            timeout=FIRESTORE_TIMEOUT_SEC,
-        )
+        doc_ref = self._world_doc(snapshot.world_id)
+        payload = snapshot.model_dump(mode="json", by_alias=True)
+        if snapshot.saved_seq <= 0:
+            doc_ref.set({"snapshot": payload}, merge=True, timeout=FIRESTORE_TIMEOUT_SEC)
+            return
+        from google.cloud import firestore
+
+        @firestore.transactional
+        def _txn_save(transaction: object) -> bool:
+            existing = doc_ref.get(transaction=transaction, timeout=FIRESTORE_TIMEOUT_SEC)
+            if existing.exists:
+                data = existing.to_dict() or {}
+                prev_snap = data.get("snapshot") if isinstance(data, dict) else None
+                if isinstance(prev_snap, dict) and _is_stale_snapshot_write(prev_snap, snapshot):
+                    return False
+            transaction.set(doc_ref, {"snapshot": payload}, merge=True)  # type: ignore[attr-defined]
+            return True
+
+        wrote = _txn_save(self._client.transaction())
+        if not wrote:
+            logger.warning(
+                "Skipping stale Firestore snapshot write (runId=%s seq=%d writer=%s)",
+                snapshot.run_id,
+                snapshot.saved_seq,
+                snapshot.writer_id,
+            )
 
     def append_dialogue(self, world_id: str, turn: DialogueTurn) -> None:
         doc_payload = turn.model_dump(mode="json", by_alias=True)

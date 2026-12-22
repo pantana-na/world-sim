@@ -63,6 +63,15 @@ export interface RelationshipEdge {
   affinity: number;
   trust: number;
   label: string;
+  hostilityTier?: 'NORMAL' | 'RIVAL' | 'HOSTILE';
+  forwardAffinity?: number | null;
+  reverseAffinity?: number | null;
+  forwardTrust?: number | null;
+  reverseTrust?: number | null;
+  forwardLabel?: string | null;
+  reverseLabel?: string | null;
+  forwardGrudgeHidden?: boolean;
+  reverseGrudgeHidden?: boolean;
   interactions: number;
   lastGossip?: string | null;
 }
@@ -157,7 +166,7 @@ export interface TradeTransaction {
   quantity: number;
   unitPrice: number;
   totalGold: number;
-  kind: 'NPC_TRADE' | 'MEAL' | 'PLAYER_BUY' | 'PLAYER_SELL';
+  kind: 'NPC_TRADE' | 'MEAL' | 'PLAYER_BUY' | 'PLAYER_SELL' | 'WHOLESALE' | 'BARTER' | 'EXPORT';
   note?: string | null;
 }
 
@@ -166,6 +175,10 @@ export interface MarketState {
   tradeLedger: TradeTransaction[];
   totalVolumeGold: number;
   inflationIndex: number;
+  treasuryGold?: number;
+  totalExternalExportsGold?: number;
+  totalExternalSinksGold?: number;
+  totalMoneySupplyGold?: number;
   activeModifiers?: string[];
 }
 

@@ -220,19 +220,23 @@ class TradeTransaction(BaseModel):
     quantity: int = Field(ge=1, default=1)
     unit_price: int = Field(alias="unitPrice", ge=0)
     total_gold: int = Field(alias="totalGold", ge=0)
-    kind: Literal["NPC_TRADE", "MEAL", "PLAYER_BUY", "PLAYER_SELL", "WHOLESALE", "BARTER"] = "NPC_TRADE"
+    kind: Literal["NPC_TRADE", "MEAL", "PLAYER_BUY", "PLAYER_SELL", "WHOLESALE", "BARTER", "EXPORT"] = "NPC_TRADE"
     note: str | None = Field(default=None, max_length=180)
 
     model_config = ConfigDict(populate_by_name=True)
 
 
 class MarketState(BaseModel):
-    """Live village market quotes, rolling trade ledger, and macro indicators."""
+    """Live village market quotes, rolling trade ledger, and bounded semi-open macro indicators (v2.16)."""
 
     prices: dict[str, MarketPriceEntry] = Field(default_factory=dict)
     trade_ledger: list[TradeTransaction] = Field(alias="tradeLedger", default_factory=list, max_length=40)
     total_volume_gold: int = Field(alias="totalVolumeGold", ge=0, default=0)
     inflation_index: float = Field(alias="inflationIndex", ge=0.5, le=2.5, default=1.0)
+    treasury_gold: int = Field(alias="treasuryGold", ge=0, default=0)
+    total_external_exports_gold: int = Field(alias="totalExternalExportsGold", ge=0, default=0)
+    total_external_sinks_gold: int = Field(alias="totalExternalSinksGold", ge=0, default=0)
+    total_money_supply_gold: int = Field(alias="totalMoneySupplyGold", ge=0, default=1045)
     active_modifiers: list[str] = Field(alias="activeModifiers", default_factory=list, max_length=12)
 
     model_config = ConfigDict(populate_by_name=True)
@@ -263,6 +267,7 @@ class VillageConflict(BaseModel):
     vote_tallies: dict[str, int] = Field(alias="voteTallies", default_factory=dict)
     votes_by_villager: dict[str, str] = Field(alias="votesByVillager", default_factory=dict)
     last_player_lobby_day: int | None = Field(alias="lastPlayerLobbyDay", default=None)
+    open_conflict_since_day: int | None = Field(alias="openConflictSinceDay", default=None)
     created_day: int = Field(alias="createdDay", ge=1, default=1)
     resolved_day: int | None = Field(alias="resolvedDay", default=None)
     resolution_note: str | None = Field(alias="resolutionNote", default=None, max_length=200)
@@ -296,6 +301,7 @@ class WorldContextBrief(BaseModel):
     alliance_summary: str | None = Field(alias="allianceSummary", default=None)
     craft_mastery_summary: str | None = Field(alias="craftMasterySummary", default=None)
     steward_summary: str | None = Field(alias="stewardSummary", default=None)
+    wealth_standing_summary: str | None = Field(alias="wealthStandingSummary", default=None)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -328,6 +334,10 @@ class NpcConversationOutcome(BaseModel):
     v2_schedule_change: ScheduleMutation | None = Field(alias="v2ScheduleChange", default=None)
     affinity_delta: int = Field(alias="affinityDelta", default=0, ge=-15, le=15)
     trust_delta: int = Field(alias="trustDelta", default=0, ge=-10, le=10)
+    v1_to_v2_affinity_delta: int | None = Field(alias="v1ToV2AffinityDelta", default=None, ge=-15, le=15)
+    v2_to_v1_affinity_delta: int | None = Field(alias="v2ToV1AffinityDelta", default=None, ge=-15, le=15)
+    v1_to_v2_trust_delta: int | None = Field(alias="v1ToV2TrustDelta", default=None, ge=-10, le=10)
+    v2_to_v1_trust_delta: int | None = Field(alias="v2ToV1TrustDelta", default=None, ge=-10, le=10)
     v1_belief_update: BeliefUpdate | None = Field(alias="v1BeliefUpdate", default=None)
     v2_belief_update: BeliefUpdate | None = Field(alias="v2BeliefUpdate", default=None)
     proposed_event: EventProposal | None = Field(alias="proposedEvent", default=None)
@@ -378,7 +388,12 @@ class WeatherState(BaseModel):
 
 
 class RelationshipEdge(BaseModel):
-    """Undirected pairwise affinity & trust between two entities (villager-villager or player-villager)."""
+    """Pairwise affinity & trust between two entities with optional asymmetric directed views (v2.15).
+
+    `affinity`/`trust`/`label`/`hostility_tier` hold the symmetric average for backward compatibility.
+    When an interaction affects one side more than the other, `forward_*` (`source_id -> target_id`)
+    and `reverse_*` (`target_id -> source_id`) capture each entity's independent feeling.
+    """
 
     source_id: str = Field(alias="sourceId", min_length=1, max_length=64)
     target_id: str = Field(alias="targetId", min_length=1, max_length=64)
@@ -386,6 +401,14 @@ class RelationshipEdge(BaseModel):
     trust: int = Field(default=35, ge=0, le=100)
     label: str = Field(default="Acquaintance", max_length=32)
     hostility_tier: Literal["NORMAL", "RIVAL", "HOSTILE"] = Field(alias="hostilityTier", default="NORMAL")
+    forward_affinity: int | None = Field(alias="forwardAffinity", default=None, ge=-100, le=100)
+    reverse_affinity: int | None = Field(alias="reverseAffinity", default=None, ge=-100, le=100)
+    forward_trust: int | None = Field(alias="forwardTrust", default=None, ge=0, le=100)
+    reverse_trust: int | None = Field(alias="reverseTrust", default=None, ge=0, le=100)
+    forward_label: str | None = Field(alias="forwardLabel", default=None, max_length=32)
+    reverse_label: str | None = Field(alias="reverseLabel", default=None, max_length=32)
+    forward_grudge_hidden: bool = Field(alias="forwardGrudgeHidden", default=False)
+    reverse_grudge_hidden: bool = Field(alias="reverseGrudgeHidden", default=False)
     interactions: int = Field(default=0, ge=0)
     last_gossip: str | None = Field(alias="lastGossip", default=None, max_length=200)
 
@@ -485,6 +508,8 @@ class PlayerAvatarState(BaseModel):
     reputation: int = Field(default=65, ge=0, le=100)
     inventory: dict[str, int] = Field(default_factory=dict)
     last_bell_minute: int = Field(alias="lastBellMinute", default=-1000)
+    daily_action_day: int = Field(alias="dailyActionDay", default=1, ge=1)
+    daily_action_counts: dict[str, int] = Field(alias="dailyActionCounts", default_factory=dict)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -547,6 +572,8 @@ class VillagerState(BaseModel):
     core_interests: list[str] = Field(alias="coreInterests", default_factory=list, max_length=4)
     wants: list[VillagerWant] = Field(default_factory=list, max_length=6)
     last_hunger_detour_minute: int = Field(alias="lastHungerDetourMinute", default=-1000)
+    daily_action_day: int = Field(alias="dailyActionDay", default=1, ge=1)
+    daily_action_counts: dict[str, int] = Field(alias="dailyActionCounts", default_factory=dict)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -558,6 +585,7 @@ class DialogueTurn(BaseModel):
     speaker_name: str = Field(alias="speakerName", min_length=1)
     listener_id: str = Field(alias="listenerId", min_length=1)
     text: str = Field(min_length=1, max_length=600)
+    game_day: int | None = Field(alias="gameDay", default=None)
     game_minute: int = Field(alias="gameMinute", ge=0, le=1439)
     created_at: str = Field(
         alias="createdAt",
@@ -646,7 +674,9 @@ class CommunityLoan(BaseModel):
     lender_id: str = Field(alias="lenderId", min_length=1, max_length=64)
     borrower_id: str = Field(alias="borrowerId", min_length=1, max_length=64)
     amount_gold: int = Field(alias="amountGold", ge=1, le=50, default=20)
+    interest_gold: int = Field(alias="interestGold", ge=0, le=20, default=0)
     issued_day: int = Field(alias="issuedDay", ge=1, default=1)
+    overdue_warned_day: int | None = Field(alias="overdueWarnedDay", default=None)
     repaid_day: int | None = Field(alias="repaidDay", default=None)
     status: Literal["ACTIVE", "REPAID"] = "ACTIVE"
 
@@ -675,6 +705,9 @@ class ProjectContributeRequest(BaseModel):
 
 class WorldSnapshot(BaseModel):
     world_id: str = Field(alias="worldId", default="willowbrook-v1")
+    run_id: str = Field(alias="runId", default="run-legacy")
+    saved_seq: int = Field(alias="savedSeq", default=0, ge=0)
+    writer_id: str | None = Field(alias="writerId", default=None)
     day: int = Field(ge=1, default=1)
     game_minute: int = Field(alias="gameMinute", ge=0, le=1439, default=360)
     speed: Literal[0, 1, 2, 4] = 1
@@ -701,6 +734,9 @@ class WorldSnapshot(BaseModel):
     community_loans: list[CommunityLoan] = Field(alias="communityLoans", default_factory=list)
     harvest_fair: HarvestFairResult | None = Field(alias="harvestFair", default=None)
     day_weather_counts: dict[str, int] = Field(alias="dayWeatherCounts", default_factory=dict)
+    day_dialogue_count: int = Field(alias="dayDialogueCount", default=0, ge=0)
+    last_autonomous_vote_day: int | None = Field(alias="lastAutonomousVoteDay", default=None)
+    player_daily_action_limits: dict[str, int] = Field(alias="playerDailyActionLimits", default_factory=dict)
 
     model_config = ConfigDict(populate_by_name=True)
 

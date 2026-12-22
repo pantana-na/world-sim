@@ -479,6 +479,223 @@ def hostility_tier_for_affinity(affinity: int) -> str:
     return "NORMAL"
 
 
+def get_directed_affinity(edge: RelationshipEdge, from_id: str, to_id: str) -> int:
+    """Return `from_id`'s directed affinity toward `to_id`, falling back to symmetric `edge.affinity`."""
+    if edge.source_id == from_id and edge.target_id == to_id:
+        return edge.forward_affinity if edge.forward_affinity is not None else edge.affinity
+    if edge.target_id == from_id and edge.source_id == to_id:
+        return edge.reverse_affinity if edge.reverse_affinity is not None else edge.affinity
+    return edge.affinity
+
+
+def get_directed_trust(edge: RelationshipEdge, from_id: str, to_id: str) -> int:
+    """Return `from_id`'s directed trust toward `to_id`, falling back to symmetric `edge.trust`."""
+    if edge.source_id == from_id and edge.target_id == to_id:
+        return edge.forward_trust if edge.forward_trust is not None else edge.trust
+    if edge.target_id == from_id and edge.source_id == to_id:
+        return edge.reverse_trust if edge.reverse_trust is not None else edge.trust
+    return edge.trust
+
+
+def lookup_directed_affinity(
+    edges: list[RelationshipEdge],
+    from_id: str,
+    to_id: str,
+    default: int = 15,
+) -> int:
+    """Look up `from_id`'s directed affinity toward `to_id`, returning `default` if no edge exists."""
+    if from_id == to_id:
+        return default
+    s, t = canonical_pair(from_id, to_id)
+    for edge in edges:
+        if edge.source_id == s and edge.target_id == t:
+            return get_directed_affinity(edge, from_id, to_id)
+    return default
+
+
+def lookup_directed_trust(
+    edges: list[RelationshipEdge],
+    from_id: str,
+    to_id: str,
+    default: int = 30,
+) -> int:
+    """Look up `from_id`'s directed trust toward `to_id`, returning `default` if no edge exists."""
+    if from_id == to_id:
+        return default
+    s, t = canonical_pair(from_id, to_id)
+    for edge in edges:
+        if edge.source_id == s and edge.target_id == t:
+            return get_directed_trust(edge, from_id, to_id)
+    return default
+
+
+def relationship_archetype(affinity: int, trust: int) -> str:
+    """v2.16: 2D (affinity x trust) quadrant label distinguishing warmth from reliability."""
+    if affinity <= -35 and trust < 40:
+        return "Hostile"
+    if affinity <= -10 and trust >= 50:
+        return "Grudging Respect"
+    if affinity <= -10 and trust < 30:
+        return "Untrusted Rival"
+    if affinity <= -10:
+        return "Rival"
+    if affinity >= 25 and trust >= 50:
+        return "Trusted Friend"
+    if affinity >= 25 and trust < 50:
+        return "Wary Friend"
+    if trust < 25:
+        return "Distrusted"
+    if trust >= 60:
+        return "Reliable"
+    return relationship_label(affinity)
+
+
+_NEGATIVE_MOOD_WORDS: frozenset[str] = frozenset(
+    {
+        "hungry", "exhausted", "stressed", "frustrated", "anxious", "bitter",
+        "angry", "defiant", "tense", "guarded", "lonely", "resentful", "sad",
+        "worried", "annoyed", "upset", "irritable", "weary", "skeptical",
+        "suspicious", "disappointed", "wary", "concerned", "tired",
+    }
+)
+
+
+def truncate_clean(text: str, max_len: int) -> str:
+    """v2.19: Truncate text at a word boundary (with ellipsis when shortened) so internal posts never chop mid-word."""
+    if max_len <= 0:
+        return ""
+    s = " ".join(text.split())
+    if len(s) <= max_len:
+        return s
+    if max_len <= 3:
+        return s[:max_len]
+    cut = s[: max_len - 1].rsplit(" ", 1)[0].rstrip(",;:-–— ")
+    if len(cut) < max_len // 2:
+        cut = s[: max_len - 1].rstrip()
+    return f"{cut}…"
+
+
+def apply_valence_boost(villager: VillagerState, delta: int, *, floor: int | None = None) -> int:
+    """v2.16/v2.19 BUG-V215-02/V218-01: Apply an emotion valence boost with physiology caps & stale-mood sync."""
+    val = villager.emotion_valence + int(delta)
+    if floor is not None:
+        val = max(val, int(floor))
+    if villager.needs.hunger <= 20:
+        val = min(val, -15)
+    if villager.needs.energy <= 20 and villager.activity != ActivityType.SLEEPING:
+        val = min(val, -12)
+    villager.emotion_valence = max(-100, min(100, val))
+    # Never leave a stale negative mood (e.g. 'defiant' while napping at award time) paired with valence >= 10.
+    if villager.emotion_valence >= 10 and villager.mood.strip().lower() in _NEGATIVE_MOOD_WORDS:
+        villager.mood = "content"
+    return villager.emotion_valence
+
+
+def _sync_edge_summary(edge: RelationshipEdge) -> None:
+    """Recompute symmetric average fields & labels from directed scores when present."""
+    if edge.forward_affinity is not None or edge.reverse_affinity is not None:
+        fwd_a = edge.forward_affinity if edge.forward_affinity is not None else edge.affinity
+        rev_a = edge.reverse_affinity if edge.reverse_affinity is not None else edge.affinity
+        edge.forward_affinity = max(-100, min(100, fwd_a))
+        edge.reverse_affinity = max(-100, min(100, rev_a))
+        edge.forward_label = relationship_label(edge.forward_affinity)
+        edge.reverse_label = relationship_label(edge.reverse_affinity)
+        edge.affinity = max(-100, min(100, int(round((edge.forward_affinity + edge.reverse_affinity) / 2))))
+    if edge.forward_trust is not None or edge.reverse_trust is not None:
+        fwd_t = edge.forward_trust if edge.forward_trust is not None else edge.trust
+        rev_t = edge.reverse_trust if edge.reverse_trust is not None else edge.trust
+        edge.forward_trust = max(0, min(100, fwd_t))
+        edge.reverse_trust = max(0, min(100, rev_t))
+        edge.trust = max(0, min(100, int(round((edge.forward_trust + edge.reverse_trust) / 2))))
+    edge.label = relationship_label(edge.affinity)
+    edge.hostility_tier = hostility_tier_for_affinity(edge.affinity)  # type: ignore[assignment]
+
+
+def adjust_directed_relationship(
+    edges: list[RelationshipEdge],
+    from_id: str,
+    to_id: str,
+    *,
+    delta_affinity: int,
+    delta_trust: int,
+    gossip: str | None = None,
+    count_interaction: bool = True,
+    secret: bool = False,
+) -> RelationshipEdge:
+    """Update only `from_id -> to_id` on the canonical edge and recompute symmetric summary fields.
+
+    v2.21: `secret=True` marks a negative shift originating from an unobserved channel (e.g., third-party
+    gossip or private debunk) so `to_id`'s prompt doesn't mind-read it until an overt interaction occurs.
+    """
+    if from_id == to_id:
+        raise ValueError("Cannot create self-relationship edge")
+    s, t = canonical_pair(from_id, to_id)
+    target_edge: RelationshipEdge | None = None
+    for edge in edges:
+        if edge.source_id == s and edge.target_id == t:
+            target_edge = edge
+            break
+    if target_edge is None:
+        target_edge = RelationshipEdge(
+            sourceId=s,
+            targetId=t,
+            affinity=15,
+            trust=30,
+            label=relationship_label(15),
+            hostilityTier=hostility_tier_for_affinity(15),  # type: ignore[arg-type]
+            interactions=0,
+        )
+        edges.append(target_edge)
+
+    fwd_a = target_edge.forward_affinity if target_edge.forward_affinity is not None else target_edge.affinity
+    rev_a = target_edge.reverse_affinity if target_edge.reverse_affinity is not None else target_edge.affinity
+    fwd_t = target_edge.forward_trust if target_edge.forward_trust is not None else target_edge.trust
+    rev_t = target_edge.reverse_trust if target_edge.reverse_trust is not None else target_edge.trust
+    is_neg = delta_affinity < 0 or delta_trust < 0
+    if from_id == s:
+        before_a = fwd_a
+        before_hidden = target_edge.forward_grudge_hidden
+        fwd_a = max(-100, min(100, fwd_a + delta_affinity))
+        fwd_t = max(0, min(100, fwd_t + delta_trust))
+        if not secret:
+            target_edge.forward_grudge_hidden = False
+        elif is_neg and fwd_a < 0 and (before_hidden or before_a > -10):
+            target_edge.forward_grudge_hidden = True
+    else:
+        before_a = rev_a
+        before_hidden = target_edge.reverse_grudge_hidden
+        rev_a = max(-100, min(100, rev_a + delta_affinity))
+        rev_t = max(0, min(100, rev_t + delta_trust))
+        if not secret:
+            target_edge.reverse_grudge_hidden = False
+        elif is_neg and rev_a < 0 and (before_hidden or before_a > -10):
+            target_edge.reverse_grudge_hidden = True
+    target_edge.forward_affinity = fwd_a
+    target_edge.reverse_affinity = rev_a
+    target_edge.forward_trust = fwd_t
+    target_edge.reverse_trust = rev_t
+    _sync_edge_summary(target_edge)
+    if count_interaction:
+        target_edge.interactions += 1
+    if gossip:
+        target_edge.last_gossip = gossip[:200]
+    return target_edge
+
+
+def reveal_directed_grudge(edges: list[RelationshipEdge], from_id: str, to_id: str) -> None:
+    """v2.21: Mark `from_id -> to_id` sentiment as openly visible after a boycott, meal refusal, or public notice."""
+    if from_id == to_id:
+        return
+    s, t = canonical_pair(from_id, to_id)
+    for edge in edges:
+        if edge.source_id == s and edge.target_id == t:
+            if from_id == s:
+                edge.forward_grudge_hidden = False
+            else:
+                edge.reverse_grudge_hidden = False
+            return
+
+
 def adjust_relationship(
     edges: list[RelationshipEdge],
     a: str,
@@ -488,16 +705,29 @@ def adjust_relationship(
     delta_trust: int,
     gossip: str | None = None,
 ) -> RelationshipEdge:
-    """Update or create the canonical undirected relationship edge between `a` and `b`."""
+    """Update or create the canonical relationship edge symmetrically between `a` and `b`."""
     if a == b:
         raise ValueError("Cannot create self-relationship edge")
     s, t = canonical_pair(a, b)
     for edge in edges:
         if edge.source_id == s and edge.target_id == t:
-            edge.affinity = max(-100, min(100, edge.affinity + delta_affinity))
-            edge.trust = max(0, min(100, edge.trust + delta_trust))
-            edge.label = relationship_label(edge.affinity)
-            edge.hostility_tier = hostility_tier_for_affinity(edge.affinity)  # type: ignore[assignment]
+            if edge.forward_affinity is not None or edge.reverse_affinity is not None:
+                fwd_a = edge.forward_affinity if edge.forward_affinity is not None else edge.affinity
+                rev_a = edge.reverse_affinity if edge.reverse_affinity is not None else edge.affinity
+                edge.forward_affinity = max(-100, min(100, fwd_a + delta_affinity))
+                edge.reverse_affinity = max(-100, min(100, rev_a + delta_affinity))
+            else:
+                edge.affinity = max(-100, min(100, edge.affinity + delta_affinity))
+            if edge.forward_trust is not None or edge.reverse_trust is not None:
+                fwd_t = edge.forward_trust if edge.forward_trust is not None else edge.trust
+                rev_t = edge.reverse_trust if edge.reverse_trust is not None else edge.trust
+                edge.forward_trust = max(0, min(100, fwd_t + delta_trust))
+                edge.reverse_trust = max(0, min(100, rev_t + delta_trust))
+            else:
+                edge.trust = max(0, min(100, edge.trust + delta_trust))
+            edge.forward_grudge_hidden = False
+            edge.reverse_grudge_hidden = False
+            _sync_edge_summary(edge)
             edge.interactions += 1
             if gossip:
                 edge.last_gossip = gossip[:200]
@@ -589,8 +819,22 @@ def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
         if n.hunger > SLEEP_HUNGER_FLOOR:
             n.hunger = max(SLEEP_HUNGER_FLOOR, n.hunger - max(1, step // 4))
     elif villager.activity == ActivityType.EATING:
-        n.hunger = clamp_need(n.hunger + step * 14)
-        n.energy = clamp_need(n.energy + step * 2)
+        # v2.14/v2.15: Tiered EATING recovery so wealth visibly affects nourishment (+14 full / +8 modest / +4 broke).
+        has_food = any(
+            villager.inventory.get(fid, 0) > 0
+            for fid in ("hearth_stew", "river_trout", "rosemary_sourdough", "wild_berries")
+        )
+        own_eatery = (
+            villager.id in ("nora-innkeeper", "clara-baker") and villager.current_zone == villager.work_zone
+        )
+        if has_food or own_eatery or villager.gold >= 25:
+            h_rate, e_rate = 14, 2
+        elif villager.gold >= 12:
+            h_rate, e_rate = 8, 1
+        else:
+            h_rate, e_rate = 4, 1
+        n.hunger = clamp_need(n.hunger + step * h_rate)
+        n.energy = clamp_need(n.energy + step * e_rate)
     elif villager.activity == ActivityType.SOCIALIZING:
         n.social = clamp_need(n.social + step * 4)
         n.inspiration = clamp_need(n.inspiration + max(1, step))
@@ -609,11 +853,17 @@ def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
         n.energy = clamp_need(n.energy - max(1, step // 4))
         n.hunger = clamp_need(n.hunger - (step // 4))
 
-    # v2.10 BUG-V29-03: Immediate physiological mood sync prevents hungry-yet-positive lag between 8m & 60m ticks!
+    # v2.10/v2.14: Immediate physiological mood sync prevents hungry/exhausted-yet-positive lag!
     if n.hunger <= 20 and villager.mood.lower() not in {
         "hungry", "exhausted", "angry", "frustrated", "bitter", "stressed", "defiant", "guarded", "tense",
     }:
         villager.mood = "hungry"
+        villager.emotion_valence = min(villager.emotion_valence, -15)
+    elif n.energy <= 20 and villager.activity != ActivityType.SLEEPING and villager.mood.lower() not in {
+        "hungry", "exhausted", "angry", "frustrated", "bitter", "stressed", "defiant", "guarded", "tense",
+    }:
+        villager.mood = "exhausted"
+        villager.emotion_valence = min(villager.emotion_valence, -12)
 
 
 def maybe_apply_need_detour(
@@ -650,6 +900,24 @@ def maybe_apply_need_detour(
             villager.schedule = updated
             villager.path = []
             villager.last_hunger_detour_minute = now_total
+            return True, mutation.reason
+
+    # v2.15/v2.17: Emergency exhaustion (<= 16) overrides adapted blocks so long walks across 40x30 don't hit energy=0.
+    if villager.needs.energy <= 16 and current_block.activity != ActivityType.SLEEPING:
+        mutation = ScheduleMutation(
+            startMinute=cur_min,
+            endMinute=min(1440, cur_min + 60),
+            zoneId=villager.home_zone,
+            activity=ActivityType.SLEEPING,
+            description=f"Taking an emergency restorative nap at {ZONE_BY_ID[villager.home_zone].name}",
+            reason="Critical exhaustion — resting immediately",
+        )
+        updated, applied = apply_same_day_schedule_mutation(
+            villager.schedule, mutation, cur_min, absorb_leading_sliver=True
+        )
+        if applied:
+            villager.schedule = updated
+            villager.path = []
             return True, mutation.reason
 
     if current_block.is_adapted:
@@ -842,19 +1110,22 @@ def build_chronicle_edition(
     day_weather_counts: dict[WeatherType, int] | None = None,
     villager_names: dict[str, str] | None = None,
     extra_highlights: list[str] | None = None,
+    day_dialogue_count: int | None = None,
 ) -> ChronicleEdition:
-    """Synthesize the deterministic morning edition of The Willowbrook Chronicle (v2.2 day-filtered)."""
-    # Only include events that actually occurred on `day` (never future scheduled events!)
+    """Synthesize the deterministic morning edition of The Willowbrook Chronicle (v2.14 day-filtered)."""
+    # Only include events & dialogue that actually occurred on `day` (never ring-buffer cap 40!)
     day_events = [e for e in active_events if e.day == day]
+    day_turns = [t for t in recent_dialogue if t.game_day in (None, day)]
+    day_bulletins = [p for p in bulletin_board if p.day == day]
     highlights: list[str] = []
     if day_events:
         top_evt = day_events[-1]
         highlights.append(f"Village Event: {top_evt.title} at {ZONE_BY_ID[top_evt.zone_id].name}.")
-    if recent_dialogue:
-        sample = recent_dialogue[-1]
+    if day_turns:
+        sample = day_turns[-1]
         highlights.append(f"Overheard: {friendly_entity_name(sample.speaker_name, villager_names)} said \"{sample.text[:90]}\"")
-    if bulletin_board:
-        latest_post = bulletin_board[-1]
+    if day_bulletins or bulletin_board:
+        latest_post = (day_bulletins or bulletin_board)[-1]
         author_label = friendly_entity_name(latest_post.author, villager_names)
         highlights.append(f"Bulletin Notice: \"{latest_post.title}\" posted by {author_label}.")
     strongest = sorted(relationships, key=lambda e: e.affinity, reverse=True)
@@ -869,7 +1140,7 @@ def build_chronicle_edition(
         if extra and extra not in highlights:
             highlights.append(extra[:180])
     if not highlights:
-        highlights.append("A peaceful day unfolded across Willowbrook's eight quarters.")
+        highlights.append("A peaceful day unfolded across Willowbrook's twelve quarters.")
 
     # Select dominant/notable daytime weather instead of midnight snapshot weather
     dominant_condition = weather.condition
@@ -887,13 +1158,15 @@ def build_chronicle_edition(
         if day_events
         else f"Day {day} Edition: Market Trade, Village Debates & Daily Life"
     )
-    dialogue_count = len(recent_dialogue)
-    notice_count = len(bulletin_board)
+    dialogue_count = int(day_dialogue_count) if day_dialogue_count is not None else len(day_turns)
+    notice_count = len(day_bulletins)
+    active_notice_count = len(bulletin_board)
     exchange_word = "exchange" if dialogue_count == 1 else "exchanges"
-    notice_word = "notice" if notice_count == 1 else "notices"
+    active_notice_word = "notice" if active_notice_count == 1 else "notices"
     summary = (
         f"Yesterday brought {dominant_condition.lower()} skies ({dominant_temp}C), "
-        f"{dialogue_count} recorded {exchange_word}, and {notice_count} active town {notice_word}."
+        f"{dialogue_count} recorded {exchange_word}, {notice_count} new posted, and "
+        f"{active_notice_count} active town {active_notice_word}."
     )
     return ChronicleEdition(
         day=day,

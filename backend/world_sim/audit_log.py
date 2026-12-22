@@ -457,7 +457,7 @@ class StateDiffTracker:
         self._loan_status: dict[str, str] = {}
         self._project_status: dict[str, tuple[str, int]] = {}
         self._conflict_state: dict[str, tuple[Any, ...]] = {}
-        self._rel_state: dict[str, tuple[int, int, str, str, int | None, int | None, int | None, int | None]] = {}
+        self._rel_state: dict[str, tuple[int, int, str, str, int | None, int | None, int | None, int | None, bool, bool]] = {}
         self._emotion_state: dict[str, tuple[str, int]] = {}
         self._weather_cond: str | None = None
         self._steward_key: tuple[str, int] | None = None
@@ -494,6 +494,8 @@ class StateDiffTracker:
                 r.reverse_affinity,
                 r.forward_trust,
                 r.reverse_trust,
+                r.forward_grudge_hidden,
+                r.reverse_grudge_hidden,
             )
         for v in snap.villagers:
             self._emotion_state[v.id] = (v.mood, v.emotion_valence)
@@ -585,6 +587,8 @@ class StateDiffTracker:
                 r.reverse_affinity,
                 r.forward_trust,
                 r.reverse_trust,
+                r.forward_grudge_hidden,
+                r.reverse_grudge_hidden,
             )
             prev_r = self._rel_state.get(key)
             if prev_r is not None and prev_r != cur_r:
@@ -609,6 +613,8 @@ class StateDiffTracker:
                                 "reverseAffinity": prev_r[5],
                                 "forwardTrust": prev_r[6],
                                 "reverseTrust": prev_r[7],
+                                "forwardGrudgeHidden": prev_r[8],
+                                "reverseGrudgeHidden": prev_r[9],
                             },
                             "current": r.model_dump(mode="json", by_alias=True),
                             "deltaAffinity": d_aff,

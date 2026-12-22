@@ -2068,7 +2068,7 @@ export function App() {
                     >
                       Vol: {market?.totalVolumeGold ?? 0}g • Idx:{' '}
                       {(market?.inflationIndex ?? 1).toFixed(2)}× • Treasury:{' '}
-                      {market?.treasuryGold ?? 0}g • M1: {market?.totalMoneySupplyGold ?? 1025}g
+                      {market?.treasuryGold ?? 20}g • M1: {market?.totalMoneySupplyGold ?? 1045}g
                     </span>
                   </div>
                   <div className="market-grid">

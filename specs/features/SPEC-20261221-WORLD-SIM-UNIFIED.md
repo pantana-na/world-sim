@@ -718,6 +718,22 @@ sequenceDiagram
   - When `A` posts a public `"Public Warning: Embargo Against B"` bulletin (`sync_conflict_crisis_and_consequences`), reveals `A → B` and applies `-5` affinity / `-3` trust (`-5` valence + `known_gossip` note) to `B → A`.
 - **Unit Tests:** `tests/unit/test_v221_overt_grudge_visibility.py`.
 
+### Completed Increment (`v2.22` — Polish A1–A6 & Realism/Balance B1–B5)
+- **Step 2.22-1 (Polish & Correctness — `audit_log.py`, `living_world.py`, `engine.py`, `market_and_conflicts.py`, `civic_dynamics.py`):**
+  - **A1:** Extended `StateDiffTracker._rel_state` and `relationship_changed.previous` to record `forwardGrudgeHidden` / `reverseGrudgeHidden` so flag-only reveals emit audit diffs with accurate prior state.
+  - **A2:** Tightened `adjust_directed_relationship(..., secret=True)` to set `grudge_hidden` only when resulting directed affinity is strictly negative (`< 0`), keeping warm-friend gossip jabs unflagged.
+  - **A3:** Guarded `tick_villager_needs` against LLM-latency freeze drain while `active_conversation_id is not None` (floors `energy >= min(prev, 12)`, `hunger >= min(prev, 18)`) and required `energy > 18` for group-gathering auto-expansion.
+  - **A4:** Switched `maybe_celebrate_villager_birthday` giver selection from average `edge.affinity` to directed `lookup_directed_affinity(relationships, other.id, celebrant.id)`.
+  - **A5:** Enforced `PAIR_CONVERSATION_COOLDOWN_MINS` (`300m`) during group-gathering auto-expansion and recorded pair cooldowns for all roundtable participants.
+  - **A6:** Fixed stale `execute_caravan_exports` docstring (`10%` → `15%` stall duty) and unified all bulletin-board append trims to `20` (matching midnight rollover).
+- **Step 2.22-2 (Economy, Season 2 & Trade Balance — `market_and_conflicts.py`, `civic_dynamics.py`, `engine.py`, `models.py`, `App.tsx`, `inspect_audit_logs.py`):**
+  - **B1:** Rebalanced `_UPKEEP_SUPPLIER_MAP` into a 10-villager 1-in/1-out cycle (`4g` out / `4g` in = `0g/day` structural drift) so inequality reflects trade, craft, exports, storms, loans, and conflicts.
+  - **B2:** Added a 3-day recency/rotation tie-breaker (`-20` per recent `WHOLESALE` order from that buyer, capped at `-80`) in `run_eatery_wholesale_orders`.
+  - **B3:** Seeded starting Village Treasury with `INITIAL_TREASURY_GOLD = 20` (`INITIAL_WORLD_GOLD = 1045`), lowered the first daily wealth levy tier from `150g` to `130g` (`2g`), updated `App.tsx` fallback & `models.py` default, and updated `scripts/inspect_audit_logs.py` to derive each run's initial world gold from `snapshot_run_started` (preserving backward compatibility with legacy `1,025g` runs).
+  - **B4:** On Season 2+ rollover (`season_day == 1`, `day > 1`), top up `1` fresh `MAJOR` conflict whenever only `1` active `MAJOR` conflict lingers (keeping full-arc rotation when `0` remain active).
+  - **B5:** Allowed non-hostile `OPEN_CONFLICT` opposing trade with a `+15%` conflict-tension surcharge when `seller_trust >= 55` (*Grudging Respect*) or both belong to the same `AlliancePact` (hostile `<= -35` remains fully locked out).
+- **Unit Tests:** `tests/unit/test_v222_polish_and_balance.py` (plus updated ledger baseline expectations in `test_v216_gold_economy_and_trust.py`, `test_v216_gold_ledger_pbt.py`, and `test_v217_ledger_and_caravan_fixes.py`).
+
 ### Queued Hardening Increment (`v1.3` — Pending `GATE_2A_PRE_CODE`)
 - **Step 1 (`WAF-01`, `SAIF-EDH`):** Implement `backend/world_sim/telemetry.py` (W3C `traceparent` / `X-Cloud-Trace-Context` OTel middleware + DLP-safe `CloudJsonLogFormatter` + `X-Trace-Id` header).
   - **Unit Tests:** Verify `traceparent` extraction, JSON Cloud Logging schema, `X-Trace-Id` header, and PII scrubbing.

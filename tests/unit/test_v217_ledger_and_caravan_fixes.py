@@ -33,8 +33,7 @@ def test_bug_v216_01_guild_completion_bonus_conserves_exact_gold_for_finishing_c
     seed_villager_economy_and_wants(vs)
     mkt = create_initial_market(vs)
     mkt.treasury_gold = 12
-    mkt.total_external_exports_gold = 12
-    player_gold = INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values())
+    player_gold = INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values()) - mkt.treasury_gold
 
     elena = vs["elena-tailor"]
     elena.gold = 20
@@ -122,7 +121,7 @@ def test_bug_v216_02_caravan_bulletin_respects_280_char_limit_with_full_exports(
         day=4,
         game_minute=720,
         villagers=vs,
-        player_gold=INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values()),
+        player_gold=INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values()) - mkt.treasury_gold,
     )
     assert evt is not None
     assert len(posts) == 1

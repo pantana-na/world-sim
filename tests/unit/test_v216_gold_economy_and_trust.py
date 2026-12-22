@@ -18,6 +18,7 @@ from world_sim.living_world import (
 )
 from world_sim.market_and_conflicts import (
     GOLD_SUPPLY_SOFT_CAP,
+    INITIAL_TREASURY_GOLD,
     INITIAL_WORLD_GOLD,
     apply_conflict_tension_delta,
     apply_daily_fiscal_policy_and_sinks,
@@ -51,7 +52,7 @@ def test_caravan_exports_treasury_duty_fiscal_sinks_and_exact_ledger() -> None:
     vs["elena-tailor"].inventory["linen_cloaks"] = 5
     vs["priya-potter"].inventory["glazed_lanterns"] = 5
     mkt = create_initial_market(vs)
-    player_gold = INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values())
+    player_gold = INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values()) - mkt.treasury_gold
     ok, actual, expected = verify_gold_ledger_invariant(vs, player_gold, mkt)
     assert ok and actual == expected == INITIAL_WORLD_GOLD
 
@@ -59,7 +60,7 @@ def test_caravan_exports_treasury_duty_fiscal_sinks_and_exact_ledger() -> None:
         market=mkt, villagers=vs, day=4, game_minute=720, player_gold=player_gold
     )
     assert gross > 0 and duty > 0 and notes
-    assert mkt.treasury_gold == duty
+    assert mkt.treasury_gold == INITIAL_TREASURY_GOLD + duty
     assert mkt.total_external_exports_gold == gross
     assert any(tx.kind == "EXPORT" for tx in mkt.trade_ledger)
     ok, actual, expected = verify_gold_ledger_invariant(vs, player_gold, mkt)
@@ -94,12 +95,12 @@ def test_monetary_coupling_on_inflation_index_and_treasury_prizes() -> None:
     vs = {v.id: v for v in create_initial_villagers()}
     seed_villager_economy_and_wants(vs)
     mkt_base = create_initial_market(vs)
-    recompute_market_prices(mkt_base, vs, WeatherState(), [], player_gold=INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values()))
+    recompute_market_prices(mkt_base, vs, WeatherState(), [], player_gold=INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values()) - mkt_base.treasury_gold)
     idx_base = mkt_base.inflation_index
 
     mkt_high = create_initial_market(vs)
     mkt_high.treasury_gold = 1000  # ~2x money supply -> ~1.20x monetary multiplier
-    recompute_market_prices(mkt_high, vs, WeatherState(), [], player_gold=INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values()))
+    recompute_market_prices(mkt_high, vs, WeatherState(), [], player_gold=INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values()) - INITIAL_TREASURY_GOLD)
     assert mkt_high.inflation_index > idx_base
 
     # Harvest Fair & Artisan Champion draw prizes from Treasury without changing M1

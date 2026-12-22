@@ -433,7 +433,22 @@ def _cmd_summary(reader: _AuditReader, args: argparse.Namespace) -> None:
         exports_gold = int(mkt.get("totalExternalExportsGold") or 0)
         sinks_gold = int(mkt.get("totalExternalSinksGold") or 0)
         m1_actual = sum(wallets) + player_gold + treasury_gold
-        m1_expected = 1025 + exports_gold - sinks_gold
+        # Derive initial world gold from snapshot_run_started when present so 1,025g legacy runs and 1,045g+ runs both reconcile cleanly.
+        start_state = next(
+            ((e.get("payload") or {}).get("state") for e in snaps if e.get("eventType") == "snapshot_run_started"),
+            None,
+        )
+        if start_state:
+            s_vill = sum(int(v.get("gold") or 0) for v in (start_state.get("villagers") or []))
+            s_player = int((start_state.get("playerAvatar") or {}).get("gold") or 0)
+            s_mkt = start_state.get("market") or {}
+            s_treas = int(s_mkt.get("treasuryGold") or 0)
+            s_exp = int(s_mkt.get("totalExternalExportsGold") or 0)
+            s_sink = int(s_mkt.get("totalExternalSinksGold") or 0)
+            initial_world_gold = s_vill + s_player + s_treas - s_exp + s_sink
+        else:
+            initial_world_gold = 1045
+        m1_expected = initial_world_gold + exports_gold - sinks_gold
         report["latestSnapshot"] = {
             "day": latest_state.get("day"),
             "gameMinute": latest_state.get("gameMinute"),

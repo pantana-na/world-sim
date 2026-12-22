@@ -236,7 +236,7 @@ class MarketState(BaseModel):
     treasury_gold: int = Field(alias="treasuryGold", ge=0, default=0)
     total_external_exports_gold: int = Field(alias="totalExternalExportsGold", ge=0, default=0)
     total_external_sinks_gold: int = Field(alias="totalExternalSinksGold", ge=0, default=0)
-    total_money_supply_gold: int = Field(alias="totalMoneySupplyGold", ge=0, default=1025)
+    total_money_supply_gold: int = Field(alias="totalMoneySupplyGold", ge=0, default=1045)
     active_modifiers: list[str] = Field(alias="activeModifiers", default_factory=list, max_length=12)
 
     model_config = ConfigDict(populate_by_name=True)

@@ -35,7 +35,7 @@ def test_pbt_semi_open_gold_ledger_invariant_and_soft_bounds(
     seed_villager_inventories(vs)
     seed_villager_economy_and_wants(vs)
     mkt = create_initial_market(vs)
-    player_gold = INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values())
+    player_gold = INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values()) - mkt.treasury_gold
 
     for day in range(1, num_days + 1):
         # Replenish artisan stock simulating ongoing production

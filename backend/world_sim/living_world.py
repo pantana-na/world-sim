@@ -659,7 +659,7 @@ def adjust_directed_relationship(
         fwd_t = max(0, min(100, fwd_t + delta_trust))
         if not secret:
             target_edge.forward_grudge_hidden = False
-        elif is_neg and (before_hidden or before_a > -10):
+        elif is_neg and fwd_a < 0 and (before_hidden or before_a > -10):
             target_edge.forward_grudge_hidden = True
     else:
         before_a = rev_a
@@ -668,7 +668,7 @@ def adjust_directed_relationship(
         rev_t = max(0, min(100, rev_t + delta_trust))
         if not secret:
             target_edge.reverse_grudge_hidden = False
-        elif is_neg and (before_hidden or before_a > -10):
+        elif is_neg and rev_a < 0 and (before_hidden or before_a > -10):
             target_edge.reverse_grudge_hidden = True
     target_edge.forward_affinity = fwd_a
     target_edge.reverse_affinity = rev_a

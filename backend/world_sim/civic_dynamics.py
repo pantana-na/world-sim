@@ -812,6 +812,7 @@ def evaluate_trade_relationship_policy(
     conflicts: list[VillageConflict],
     relationships: list[RelationshipEdge],
     is_player_trade: bool = False,
+    alliances: list[AlliancePact] | None = None,
 ) -> tuple[bool, int, str | None]:
     """Return (allowed, adjusted_unit_price, policy_reason) linking conflicts & directed relationships to market trades."""
     # v2.15/v2.16: Check seller -> buyer directed affinity & trust (unilateral embargoes + Grudging Respect!).
@@ -827,20 +828,31 @@ def evaluate_trade_relationship_policy(
         )
 
     # 2. Faction-wide OPEN_CONFLICT embargo between opposing sides
+    # v2.22: High trust (Grudging Respect >= 55) or an active coalition softens a non-hostile
+    # OPEN_CONFLICT lockout into a +15% tension surcharge instead of a full boycott.
+    open_conflict_surcharge = False
+    open_conflict_title: str | None = None
+    in_same_coalition = any(
+        buyer_id in a.member_ids and seller_id in a.member_ids for a in (alliances or [])
+    )
     for c in conflicts:
         if c.status == "ESCALATING" and c.tension >= OPEN_CONFLICT_TENSION_THRESHOLD:
             opposing = (buyer_id in c.side_a_ids and seller_id in c.side_b_ids) or (
                 buyer_id in c.side_b_ids and seller_id in c.side_a_ids
             )
             if opposing:
+                if seller_trust >= 55 or in_same_coalition:
+                    open_conflict_surcharge = True
+                    open_conflict_title = c.title
+                    break
                 return (
                     False,
                     base_unit_price,
                     f"OPEN CONFLICT embargo ({c.title}): {friendly_entity_name(seller_id)} refuses to trade with opposing faction member {friendly_entity_name(buyer_id)}.",
                 )
 
-    # 3. NPC-to-NPC Rival Boycott (-10..-34) — bypassed under "Grudging Respect" (trust >= 55)!
-    if not is_player_trade and aff <= RIVAL_AFFINITY_THRESHOLD and seller_trust < 55:
+    # 3. NPC-to-NPC Rival Boycott (-10..-34) — bypassed under "Grudging Respect" (trust >= 55) or active coalition!
+    if not is_player_trade and aff <= RIVAL_AFFINITY_THRESHOLD and seller_trust < 55 and not in_same_coalition:
         return (
             False,
             base_unit_price,
@@ -850,6 +862,10 @@ def evaluate_trade_relationship_policy(
     # 4. Price adjustments: +30% Player Rival Grudge Surcharge / -15% Close-Friend Ally Discount + Policy Modifiers
     multiplier = 1.0
     reason: str | None = None
+    if open_conflict_surcharge:
+        multiplier += 0.15
+        bond_lbl = "coalition pact" if in_same_coalition else f"Grudging Respect (trust {seller_trust})"
+        reason = f"+15% conflict-tension surcharge ({open_conflict_title}; honored via {bond_lbl})"
     if is_player_trade:
         if aff <= RIVAL_AFFINITY_THRESHOLD:
             multiplier += 0.30
@@ -1035,8 +1051,8 @@ def sync_conflict_crisis_and_consequences(
                                 readBy=[author_id],
                             )
                         )
-                        if len(bulletin_board) > 14:
-                            del bulletin_board[:-14]
+                        if len(bulletin_board) > 20:
+                            del bulletin_board[:-20]
                         # v2.21: Posting a public embargo bulletin reveals the grudge and stings target -> author!
                         reveal_directed_grudge(relationships, author_id, target_id)
                         adjust_directed_relationship(
@@ -1477,8 +1493,8 @@ def maybe_form_village_alliances(
             readBy=[],
         )
     )
-    if len(bulletin_board) > 14:
-        del bulletin_board[:-14]
+    if len(bulletin_board) > 20:
+        del bulletin_board[:-20]
     return pact
 
 
@@ -1595,8 +1611,8 @@ def run_village_steward_election(
             readBy=[],
         )
     )
-    if len(bulletin_board) > 14:
-        del bulletin_board[:-14]
+    if len(bulletin_board) > 20:
+        del bulletin_board[:-20]
     return term
 
 
@@ -1695,6 +1711,6 @@ def maybe_run_autonomous_town_vote(
             readBy=[convener.id] if convener else [],
         )
     )
-    if len(bulletin_board) > 14:
-        del bulletin_board[:-14]
+    if len(bulletin_board) > 20:
+        del bulletin_board[:-20]
     return target, res

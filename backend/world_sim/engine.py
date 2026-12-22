@@ -740,8 +740,8 @@ class VillageSimulation:
                         readBy=[villager.id],
                     )
                 )
-                if len(self.bulletin_board) > 14:
-                    del self.bulletin_board[:-14]
+                if len(self.bulletin_board) > 20:
+                    del self.bulletin_board[:-20]
             if target_id in self.villagers and target_id != villager.id:
                 rumor_prop = ConflictProposal(
                     title="Village Rumor & Reputation Row",
@@ -1352,12 +1352,14 @@ class VillageSimulation:
         self._emergent_conflicts_by_day = {
             d: cnt for d, cnt in self._emergent_conflicts_by_day.items() if d >= self.day - 2
         }
-        # v2.13: Repeating 10-day seasons — clear endorsement for next term & rotate resolved MAJOR conflicts.
+        # v2.13/v2.22: Repeating 10-day seasons — clear endorsement for next term & rotate/top-up MAJOR conflicts.
         season_day = ((self.day - 1) % 10) + 1
         if self.day > 1 and season_day == 1:
             self._endorsed_steward_id = None
             majors = [c for c in self.conflicts if c.scope == "MAJOR"]
-            if not majors or all(c.status in ("RESOLVED", "COMPROMISED") for c in majors):
+            active_majors = [c for c in majors if c.status not in ("RESOLVED", "COMPROMISED")]
+            resolved_majors = [c for c in majors if c.status in ("RESOLVED", "COMPROMISED")]
+            if not active_majors:
                 prior = set(self._last_reset_conflict_titles) | {c.title for c in self.conflicts}
                 fresh_majors, _arc = generate_dynamic_scenario_fallback(
                     self.villagers, previous_titles=prior, day=self.day
@@ -1366,6 +1368,17 @@ class VillageSimulation:
                 self.conflicts = [*fresh_majors, *emergents]
                 self._last_reset_conflict_titles = set(list(prior)[-15:]) | {c.title for c in fresh_majors}
                 align_relationships_with_conflicts(self.relationships, self.conflicts)
+            elif len(active_majors) < 2:
+                prior = set(self._last_reset_conflict_titles) | {c.title for c in self.conflicts}
+                fresh_majors, _arc = generate_dynamic_scenario_fallback(
+                    self.villagers, previous_titles=prior, day=self.day
+                )
+                if fresh_majors:
+                    fresh_one = next((c for c in fresh_majors if c.title not in prior), fresh_majors[0])
+                    emergents = [c for c in self.conflicts if c.scope == "EMERGENT"][-3:]
+                    self.conflicts = [*resolved_majors[-2:], *active_majors, fresh_one, *emergents]
+                    self._last_reset_conflict_titles = set(list(prior)[-15:]) | {fresh_one.title}
+                    align_relationships_with_conflicts(self.relationships, [fresh_one])
 
     def step_deterministic(self, ticks: int = 1, persist: bool = True) -> list[tuple[str, str]]:
         """Advance clock, schedules, living-world systems, and tile movement synchronously."""
@@ -1457,7 +1470,13 @@ class VillageSimulation:
             for idx, villager in enumerate(self.villagers.values()):
                 if needs_due:
                     # Speed-invariant 1-unit circadian tick per 8 game-minutes (identical at 1x and 4x!)
+                    # v2.22: Never let an in-flight LLM call/retry freeze drain a conversing villager to 0.
+                    prev_energy = villager.needs.energy
+                    prev_hunger = villager.needs.hunger
                     tick_villager_needs(villager, 1)
+                    if villager.active_conversation_id is not None:
+                        villager.needs.energy = max(villager.needs.energy, min(prev_energy, 12))
+                        villager.needs.hunger = max(villager.needs.hunger, min(prev_hunger, 18))
                     maybe_apply_need_detour(villager, self.game_minute, total_minute=now_total_step)
                 # Speed-invariant meal settlement: NEVER skips a 30-45m EATING block at 4x speed!
                 # v2.12.2 BUG-V2121-02: Also settle if scheduled EATING while walking in critically hungry,
@@ -1635,6 +1654,7 @@ class VillageSimulation:
                     game_minute=self.game_minute,
                     weather_condition=self.weather.condition,
                     steward_policy_code=self.steward.policy_code if self.steward else None,
+                    alliances=self.alliances,
                 )
                 maybe_post_villager_town_notice(
                     villagers=self.villagers,
@@ -1986,6 +2006,11 @@ class VillageSimulation:
         if len(unique_ids) < 2:
             return []
         capped_turns = max(len(unique_ids), min(MAX_DIALOGUE_TURNS, turns))
+        async with self._lock:
+            now_total = self._total_minutes()
+            for i in range(len(unique_ids)):
+                for j in range(i + 1, len(unique_ids)):
+                    self._last_pair_conversation_minute[canonical_pair(unique_ids[i], unique_ids[j])] = now_total
         return await self._run_multi_npc_conversation(unique_ids, turns=capped_turns)
 
     async def run_npc_conversation(
@@ -2015,8 +2040,16 @@ class VillageSimulation:
                             and other.current_zone == v1.current_zone
                             and other.active_conversation_id is None
                             and other.activity != ActivityType.SLEEPING
+                            and other.needs.energy > 18
                             and (now_total - other.last_conversation_minute) >= NPC_CONVERSATION_COOLDOWN_MINS
+                            and all(
+                                (now_total - self._last_pair_conversation_minute.get(canonical_pair(pid, other.id), -10000))
+                                >= PAIR_CONVERSATION_COOLDOWN_MINS
+                                for pid in participants
+                            )
                         ):
+                            for pid in participants:
+                                self._last_pair_conversation_minute[canonical_pair(pid, other.id)] = now_total
                             participants.append(other.id)
                             other.last_conversation_minute = now_total
                     if len(participants) >= 3:
@@ -3121,6 +3154,7 @@ class VillageSimulation:
                 conflicts=self.conflicts,
                 relationships=self.relationships,
                 is_player_trade=True,
+                alliances=self.alliances,
             )
             if not allowed:
                 raise ValueError(policy_reason or f"{seller.name} refuses to trade with you right now.")
@@ -3198,6 +3232,7 @@ class VillageSimulation:
                 conflicts=self.conflicts,
                 relationships=self.relationships,
                 is_player_trade=True,
+                alliances=self.alliances,
             )
             if not allowed:
                 raise ValueError(policy_reason or f"{buyer.name} refuses to buy from you right now.")

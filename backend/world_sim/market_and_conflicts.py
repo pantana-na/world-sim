@@ -364,7 +364,8 @@ def seed_villager_economy_and_wants(villagers: dict[str, VillagerState], day: in
             v.wants = [w.model_copy(deep=True) for w in core_wants[vid]]
 
 
-INITIAL_WORLD_GOLD = 1025
+INITIAL_TREASURY_GOLD = 20
+INITIAL_WORLD_GOLD = 1045  # 925g villagers + 100g Rowan + 20g starting Village Treasury
 GOLD_SUPPLY_SOFT_FLOOR = 800
 GOLD_SUPPLY_SOFT_CAP = 2200
 _CARAVAN_EXPORT_ITEMS: tuple[str, ...] = (
@@ -420,7 +421,7 @@ def create_initial_market(villagers: dict[str, VillagerState]) -> MarketState:
         tradeLedger=[],
         totalVolumeGold=0,
         inflationIndex=1.0,
-        treasuryGold=0,
+        treasuryGold=INITIAL_TREASURY_GOLD,
         totalExternalExportsGold=0,
         totalExternalSinksGold=0,
         totalMoneySupplyGold=INITIAL_WORLD_GOLD,
@@ -651,6 +652,7 @@ def maybe_npc_market_trade(
                 conflicts=conflicts,
                 relationships=relationships,
                 is_player_trade=False,
+                alliances=alliances,
             )
             if not allowed:
                 # v2.21: Overt trade boycott/embargo reveals seller's hostility and stings buyer -> seller!
@@ -1629,6 +1631,7 @@ def run_eatery_wholesale_orders(
     game_minute: int,
     weather_condition: WeatherType | None = None,
     steward_policy_code: str | None = None,
+    alliances: list[AlliancePact] | None = None,
 ) -> list[str]:
     """v2.8: Recycle surplus Bakery/Inn meal revenue (>= 130g) into all 8 artisan shops + Storm Rush priority!"""
     from world_sim.civic_dynamics import evaluate_trade_relationship_policy
@@ -1646,9 +1649,20 @@ def run_eatery_wholesale_orders(
             if sup is None or not sig or sup.inventory.get(sig, 0) < 2:
                 continue
             eligible.append(sup)
-        # v2.14/v2.16: Rank by storm-rush urgency, directed (affinity + trust), stock, price & mastery!
-        def _sup_rel_score(sid: str, bid: str = buyer.id) -> int:
-            return lookup_directed_affinity(relationships, bid, sid) + lookup_directed_trust(relationships, bid, sid)
+        # v2.14/v2.16/v2.22: Rank by storm-rush urgency, directed (affinity + trust) with a 3-day
+        # recency/rotation tie-breaker (-20 per recent order, capped at -80), stock, price & mastery.
+        recent_orders_by_sup: dict[str, int] = {}
+        for tx in market.trade_ledger:
+            if tx.kind == "WHOLESALE" and tx.buyer_id == buyer.id and (day - 2) <= tx.day <= day:
+                recent_orders_by_sup[tx.seller_id] = recent_orders_by_sup.get(tx.seller_id, 0) + 1
+
+        def _sup_rel_score(
+            sid: str,
+            bid: str = buyer.id,
+            rec: dict[str, int] = recent_orders_by_sup,
+        ) -> int:
+            base_score = lookup_directed_affinity(relationships, bid, sid) + lookup_directed_trust(relationships, bid, sid)
+            return base_score - min(80, rec.get(sid, 0) * 20)
 
         eligible.sort(
             key=lambda s: (
@@ -1679,6 +1693,7 @@ def run_eatery_wholesale_orders(
                 conflicts=conflicts,
                 relationships=relationships,
                 is_player_trade=False,
+                alliances=alliances,
             )
             if not allowed or buyer.gold < unit_price:
                 continue
@@ -1755,8 +1770,8 @@ def maybe_post_villager_town_notice(
                 readBy=[author.id],
             )
             bulletin_board.append(post)
-            if len(bulletin_board) > 14:
-                del bulletin_board[:-14]
+            if len(bulletin_board) > 20:
+                del bulletin_board[:-20]
             return post
 
     # 2. Artisan Shop Trade Ad when holding abundant signature stock (>= 7) and low cash (<= 55g)
@@ -1790,8 +1805,8 @@ def maybe_post_villager_town_notice(
             readBy=[v.id],
         )
         bulletin_board.append(post)
-        if len(bulletin_board) > 14:
-            del bulletin_board[:-14]
+        if len(bulletin_board) > 20:
+            del bulletin_board[:-20]
         return post
     return None
 
@@ -1917,8 +1932,8 @@ def maybe_award_seasonal_craft_champion(
             readBy=[winner.id],
         )
     )
-    if len(bulletin_board) > 14:
-        del bulletin_board[:-14]
+    if len(bulletin_board) > 20:
+        del bulletin_board[:-20]
     return summary
 
 
@@ -2065,8 +2080,8 @@ def maybe_spawn_followup_guild_project(
                 readBy=[],
             )
         )
-        if len(bulletin_board) > 14:
-            del bulletin_board[:-14]
+        if len(bulletin_board) > 20:
+            del bulletin_board[:-20]
         return created
     return None
 
@@ -2181,8 +2196,8 @@ def contribute_to_project(
                 readBy=[],
             )
         )
-        if len(bulletin_board) > 14:
-            del bulletin_board[:-14]
+        if len(bulletin_board) > 20:
+            del bulletin_board[:-20]
         for v in villagers.values():
             v.reputation = clamp_need(v.reputation + 4)
             apply_valence_boost(v, 8)
@@ -2307,7 +2322,8 @@ def execute_caravan_exports(
     """v2.16: Day 4 & Day 8 Traveling Caravan real external export faucet (strictly bounded by soft M1 cap).
 
     Buys surplus signature/artisan goods (leaving >= 2 local units), minting external gold into
-    `totalExternalExportsGold`, depositing 10% stall duty into `treasuryGold`, and paying 90% to sellers.
+    `totalExternalExportsGold`, depositing 15% stall duty (min 2g when gross >= 10g) into
+    `treasuryGold`, and paying the remaining 85% to sellers.
     Returns `(gross_exported_gold, treasury_duty_gold, notes)`.
     """
     m1 = compute_total_money_supply(villagers, player_gold, market)
@@ -2448,8 +2464,8 @@ def maybe_spawn_traveling_caravan(
             readBy=[],
         )
     )
-    if len(bulletin_board) > 14:
-        del bulletin_board[:-14]
+    if len(bulletin_board) > 20:
+        del bulletin_board[:-20]
     return evt
 
 
@@ -2528,8 +2544,8 @@ def run_seasonal_harvest_fair(
             readBy=[],
         )
     )
-    if len(bulletin_board) > 14:
-        del bulletin_board[:-14]
+    if len(bulletin_board) > 20:
+        del bulletin_board[:-20]
     return HarvestFairResult(
         day=day,
         culinaryChampionId=cul_champ.id,
@@ -2585,8 +2601,9 @@ def maybe_celebrate_villager_birthday(
         if other is None:
             continue
         sig = VILLAGER_SIGNATURE_ITEM.get(other.id)
-        if sig and other.inventory.get(sig, 0) >= 2 and edge.affinity > best_aff:
-            best_aff = edge.affinity
+        giver_aff = lookup_directed_affinity(relationships, other.id, celebrant.id)
+        if sig and other.inventory.get(sig, 0) >= 2 and giver_aff > best_aff:
+            best_aff = giver_aff
             best_giver = other
     if best_giver is None:
         return None
@@ -2618,8 +2635,8 @@ def maybe_celebrate_villager_birthday(
             readBy=[best_giver.id, celebrant.id],
         )
     )
-    if len(bulletin_board) > 14:
-        del bulletin_board[:-14]
+    if len(bulletin_board) > 20:
+        del bulletin_board[:-20]
     return msg
 
 
@@ -2738,17 +2755,19 @@ def maybe_issue_or_repay_community_loan(
     return None
 
 
+# v2.22: Balanced 10-villager upkeep cycle (every villager pays 4g/day & receives 4g/day = 0g/d structural drift)
+# so wealth accumulation reflects trade, craft, exports, storms, loans, and conflicts rather than fixed wiring.
 _UPKEEP_SUPPLIER_MAP: dict[str, tuple[str, str]] = {
     "clara-baker": ("darius-carpenter", "oven firewood"),
-    "nora-innkeeper": ("darius-carpenter", "hearth timber"),
-    "tariq-farmer": ("bram-blacksmith", "plow & tool sharpening"),
-    "mateo-fisher": ("elena-tailor", "net twine & sailcloth"),
     "darius-carpenter": ("bram-blacksmith", "saw-blade honing"),
     "bram-blacksmith": ("tariq-farmer", "charcoal & straw"),
-    "priya-potter": ("darius-carpenter", "kiln kindling"),
+    "tariq-farmer": ("elena-tailor", "harvest sacks & twine"),
     "elena-tailor": ("mei-herbalist", "botanical dye roots"),
     "mei-herbalist": ("priya-potter", "clay tincture jars"),
-    "owen-librarian": ("priya-potter", "reading lamp oil & clay"),
+    "priya-potter": ("owen-librarian", "glaze ledgers & parchment"),
+    "owen-librarian": ("nora-innkeeper", "reading-room tallow & tea"),
+    "nora-innkeeper": ("mateo-fisher", "river salt & fish broth"),
+    "mateo-fisher": ("clara-baker", "dawn-watch sourdough rations"),
 }
 
 
@@ -2816,8 +2835,8 @@ def apply_daily_upkeep_and_shocks(
                         readBy=[],
                     )
                 )
-                if len(bulletin_board) > 14:
-                    del bulletin_board[:-14]
+                if len(bulletin_board) > 20:
+                    del bulletin_board[:-20]
     return notes
 
 
@@ -2843,7 +2862,7 @@ def apply_daily_fiscal_policy_and_sinks(
         v = villagers[vid]
         if v.gold >= 220:
             tax = 4
-        elif v.gold >= 150:
+        elif v.gold >= 130:
             tax = 2
         else:
             continue

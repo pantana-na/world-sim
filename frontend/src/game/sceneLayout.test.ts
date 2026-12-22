@@ -11,7 +11,7 @@ import {
 
 describe('sceneLayout deterministic unit tests', () => {
   it('assigns distinct role-specific icons when villagers are WORKING (BUG-07)', () => {
-    const roles = ['Baker', 'Blacksmith', 'Herbalist', 'Librarian', 'Farmer', 'Innkeeper'];
+    const roles = ['Baker', 'Blacksmith', 'Herbalist', 'Librarian', 'Farmer', 'Innkeeper', 'Carpenter', 'Tailor', 'Fisher', 'Potter'];
     const icons = roles.map((r) => getActivityIcon('WORKING', r));
     expect(new Set(icons).size).toBe(roles.length);
     expect(getActivityIcon('SLEEPING', 'Baker')).toBe('💤');
@@ -38,8 +38,9 @@ describe('sceneLayout deterministic unit tests', () => {
   });
 
   it('computes responsive fit zoom across desktop and tablet viewports (BUG-07)', () => {
-    expect(computeFitCameraZoom(1440, 900)).toBeGreaterThan(1.0);
-    expect(computeFitCameraZoom(660, 700)).toBeCloseTo(660 / WORLD_WIDTH, 2);
+    expect(computeFitCameraZoom(1600, 1100)).toBeGreaterThan(1.0);
+    expect(computeFitCameraZoom(1440, 900)).toBeCloseTo(900 / WORLD_HEIGHT, 2);
+    expect(computeFitCameraZoom(800, 700)).toBeCloseTo(800 / WORLD_WIDTH, 2);
     expect(computeFitCameraZoom(0, 0)).toBe(1);
   });
 });

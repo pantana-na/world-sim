@@ -18,7 +18,7 @@
 substitutions:
   _ENVIRONMENT: "nonprod"
   _DRY_RUN_PR: "false"          # Set "true" on PR trigger (Stages 1-2 + evals only; zero deploy/sync)
-  _GCP_PROJECT: "world-sim-np-516608"
+  _GCP_PROJECT: "world-sim-np-202612"
   _GCP_REGION: "asia-southeast1"
   _AR_REPO: "world-sim"
   _IMAGE_NAME: "gateway"
@@ -251,10 +251,15 @@ steps:
           --format='value(status.latestReadyRevisionName)' 2>/dev/null || true)"
         echo "$${PREV_REV}" > /workspace/.previous_cloud_run_rev
 
+        MAX_INST_FLAG=""
+        if [[ "${_ENVIRONMENT}" == "nonprod" ]]; then
+          MAX_INST_FLAG="--max-instances=1"
+        fi
         gcloud run services update "${_SERVICE_NAME}" \
           --project="${_GCP_PROJECT}" \
           --region="${_GCP_REGION}" \
           --image="$${IMAGE_PINNED}" \
+          $${MAX_INST_FLAG} \
           --quiet
 
         gcloud run services update-traffic "${_SERVICE_NAME}" \

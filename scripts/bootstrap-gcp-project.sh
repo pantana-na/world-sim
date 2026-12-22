@@ -47,6 +47,8 @@ APIS=(
   cloudtrace.googleapis.com
   logging.googleapis.com
   config.googleapis.com
+  iamcredentials.googleapis.com
+  containerscanning.googleapis.com
 )
 
 run_cmd() {
@@ -57,8 +59,9 @@ run_cmd() {
   fi
 }
 
+DISPLAY_NAME="${PROJECT_ID:0:30}"
 echo "=== Bootstrapping New GCP Project: ${PROJECT_ID} (${REGION}) ==="
-run_cmd gcloud projects create "${PROJECT_ID}" --name="World-Sim (${PROJECT_ID})"
+run_cmd gcloud projects create "${PROJECT_ID}" --name="${DISPLAY_NAME}"
 run_cmd gcloud billing projects link "${PROJECT_ID}" --billing-account="${BILLING_ACCOUNT}"
 run_cmd gcloud services enable "${APIS[@]}" --project="${PROJECT_ID}"
 run_cmd gcloud artifacts repositories create world-sim \

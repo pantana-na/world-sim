@@ -74,9 +74,9 @@ def _stub_generate_fail(_cfg: ModelRuntimeConfig, _sys: str, _usr: str) -> str:
 
 def test_village_map_and_astar_baseline() -> None:
     vmap = build_village_map()
-    assert vmap.width == 32
-    assert vmap.height == 24
-    assert len(vmap.zones) == 8
+    assert vmap.width == 40
+    assert vmap.height == 30
+    assert len(vmap.zones) == 12
     start = ZONE_BY_ID[ZoneId.BAKERY].focal_point
     goal = ZONE_BY_ID[ZoneId.LIBRARY].focal_point
     path = astar_path(start, goal, vmap.walkable)
@@ -88,7 +88,7 @@ def test_village_map_and_astar_baseline() -> None:
 
 def test_roster_covers_full_24h_day_for_all_6_villagers() -> None:
     villagers = create_initial_villagers()
-    assert len(villagers) == 6
+    assert len(villagers) == 10
     for v in villagers:
         assert v.schedule[0].start_minute == 0
         assert v.schedule[-1].end_minute == 1440
@@ -325,7 +325,7 @@ def test_fastapi_endpoints_and_headers_baseline(monkeypatch: pytest.MonkeyPatch)
 
         state = client.get("/api/v1/world/state")
         assert state.status_code == 200
-        assert len(state.json()["villagers"]) == 6
+        assert len(state.json()["villagers"]) == 10
 
         bad_reset = client.post("/api/v1/world/reset", json={"confirm": False})
         assert bad_reset.status_code == 400

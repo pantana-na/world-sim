@@ -1,11 +1,13 @@
-"""FastAPI REST & WebSocket Gateway (`cloud_run`) for World-Sim."""
+"""FastAPI REST, SSE & WebSocket Gateway (`cloud_run`) for World-Sim (v2.0 Full UI-as-API)."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,29 +15,62 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
 
 from agents.village_agent.agent import CognitiveDegradedError, VillageCognitiveClient
 from agents.village_agent.guardrails import GuardrailBlockedError
 from world_sim.engine import VillageSimulation
+from world_sim.living_world import ITEM_CATALOG
 from world_sim.models import (
+    AgentActionRequest,
+    AgentActionResult,
+    AgentFeedbackItem,
+    AgentFeedbackRequest,
+    AgentHistoryPayload,
+    AgentObservation,
+    BulletinPost,
+    BulletinPostRequest,
+    ConflictMediateRequest,
     ControlRequest,
+    GiftRequest,
+    GiftResponse,
+    MarketTradeRequest,
+    PlayerAvatarState,
     PlayerChatRequest,
     PlayerChatResponse,
+    PlayerMoveRequest,
+    ProjectContributeRequest,
     ResetRequest,
+    StewardEndorseRequest,
+    WeatherState,
+    WeatherUpdateRequest,
+    WorldEvent,
+    WorldEventRequest,
 )
 from world_sim.repository import FirestoreWorldRepository, SqliteWorldRepository, WorldRepository
 from world_sim.security import (
     IdempotencyStore,
     SlidingWindowRateLimiter,
+    assert_director_authorized,
     authenticate_headers,
     is_local_dev_allowed,
     resolve_authenticated_caller,
+    validate_sandbox_world_id,
 )
+from world_sim.tts import GeminiTtsService, TtsUnavailableError, list_voice_catalog
+
+
+class TtsSpeakRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+    speaker_id: str = Field(default="player", alias="speakerId", min_length=1, max_length=64)
+    text: str = Field(min_length=1, max_length=400)
+    mood: str | None = Field(default=None, max_length=32)
 
 logger = logging.getLogger("world_sim.app")
 MAX_WS_MESSAGE_BYTES = 4096
+MAX_SANDBOX_WORLDS = 5
 
 
 class WebSocketHub:
@@ -68,6 +103,33 @@ class WebSocketHub:
             self.disconnect(ws)
 
 
+class SseHub:
+    """Broadcasts live JSON events to external AI agents subscribed via GET /api/v1/agent/stream."""
+
+    def __init__(self) -> None:
+        self._queues: set[asyncio.Queue[dict[str, Any]]] = set()
+
+    @property
+    def subscriber_count(self) -> int:
+        return len(self._queues)
+
+    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
+        self._queues.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        self._queues.discard(q)
+
+    def publish(self, payload: dict[str, Any]) -> None:
+        for q in list(self._queues):
+            if q.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    q.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                q.put_nowait(payload)
+
+
 def _build_default_repository() -> WorldRepository:
     backend = os.getenv("STORAGE_BACKEND", "sqlite").strip().lower()
     if backend == "firestore":
@@ -86,23 +148,53 @@ def create_app(
     simulation: VillageSimulation | None = None,
     enable_background_loop: bool = True,
     tick_interval_sec: float = 0.5,
+    tts_service: GeminiTtsService | None = None,
 ) -> FastAPI:
     sim = simulation or VillageSimulation(
         repository=_build_default_repository(),
         cognitive_client=VillageCognitiveClient(),
     )
+    tts = tts_service or GeminiTtsService()
+    sandbox_worlds: OrderedDict[str, VillageSimulation] = OrderedDict()
     ws_hub = WebSocketHub()
+    sse_hub = SseHub()
     rate_limiter = SlidingWindowRateLimiter(max_requests=10, window_sec=60.0)
+    tts_rate_limiter = SlidingWindowRateLimiter(max_requests=24, window_sec=60.0)
     idempotency = IdempotencyStore(ttl_sec=300.0)
 
+    def _resolve_sim(request: Request) -> VillageSimulation:
+        raw_wid = request.query_params.get("world_id") or request.headers.get("x-world-id")
+        slug = validate_sandbox_world_id(raw_wid)
+        if slug is None or slug == sim.world_id:
+            return sim
+        existing = sandbox_worlds.get(slug)
+        if existing is not None:
+            sandbox_worlds.move_to_end(slug)
+            return existing
+        while len(sandbox_worlds) >= MAX_SANDBOX_WORLDS:
+            sandbox_worlds.popitem(last=False)
+        created = VillageSimulation(
+            repository=SqliteWorldRepository(":memory:"),
+            cognitive_client=sim.cognitive,
+            world_id=slug,
+        )
+        sandbox_worlds[slug] = created
+        return created
+
+    async def _broadcast_event(payload: dict[str, Any], target_sim: VillageSimulation | None = None) -> None:
+        if target_sim is not None and target_sim is not sim:
+            return
+        sse_hub.publish(payload)
+        await ws_hub.broadcast_json(payload)
+
     async def _broadcast_async_snapshot(snap: Any) -> None:
+        payload = {
+            "type": "world_tick",
+            "snapshot": snap.model_dump(mode="json", by_alias=True),
+        }
+        sse_hub.publish(payload)
         if ws_hub.client_count > 0:
-            await ws_hub.broadcast_json(
-                {
-                    "type": "world_tick",
-                    "snapshot": snap.model_dump(mode="json", by_alias=True),
-                }
-            )
+            await ws_hub.broadcast_json(payload)
 
     sim.on_snapshot_updated = _broadcast_async_snapshot
 
@@ -115,13 +207,13 @@ def create_app(
                     await asyncio.sleep(tick_interval_sec)
                     try:
                         # Skip idle tick work when paused and no clients are listening
-                        if sim.speed == 0 and ws_hub.client_count == 0:
+                        if sim.speed == 0 and ws_hub.client_count == 0 and sse_hub.subscriber_count == 0:
                             continue
                         pairs, snap = await sim.step_async(ticks=1)
                         for a_id, b_id in pairs:
                             sim.schedule_npc_conversation(a_id, b_id)
-                        if ws_hub.client_count > 0:
-                            await ws_hub.broadcast_json(
+                        if ws_hub.client_count > 0 or sse_hub.subscriber_count > 0:
+                            await _broadcast_event(
                                 {
                                     "type": "world_tick",
                                     "snapshot": snap.model_dump(mode="json", by_alias=True),
@@ -143,8 +235,14 @@ def create_app(
             await sim.flush_on_shutdown()
 
     app = FastAPI(
-        title="World-Sim: 2D AI Village Life Simulation",
-        version="0.1.0",
+        title="World-Sim: Willowbrook 2D AI Village & Agent-Playable API",
+        version="2.0.0",
+        description=(
+            "Full UI-as-API gateway for Willowbrook 2D AI Village Simulation. "
+            "Every browser UI observation, control, avatar movement, gift, quest, bulletin notice, "
+            "director world event, weather shift, and AI QA feedback submission is exposed for both "
+            "human players and external AI agents."
+        ),
         lifespan=lifespan,
     )
 
@@ -166,24 +264,23 @@ def create_app(
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none';",
+            "img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' ws: wss:; frame-ancestors 'none';",
         )
         return response
 
     @app.exception_handler(Exception)
     async def _safe_exception_handler(_request: Any, exc: Exception) -> JSONResponse:
-        # Never leak stack traces in API responses (SPEC §9 Step 3)
         logger.exception("Unhandled error in world-sim gateway: %s", type(exc).__name__)
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={"error": "INTERNAL_SERVER_ERROR", "detail": "An internal error occurred"},
         )
 
-    @app.get("/health")
+    @app.get("/health", tags=["Health"])
     async def health() -> dict[str, str]:
         return {"status": "ok", "service": "svc-world-sim-gateway"}
 
-    @app.get("/healthz")
+    @app.get("/healthz", tags=["Health"])
     async def healthz() -> JSONResponse:
         repo_ok, repo_status = await asyncio.to_thread(sim.repo.health_check)
         cog_status = sim.cognitive.cognitive_status.value
@@ -198,63 +295,363 @@ def create_app(
             },
         )
 
-    @app.get("/api/v1/world/map")
+    @app.get("/api/v1/world/map", tags=["World"])
     async def get_world_map(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
         return sim.vmap.model_dump(mode="json", by_alias=True)
 
-    @app.get("/api/v1/world/state")
-    async def get_world_state(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
-        return sim.get_snapshot().model_dump(mode="json", by_alias=True)
+    @app.get("/api/v1/world/state", tags=["World"])
+    async def get_world_state(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        target = _resolve_sim(request)
+        return target.get_snapshot().model_dump(mode="json", by_alias=True)
 
-    @app.get("/api/v1/villagers/{villager_id}/memories")
+    @app.get("/api/v1/world/items", tags=["World"])
+    async def get_world_items(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
+        return {"items": [item.model_dump(mode="json", by_alias=True) for item in ITEM_CATALOG]}
+
+    @app.get("/api/v1/world/relationships", tags=["World"])
+    async def get_world_relationships(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        snap = _resolve_sim(request).get_snapshot()
+        return {"relationships": [r.model_dump(mode="json", by_alias=True) for r in snap.relationships]}
+
+    @app.get("/api/v1/world/chronicle", tags=["World"])
+    async def get_world_chronicle(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        snap = _resolve_sim(request).get_snapshot()
+        return {"editions": [c.model_dump(mode="json", by_alias=True) for c in snap.chronicle]}
+
+    @app.get("/api/v1/world/market", tags=["Economy"])
+    async def get_world_market(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        snap = _resolve_sim(request).get_snapshot()
+        return {
+            "market": snap.market.model_dump(mode="json", by_alias=True),
+            "playerGold": snap.player_avatar.gold,
+            "playerInventory": dict(snap.player_avatar.inventory),
+            "villagerWallets": {v.id: {"gold": v.gold, "inventory": dict(v.inventory)} for v in snap.villagers},
+        }
+
+    @app.post("/api/v1/world/market/buy", tags=["Economy"])
+    async def buy_from_market(
+        request: Request,
+        body: MarketTradeRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        target = _resolve_sim(request)
+        try:
+            res = await target.buy_from_villager_async(
+                villager_id=body.villager_id,
+                item_id=body.item_id,
+                quantity=body.quantity,
+                note=body.note,
+                caller_email=caller,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except GuardrailBlockedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
+            )
+        await _broadcast_event({"type": "market_trade", "trade": res["transaction"]}, target_sim=target)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=res)
+
+    @app.post("/api/v1/world/market/sell", tags=["Economy"])
+    async def sell_to_market(
+        request: Request,
+        body: MarketTradeRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        target = _resolve_sim(request)
+        try:
+            res = await target.sell_to_villager_async(
+                villager_id=body.villager_id,
+                item_id=body.item_id,
+                quantity=body.quantity,
+                note=body.note,
+                caller_email=caller,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except GuardrailBlockedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
+            )
+        await _broadcast_event({"type": "market_trade", "trade": res["transaction"]}, target_sim=target)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=res)
+
+    @app.get("/api/v1/world/conflicts", tags=["Social"])
+    async def get_world_conflicts(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        snap = _resolve_sim(request).get_snapshot()
+        return {"conflicts": [c.model_dump(mode="json", by_alias=True) for c in snap.conflicts]}
+
+    @app.post("/api/v1/world/conflicts/{conflict_id}/mediate", tags=["Social"])
+    async def mediate_world_conflict(
+        request: Request,
+        conflict_id: str,
+        body: ConflictMediateRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        target = _resolve_sim(request)
+        try:
+            res = await target.mediate_conflict_async(
+                conflict_id=conflict_id,
+                stance=body.stance,
+                note=body.note,
+                caller_email=caller,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except GuardrailBlockedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
+            )
+        await _broadcast_event({"type": "conflict_update", "detail": res}, target_sim=target)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=res)
+
+    @app.get("/api/v1/world/bulletin", tags=["World"])
+    async def get_world_bulletin(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        snap = _resolve_sim(request).get_snapshot()
+        return {"posts": [p.model_dump(mode="json", by_alias=True) for p in snap.bulletin_board]}
+
+    @app.post("/api/v1/world/bulletin", response_model=BulletinPost, tags=["World"])
+    async def post_world_bulletin(
+        request: Request,
+        body: BulletinPostRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        target = _resolve_sim(request)
+        try:
+            post = await target.post_bulletin_async(
+                title=body.title,
+                body=body.body,
+                zone_id=body.zone_id,
+                caller_email=caller,
+            )
+        except GuardrailBlockedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
+            )
+        payload = post.model_dump(mode="json", by_alias=True)
+        await _broadcast_event({"type": "bulletin_post", "post": payload}, target_sim=target)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
+
+    @app.post("/api/v1/world/events", response_model=WorldEvent, tags=["Director"])
+    async def inject_world_event(
+        request: Request,
+        body: WorldEventRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        assert_director_authorized(caller)
+        target = _resolve_sim(request)
+        try:
+            evt = await target.inject_world_event_async(
+                title=body.title,
+                description=body.description,
+                kind=body.kind,
+                zone_id=body.zone_id,
+                duration_minutes=body.duration_minutes,
+                weather_override=body.weather_override,
+                caller_email=caller,
+                start_minute=body.start_minute,
+                scheduled_day=body.scheduled_day,
+            )
+        except GuardrailBlockedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
+            )
+        payload = evt.model_dump(mode="json", by_alias=True)
+        await _broadcast_event({"type": "world_event", "event": payload}, target_sim=target)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
+
+    @app.post("/api/v1/world/weather", response_model=WeatherState, tags=["Director"])
+    async def set_world_weather(
+        request: Request,
+        body: WeatherUpdateRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        assert_director_authorized(caller)
+        target = _resolve_sim(request)
+        weather = await target.set_weather_async(condition=body.condition, description=body.description)
+        payload = weather.model_dump(mode="json", by_alias=True)
+        await _broadcast_event({"type": "weather_change", "weather": payload}, target_sim=target)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
+
+    @app.get("/api/v1/world/quests", tags=["Quests"])
+    async def list_quests(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        snap = _resolve_sim(request).get_snapshot()
+        return {
+            "quests": [q.model_dump(mode="json", by_alias=True) for q in snap.quests],
+            "playerInventory": dict(snap.player_avatar.inventory),
+        }
+
+    @app.post("/api/v1/world/quests/{quest_id}/accept", tags=["Quests"])
+    async def accept_quest(
+        request: Request,
+        quest_id: str,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        target = _resolve_sim(request)
+        try:
+            quest = await target.accept_quest_async(quest_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return quest.model_dump(mode="json", by_alias=True)
+
+    @app.post("/api/v1/world/quests/{quest_id}/complete", tags=["Quests"])
+    async def complete_quest(
+        request: Request,
+        quest_id: str,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        target = _resolve_sim(request)
+        try:
+            return await target.complete_quest_async(quest_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.post("/api/v1/player/move", response_model=PlayerAvatarState, tags=["Player"])
+    async def move_player_avatar(
+        request: Request,
+        body: PlayerMoveRequest,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        target = _resolve_sim(request)
+        try:
+            avatar = await target.move_player_avatar_async(
+                x=body.x,
+                y=body.y,
+                zone_id=body.zone_id,
+                direction=body.direction,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return avatar.model_dump(mode="json", by_alias=True)
+
+    @app.post("/api/v1/player/ring-bell", tags=["Player"])
+    async def ring_town_bell(
+        request: Request,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        target = _resolve_sim(request)
+        res = await target.ring_town_bell_async(caller_email=caller)
+        await _broadcast_event({"type": "town_bell", "detail": res}, target_sim=target)
+        return res
+
+    @app.get("/api/v1/villagers/{villager_id}/memories", tags=["Villagers"])
     async def get_villager_memories(
+        request: Request,
         villager_id: str,
         limit: int = 10,
         _caller: str = Depends(resolve_authenticated_caller),
     ) -> dict[str, Any]:
-        if villager_id not in sim.villagers:
+        target = _resolve_sim(request)
+        if villager_id not in target.villagers:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Villager not found")
-        memories = await sim.list_memories_cached(villager_id, limit=limit)
+        memories = await target.list_memories_cached(villager_id, limit=limit)
         return {
             "villagerId": villager_id,
             "memories": [m.model_dump(mode="json", by_alias=True) for m in memories],
         }
 
-    @app.post("/api/v1/world/control")
+    @app.post("/api/v1/villagers/{villager_id}/gift", response_model=GiftResponse, tags=["Villagers"])
+    async def gift_villager(
+        request: Request,
+        villager_id: str,
+        body: GiftRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        target = _resolve_sim(request)
+        try:
+            resp = await target.give_gift_async(
+                villager_id=villager_id,
+                item_id=body.item_id,
+                note=body.note,
+                caller_email=caller,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except GuardrailBlockedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
+            )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=resp.model_dump(mode="json", by_alias=True))
+
+    @app.post("/api/v1/world/control", tags=["World"])
     async def control_world(
+        request: Request,
         body: ControlRequest,
         caller: str = Depends(resolve_authenticated_caller),
         x_idempotency_key: str | None = Header(default=None),
     ) -> JSONResponse:
-        composite = f"{caller}:control:{x_idempotency_key}" if x_idempotency_key else None
+        assert_director_authorized(caller)
+        target = _resolve_sim(request)
+        composite = f"{caller}:{target.world_id}:control:{x_idempotency_key}" if x_idempotency_key else None
         if composite:
             async with idempotency.lock_for(composite):
                 cached = idempotency.get(composite)
                 if cached:
                     return JSONResponse(status_code=cached.status_code, content=cached.payload)
-                snap = (await sim.set_speed_async(body.speed)).model_dump(mode="json", by_alias=True)
-                await ws_hub.broadcast_json({"type": "world_tick", "snapshot": snap})
+                snap = (await target.set_speed_async(body.speed)).model_dump(mode="json", by_alias=True)
+                await _broadcast_event({"type": "world_tick", "snapshot": snap}, target_sim=target)
                 idempotency.put(composite, status.HTTP_200_OK, snap)
                 return JSONResponse(status_code=status.HTTP_200_OK, content=snap)
 
-        snap = (await sim.set_speed_async(body.speed)).model_dump(mode="json", by_alias=True)
-        await ws_hub.broadcast_json({"type": "world_tick", "snapshot": snap})
+        snap = (await target.set_speed_async(body.speed)).model_dump(mode="json", by_alias=True)
+        await _broadcast_event({"type": "world_tick", "snapshot": snap}, target_sim=target)
         return JSONResponse(status_code=status.HTTP_200_OK, content=snap)
 
-    @app.post("/api/v1/world/reset")
+    @app.post("/api/v1/world/reset", tags=["World"])
     async def reset_world(
+        request: Request,
         body: ResetRequest,
         caller: str = Depends(resolve_authenticated_caller),
         x_idempotency_key: str | None = Header(default=None),
     ) -> JSONResponse:
+        assert_director_authorized(caller)
+        target = _resolve_sim(request)
         if not body.confirm:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Explicit human confirmation (confirm=true) required to reset village",
             )
+
         async def _execute_reset() -> JSONResponse:
             try:
-                snap = (await sim.reset_world_async()).model_dump(mode="json", by_alias=True)
+                snap = (await target.reset_world_async()).model_dump(mode="json", by_alias=True)
             except TimeoutError:
                 logger.warning("World reset timed out against repository")
                 return JSONResponse(
@@ -265,10 +662,10 @@ def create_app(
                         "detail": "World reset timed out while clearing storage; please retry in a moment.",
                     },
                 )
-            await ws_hub.broadcast_json({"type": "world_snapshot", "snapshot": snap})
+            await _broadcast_event({"type": "world_snapshot", "snapshot": snap}, target_sim=target)
             return JSONResponse(status_code=status.HTTP_200_OK, content=snap)
 
-        composite = f"{caller}:reset:{x_idempotency_key}" if x_idempotency_key else None
+        composite = f"{caller}:{target.world_id}:reset:{x_idempotency_key}" if x_idempotency_key else None
         if composite:
             async with idempotency.lock_for(composite):
                 cached = idempotency.get(composite)
@@ -276,21 +673,21 @@ def create_app(
                     return JSONResponse(status_code=cached.status_code, content=cached.payload)
                 resp = await _execute_reset()
                 if resp.status_code == status.HTTP_200_OK:
-                    import json
-
                     idempotency.put(composite, resp.status_code, json.loads(bytes(resp.body).decode("utf-8")))
                 return resp
 
         return await _execute_reset()
 
-    @app.post("/api/v1/villagers/{villager_id}/chat", response_model=PlayerChatResponse)
+    @app.post("/api/v1/villagers/{villager_id}/chat", response_model=PlayerChatResponse, tags=["Villagers"])
     async def chat_with_villager(
+        request: Request,
         villager_id: str,
         body: PlayerChatRequest,
         caller: str = Depends(resolve_authenticated_caller),
         x_idempotency_key: str | None = Header(default=None),
     ) -> JSONResponse:
-        if villager_id not in sim.villagers:
+        target = _resolve_sim(request)
+        if villager_id not in target.villagers:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Villager not found")
 
         async def _execute_chat() -> JSONResponse:
@@ -300,7 +697,7 @@ def create_app(
                     detail="Player chat rate limit exceeded (max 10 messages per minute)",
                 )
             try:
-                resp = await sim.handle_player_chat(
+                resp = await target.handle_player_chat(
                     villager_id=villager_id,
                     message=body.message,
                     caller_email=caller,
@@ -311,33 +708,35 @@ def create_app(
                     content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
                 )
             except CognitiveDegradedError:
-                await ws_hub.broadcast_json(
+                await _broadcast_event(
                     {
                         "type": "world_tick",
-                        "snapshot": sim.get_snapshot().model_dump(mode="json", by_alias=True),
-                    }
+                        "snapshot": target.get_snapshot().model_dump(mode="json", by_alias=True),
+                    },
+                    target_sim=target,
                 )
                 return JSONResponse(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     content={
                         "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
                         "as_of_timestamp": datetime.now(tz=UTC).isoformat(),
-                        "detail": sim.cognitive.last_error
+                        "detail": target.cognitive.last_error
                         or "Cognitive engine temporarily unavailable; villager daily routines remain active.",
                     },
                 )
 
             payload = resp.model_dump(mode="json", by_alias=True)
-            await ws_hub.broadcast_json(
+            await _broadcast_event(
                 {
                     "type": "dialogue_turn",
                     "turns": [payload["turn"], payload["reply"]],
-                    "snapshot": sim.get_snapshot().model_dump(mode="json", by_alias=True),
-                }
+                    "snapshot": target.get_snapshot().model_dump(mode="json", by_alias=True),
+                },
+                target_sim=target,
             )
             return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
 
-        composite = f"{caller}:chat:{villager_id}:{x_idempotency_key}" if x_idempotency_key else None
+        composite = f"{caller}:{target.world_id}:chat:{villager_id}:{x_idempotency_key}" if x_idempotency_key else None
         if composite:
             async with idempotency.lock_for(composite):
                 cached = idempotency.get(composite)
@@ -345,12 +744,347 @@ def create_app(
                     return JSONResponse(status_code=cached.status_code, content=cached.payload)
                 response = await _execute_chat()
                 if response.status_code == status.HTTP_200_OK:
-                    import json
-
                     idempotency.put(composite, response.status_code, json.loads(bytes(response.body).decode("utf-8")))
                 return response
 
         return await _execute_chat()
+
+    # =========================================================================
+    # External AI Agent Playable, Testing & Feedback API (v2.0–v2.1 UI-as-API)
+    # =========================================================================
+
+    @app.get("/api/v1/agent/observation", response_model=AgentObservation, tags=["Agent API"])
+    async def get_agent_observation(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        return (await _resolve_sim(request).get_agent_observation_async()).model_dump(mode="json", by_alias=True)
+
+    @app.get("/api/v1/agent/history", response_model=AgentHistoryPayload, tags=["Agent API"])
+    async def get_agent_history(
+        request: Request,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> dict[str, Any]:
+        return (await _resolve_sim(request).get_agent_history_async()).model_dump(mode="json", by_alias=True)
+
+    @app.get("/api/v1/agent/feedback", tags=["Agent API"])
+    async def list_agent_feedback(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
+        snap = sim.get_snapshot()
+        return {"feedback": [f.model_dump(mode="json", by_alias=True) for f in snap.recent_feedback]}
+
+    @app.post("/api/v1/agent/feedback", response_model=AgentFeedbackItem, tags=["Agent API"])
+    async def submit_agent_feedback(
+        body: AgentFeedbackRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        try:
+            item = await sim.submit_feedback_async(body, caller_email=caller)
+        except GuardrailBlockedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
+            )
+        payload = item.model_dump(mode="json", by_alias=True)
+        await _broadcast_event({"type": "agent_feedback", "feedback": payload})
+        return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
+
+    @app.post("/api/v1/agent/act", response_model=AgentActionResult, tags=["Agent API"])
+    async def execute_agent_action(
+        request: Request,
+        body: AgentActionRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        """Unified headless UI-as-API action endpoint for external AI agents playing & testing Willowbrook."""
+        target = _resolve_sim(request)
+        p = body.params
+        action = body.action
+        if action in ("control", "reset", "inject_event", "set_weather"):
+            assert_director_authorized(caller)
+        data: dict[str, Any] = {}
+        try:
+            if action == "control":
+                req = ControlRequest.model_validate(p)
+                snap = await target.set_speed_async(req.speed)
+                data = {"speed": snap.speed}
+                summary = f"Set simulation speed to {snap.speed}x"
+            elif action == "move":
+                mreq = PlayerMoveRequest.model_validate(p)
+                av = await target.move_player_avatar_async(
+                    x=mreq.x, y=mreq.y, zone_id=mreq.zone_id, direction=mreq.direction
+                )
+                data = av.model_dump(mode="json", by_alias=True)
+                summary = f"Moved avatar to ({av.position.x}, {av.position.y}) in {av.current_zone.value}"
+            elif action == "ring_bell":
+                data = await target.ring_town_bell_async(caller_email=caller)
+                summary = f"Rang Town Square bell; summoned {data['gatheredCount']} villager(s)"
+            elif action == "chat":
+                vid = str(p.get("villagerId") or p.get("villager_id") or "")
+                creq = PlayerChatRequest(message=str(p.get("message", "")))
+                if vid not in target.villagers:
+                    raise KeyError(f"Unknown villager_id: {vid}")
+                chat_resp = await target.handle_player_chat(vid, creq.message, caller_email=caller)
+                data = chat_resp.model_dump(mode="json", by_alias=True)
+                summary = f"Chatted with {vid}"
+            elif action == "gift":
+                vid = str(p.get("villagerId") or p.get("villager_id") or "")
+                greq = GiftRequest.model_validate(p)
+                gresp = await target.give_gift_async(
+                    villager_id=vid, item_id=greq.item_id, note=greq.note, caller_email=caller
+                )
+                data = gresp.model_dump(mode="json", by_alias=True)
+                summary = f"Gifted {greq.item_id} to {vid} (affinity={gresp.affinity})"
+            elif action == "buy":
+                treq = MarketTradeRequest.model_validate(p)
+                data = await target.buy_from_villager_async(
+                    villager_id=treq.villager_id,
+                    item_id=treq.item_id,
+                    quantity=treq.quantity,
+                    note=treq.note,
+                    caller_email=caller,
+                )
+                summary = f"Bought {treq.quantity}x {treq.item_id} from {treq.villager_id}"
+            elif action == "sell":
+                treq = MarketTradeRequest.model_validate(p)
+                data = await target.sell_to_villager_async(
+                    villager_id=treq.villager_id,
+                    item_id=treq.item_id,
+                    quantity=treq.quantity,
+                    note=treq.note,
+                    caller_email=caller,
+                )
+                summary = f"Sold {treq.quantity}x {treq.item_id} to {treq.villager_id}"
+            elif action == "mediate_conflict":
+                cid = str(p.get("conflictId") or p.get("conflict_id") or "")
+                mreq_c = ConflictMediateRequest.model_validate(p)
+                data = await target.mediate_conflict_async(
+                    conflict_id=cid,
+                    stance=mreq_c.stance,
+                    note=mreq_c.note,
+                    caller_email=caller,
+                )
+                summary = f"Mediated {cid} ({mreq_c.stance}, tension={data['tension']})"
+            elif action == "post_bulletin":
+                breq = BulletinPostRequest.model_validate(p)
+                post = await target.post_bulletin_async(
+                    title=breq.title, body=breq.body, zone_id=breq.zone_id, caller_email=caller
+                )
+                data = post.model_dump(mode="json", by_alias=True)
+                summary = f"Posted bulletin '{post.title}'"
+            elif action == "inject_event":
+                ereq = WorldEventRequest.model_validate(p)
+                evt = await target.inject_world_event_async(
+                    title=ereq.title,
+                    description=ereq.description,
+                    kind=ereq.kind,
+                    zone_id=ereq.zone_id,
+                    duration_minutes=ereq.duration_minutes,
+                    weather_override=ereq.weather_override,
+                    caller_email=caller,
+                    start_minute=ereq.start_minute,
+                    scheduled_day=ereq.scheduled_day,
+                )
+                data = evt.model_dump(mode="json", by_alias=True)
+                summary = f"Injected world event '{evt.title}'"
+            elif action == "set_weather":
+                wreq = WeatherUpdateRequest.model_validate(p)
+                w = await target.set_weather_async(condition=wreq.condition, description=wreq.description)
+                data = w.model_dump(mode="json", by_alias=True)
+                summary = f"Weather set to {w.condition.value}"
+            elif action == "accept_quest":
+                qid = str(p.get("questId") or p.get("quest_id") or "")
+                q = await target.accept_quest_async(qid)
+                data = q.model_dump(mode="json", by_alias=True)
+                summary = f"Accepted quest '{q.title}'"
+            elif action == "complete_quest":
+                qid = str(p.get("questId") or p.get("quest_id") or "")
+                data = await target.complete_quest_async(qid)
+                summary = f"Completed quest '{qid}'"
+            elif action == "submit_feedback":
+                freq = AgentFeedbackRequest.model_validate(p)
+                fb = await sim.submit_feedback_async(freq, caller_email=caller)
+                data = fb.model_dump(mode="json", by_alias=True)
+                summary = f"Filed {fb.kind}: {fb.title}"
+            elif action == "step_ticks":
+                ticks = max(1, min(60, int(p.get("ticks", 5))))
+                pairs, snap = await target.step_async(ticks=ticks)
+                data = {"ticksAdvanced": ticks, "day": snap.day, "gameMinute": snap.game_minute, "pairs": pairs}
+                summary = f"Advanced simulation by {ticks} tick(s) to Day {snap.day} {snap.game_minute}m"
+            elif action == "reset":
+                rreq = ResetRequest.model_validate(p)
+                if not rreq.confirm:
+                    raise ValueError("Explicit confirm=true required to reset village")
+                snap = await target.reset_world_async()
+                data = {"day": snap.day, "gameMinute": snap.game_minute}
+                summary = "Reset Willowbrook to Day 1 06:00"
+            else:
+                raise ValueError(f"Unsupported action: {action}")
+        except GuardrailBlockedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
+            )
+        except CognitiveDegradedError:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={
+                    "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
+                    "as_of_timestamp": datetime.now(tz=UTC).isoformat(),
+                    "detail": target.cognitive.last_error or "Cognitive engine temporarily unavailable",
+                },
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        obs = target.get_agent_observation()
+        result = AgentActionResult(ok=True, action=action, summary=summary, data=data, observation=obs)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=result.model_dump(mode="json", by_alias=True))
+
+    @app.get("/api/v1/agent/stream", tags=["Agent API"])
+    async def stream_agent_events(
+        request: Request,
+        max_events: int = 0,
+        _caller: str = Depends(resolve_authenticated_caller),
+    ) -> StreamingResponse:
+        """Real-time Server-Sent Events (SSE) stream mirroring all WebSocket world updates."""
+        q = sse_hub.subscribe()
+
+        async def _event_gen() -> AsyncIterator[str]:
+            sent = 0
+            try:
+                initial = {
+                    "type": "world_snapshot",
+                    "snapshot": sim.get_snapshot().model_dump(mode="json", by_alias=True),
+                }
+                yield f"event: world_snapshot\ndata: {json.dumps(initial)}\n\n"
+                sent += 1
+                if max_events > 0 and sent >= max_events:
+                    return
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        event = await asyncio.wait_for(q.get(), timeout=15.0)
+                        ev_type = str(event.get("type", "message"))
+                        yield f"event: {ev_type}\ndata: {json.dumps(event)}\n\n"
+                        sent += 1
+                        if max_events > 0 and sent >= max_events:
+                            break
+                    except TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                sse_hub.unsubscribe(q)
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/api/v1/world/projects/{project_id}/contribute", tags=["World"])
+    async def contribute_world_project(
+        request: Request,
+        project_id: str,
+        body: ProjectContributeRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        target = _resolve_sim(request)
+        try:
+            res = await target.contribute_project_async(
+                project_id=project_id,
+                item_id=body.item_id,
+                gold_amount=body.gold_amount,
+                caller_email=caller,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return JSONResponse(status_code=status.HTTP_200_OK, content=res)
+
+    @app.post("/api/v1/world/steward/endorse", tags=["World"])
+    async def endorse_village_steward(
+        request: Request,
+        body: StewardEndorseRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> JSONResponse:
+        target = _resolve_sim(request)
+        try:
+            res = await target.endorse_steward_async(
+                candidate_id=body.candidate_id,
+                caller_email=caller,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return JSONResponse(status_code=status.HTTP_200_OK, content=res)
+
+    @app.get("/api/v1/tts/voices", tags=["Voice & Audio"])
+    async def get_tts_voices(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
+        return {
+            "model": tts.primary_model,
+            "fallbackModel": tts.fallback_model,
+            "location": tts.location,
+            "playerName": "Rowan",
+            "voices": list_voice_catalog(tts.primary_model, tts.location),
+        }
+
+    @app.post("/api/v1/tts/speak", tags=["Voice & Audio"])
+    async def synthesize_speech(
+        body: TtsSpeakRequest,
+        caller: str = Depends(resolve_authenticated_caller),
+    ) -> Response:
+        if not tts_rate_limiter.check_and_record(caller):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Voice speech rate limit exceeded (max 24 requests/minute)",
+            )
+        try:
+            speech = await tts.synthesize(
+                speaker_id=body.speaker_id,
+                text=body.text,
+                caller_email=caller,
+                mood=body.mood,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except GuardrailBlockedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"error": "CONTENT_POLICY_BLOCKED", "detail": exc.reason},
+            )
+        except TtsUnavailableError as exc:
+            logger.warning("Gemini TTS degraded for %s: %s", body.speaker_id, exc)
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={
+                    "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
+                    "as_of_timestamp": datetime.now(tz=UTC).isoformat(),
+                    "detail": "Live Gemini TTS is temporarily unavailable; please retry shortly.",
+                },
+            )
+        return Response(
+            content=speech.wav_bytes,
+            media_type="audio/wav",
+            headers={
+                "X-TTS-Speaker": speech.speaker_id,
+                "X-TTS-Name": speech.display_name,
+                "X-TTS-Gender": speech.gender,
+                "X-TTS-Voice": speech.voice_name,
+                "X-TTS-Model": speech.model,
+                "X-TTS-Cache": "HIT" if speech.cache_hit else "MISS",
+                "Cache-Control": "private, max-age=300",
+            },
+        )
+
+    @app.get("/api/v1/docs/agent-api", tags=["Agent API"])
+    async def get_agent_api_markdown(_caller: str = Depends(resolve_authenticated_caller)) -> PlainTextResponse:
+        doc_path = Path("docs/AGENT_PLAYABLE_API.md")
+        if doc_path.exists():
+            return PlainTextResponse(doc_path.read_text(encoding="utf-8"), media_type="text/markdown")
+        return PlainTextResponse("# World-Sim Agent API v2.0\nSee `/openapi.json` for schema.", media_type="text/markdown")
 
     @app.websocket("/ws/world")
     async def ws_world(ws: WebSocket) -> None:

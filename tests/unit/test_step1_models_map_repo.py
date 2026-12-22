@@ -23,9 +23,9 @@ from world_sim.village_map import ZONES, astar_path, build_village_map, find_zon
 
 def test_map_dimensions_and_all_8_zones_mutually_reachable() -> None:
     vmap = build_village_map()
-    assert vmap.width == MAP_WIDTH == 32
-    assert vmap.height == MAP_HEIGHT == 24
-    assert len(vmap.zones) == 8
+    assert vmap.width == MAP_WIDTH == 40
+    assert vmap.height == MAP_HEIGHT == 30
+    assert len(vmap.zones) == 12
 
     for src in ZONES:
         assert vmap.walkable[src.door.y][src.door.x], f"Door not walkable for {src.id}"
@@ -49,9 +49,9 @@ def test_astar_returns_empty_when_goal_blocked() -> None:
 def test_initial_6_villagers_valid_positions_and_24h_schedule_coverage() -> None:
     vmap = build_village_map()
     villagers = create_initial_villagers()
-    assert len(villagers) == 6
+    assert len(villagers) == 10
     ids = {v.id for v in villagers}
-    assert len(ids) == 6
+    assert len(ids) == 10
 
     for v in villagers:
         assert vmap.walkable[v.position.y][v.position.x], f"{v.id} spawned on blocked tile"
@@ -67,7 +67,7 @@ def test_initial_6_villagers_valid_positions_and_24h_schedule_coverage() -> None
 
 def test_model_validation_rejects_invalid_inputs() -> None:
     with pytest.raises(ValidationError):
-        TileCoord(x=32, y=0)
+        TileCoord(x=40, y=0)
     with pytest.raises(ValidationError):
         ScheduleBlock(
             startMinute=500,
@@ -92,7 +92,7 @@ def test_sqlite_repository_snapshot_dialogue_and_memories_roundtrip() -> None:
     loaded = repo.load_snapshot(snap.world_id)
     assert loaded is not None
     assert loaded.day == snap.day
-    assert len(loaded.villagers) == 6
+    assert len(loaded.villagers) == 10
 
     turn = DialogueTurn(
         turnId="t-1",

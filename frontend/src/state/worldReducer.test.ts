@@ -10,6 +10,7 @@ import {
   validateChatDraft,
   worldReducer,
 } from './worldReducer';
+import { MAP_COLS, MAP_ROWS } from '../game/sceneLayout';
 import type { DialogueTurn, VillagerState, WorldSnapshot } from '../types/world';
 
 function sampleVillager(id: string, x = 5, y = 5): VillagerState {
@@ -172,6 +173,37 @@ describe('worldReducer deterministic unit tests', () => {
     expect(state2.snapshot?.villagers[0].schedule).toHaveLength(0);
   });
 
+  it('preserves full 40x30 tile coordinates for eastern buildings and southern dock villagers (BUG-V2122-01)', () => {
+    const snap: WorldSnapshot = {
+      worldId: 'willowbrook-v1',
+      day: 11,
+      gameMinute: 330,
+      speed: 1,
+      cognitiveStatus: 'ONLINE',
+      cognitiveStatusDetail: null,
+      villagers: [
+        sampleVillager('darius-carpenter', 34, 5), // Timber Mill interior
+        sampleVillager('elena-tailor', 35, 11), // Loom House interior
+        sampleVillager('priya-potter', 34, 19), // Clay Kiln interior
+        sampleVillager('mateo-fisher', 17, 25), // Willow Creek Dock
+      ],
+      recentDialogue: [],
+    };
+    const next = worldReducer(initialWorldUiState, { type: 'SNAPSHOT_RECEIVED', snapshot: snap });
+    const byId = Object.fromEntries((next.snapshot?.villagers ?? []).map((v) => [v.id, v.position]));
+    expect(byId['darius-carpenter']).toEqual({ x: 34, y: 5 });
+    expect(byId['elena-tailor']).toEqual({ x: 35, y: 11 });
+    expect(byId['priya-potter']).toEqual({ x: 34, y: 19 });
+    expect(byId['mateo-fisher']).toEqual({ x: 17, y: 25 });
+
+    const ticked = worldReducer(next, { type: 'TICK_RECEIVED', snapshot: snap });
+    const tickedById = Object.fromEntries((ticked.snapshot?.villagers ?? []).map((v) => [v.id, v.position]));
+    expect(tickedById['darius-carpenter']).toEqual({ x: 34, y: 5 });
+    expect(tickedById['elena-tailor']).toEqual({ x: 35, y: 11 });
+    expect(tickedById['priya-potter']).toEqual({ x: 34, y: 19 });
+    expect(tickedById['mateo-fisher']).toEqual({ x: 17, y: 25 });
+  });
+
   it('validates chat drafts and formats game clock accurately', () => {
     expect(validateChatDraft('   ').valid).toBe(false);
     expect(validateChatDraft('a'.repeat(MAX_CHAT_LENGTH + 1)).valid).toBe(false);
@@ -190,9 +222,16 @@ describe('worldReducer property-based tests (fast-check)', () => {
             kind: fc.constantFrom('SNAPSHOT_RECEIVED', 'TICK_RECEIVED', 'DIALOGUE_APPENDED', 'RESET'),
             villagers: fc.array(
               fc.record({
-                id: fc.constantFrom('clara-baker', 'bram-blacksmith', 'mei-herbalist', 'owen-librarian'),
-                x: fc.integer({ min: -5, max: 40 }),
-                y: fc.integer({ min: -5, max: 35 }),
+                id: fc.constantFrom(
+                  'clara-baker',
+                  'bram-blacksmith',
+                  'darius-carpenter',
+                  'elena-tailor',
+                  'mateo-fisher',
+                  'priya-potter',
+                ),
+                x: fc.integer({ min: -5, max: 50 }),
+                y: fc.integer({ min: -5, max: 40 }),
               }),
               { minLength: 1, maxLength: 6 },
             ),
@@ -231,9 +270,9 @@ describe('worldReducer property-based tests (fast-check)', () => {
             expect(new Set(ids).size).toBe(ids.length);
             for (const v of st.snapshot?.villagers ?? []) {
               expect(v.position.x).toBeGreaterThanOrEqual(0);
-              expect(v.position.x).toBeLessThanOrEqual(31);
+              expect(v.position.x).toBeLessThanOrEqual(MAP_COLS - 1);
               expect(v.position.y).toBeGreaterThanOrEqual(0);
-              expect(v.position.y).toBeLessThanOrEqual(23);
+              expect(v.position.y).toBeLessThanOrEqual(MAP_ROWS - 1);
             }
             expect(st.transcript.length).toBeLessThanOrEqual(MAX_TRANSCRIPT_ENTRIES);
           }

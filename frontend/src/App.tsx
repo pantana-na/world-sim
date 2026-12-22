@@ -1,6 +1,16 @@
 import React, { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import Phaser from 'phaser';
+import { type AudioDebugState, VillageSoundscape } from './game/soundscape';
 import { VillageScene } from './game/VillageScene';
+import {
+  buildConversationThreads,
+  canonicalThreadKey,
+  countUnreadTurns,
+  filterConversationThreads,
+  getReplyTargetForThread,
+  manhattanDistance,
+  searchConversationThreads,
+} from './state/conversationThreads';
 import {
   formatGameClock,
   getLatestRelevantTurnId,
@@ -10,7 +20,26 @@ import {
   validateChatDraft,
   worldReducer,
 } from './state/worldReducer';
-import type { MemoryEntry, VillageMapPayload, WorldSnapshot } from './types/world';
+import type {
+  MemoryEntry,
+  VillageItemSpec,
+  VillageMapPayload,
+  WeatherType,
+  WorldSnapshot,
+  ZoneId,
+} from './types/world';
+
+type SidebarTab = 'chats' | 'inspector' | 'village' | 'chronicle' | 'agent';
+type VillagerSubTab = 'plan' | 'bonds' | 'mind';
+type VillageSubTab = 'market' | 'conflicts' | 'quests' | 'director';
+
+const WEATHER_ICON: Record<WeatherType, string> = {
+  SUNNY: '☀️',
+  BREEZY: '🍃',
+  RAIN: '🌧️',
+  THUNDERSTORM: '⛈️',
+  FOG: '🌫️',
+};
 
 function randomKey(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -28,16 +57,63 @@ async function safeJson(res: Response): Promise<Record<string, unknown>> {
 export function App() {
   const [state, dispatch] = useReducer(worldReducer, initialWorldUiState);
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
+  const [itemCatalog, setItemCatalog] = useState<VillageItemSpec[]>([]);
+  const [activeTab, setActiveTab] = useState<SidebarTab>('chats');
+  const [villagerSubTab, setVillagerSubTab] = useState<VillagerSubTab>('plan');
+  const [villageSubTab, setVillageSubTab] = useState<VillageSubTab>('market');
+  const [showAllMemories, setShowAllMemories] = useState<boolean>(false);
+  const [focusedThreadId, setFocusedThreadId] = useState<string | null>(null);
+  const [participantFilter, setParticipantFilter] = useState<string>('all');
+  const [chatSearchQuery, setChatSearchQuery] = useState<string>('');
+  const [memoryPeekOpen, setMemoryPeekOpen] = useState<boolean>(false);
+  const [autoWalkOnChat, setAutoWalkOnChat] = useState<boolean>(true);
+  const [lastSeenTurnId, setLastSeenTurnId] = useState<string | null>(null);
+  const [threadReplyTargetId, setThreadReplyTargetId] = useState<string | null>(null);
+
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
   const [chatSending, setChatSending] = useState(false);
   const [chatFeedbackById, setChatFeedbackById] = useState<
     Record<string, { text: string; tone: 'error' | 'info' } | null>
   >({});
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [audioOn, setAudioOn] = useState(false);
+  const [audioMixerOpen, setAudioMixerOpen] = useState(false);
+  const [audioState, setAudioState] = useState<AudioDebugState | null>(null);
+  const [followMode, setFollowMode] = useState<'none' | 'selected' | 'player' | 'conversation'>('none');
+  const [actionToast, setActionToast] = useState<string | null>(null);
+
+  // v2.0–v2.2 interactive forms
+  const [selectedGiftItem, setSelectedGiftItem] = useState<string>('wild_berries');
+  const [tradeVillagerId, setTradeVillagerId] = useState<string>('clara-baker');
+  const [tradeItemId, setTradeItemId] = useState<string>('rosemary_sourdough');
+  const [mediationNotes, setMediationNotes] = useState<Record<string, string>>({});
+  const [bulletinTitle, setBulletinTitle] = useState('');
+  const [bulletinBody, setBulletinBody] = useState('');
+  const [eventTitle, setEventTitle] = useState('');
+  const [eventDesc, setEventDesc] = useState('');
+  const [eventZone, setEventZone] = useState<ZoneId>('town_square');
+  const [scheduleEventForMorning, setScheduleEventForMorning] = useState(false);
+  const [fbKind, setFbKind] = useState<'BUG_REPORT' | 'FEATURE_SUGGESTION'>('FEATURE_SUGGESTION');
+  const [fbSeverity, setFbSeverity] = useState<'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL'>('MEDIUM');
+  const [fbTitle, setFbTitle] = useState('');
+  const [fbDesc, setFbDesc] = useState('');
 
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<VillageScene | null>(null);
+  const soundRef = useRef<VillageSoundscape | null>(null);
+  const threadBottomRef = useRef<HTMLDivElement | null>(null);
   const lastNonZeroSpeedRef = useRef<1 | 2 | 4>(1);
+
+  if (!soundRef.current) {
+    soundRef.current = new VillageSoundscape();
+  }
+
+  useEffect(() => {
+    soundRef.current?.bindStateListener((st) => {
+      setAudioState(st);
+      setAudioOn(st.audioEnabled);
+    });
+  }, []);
 
   const currentSpeed = state.snapshot?.speed ?? 1;
   useEffect(() => {
@@ -46,11 +122,37 @@ export function App() {
     }
   }, [currentSpeed]);
 
+  async function moveAvatar(payload: {
+    x?: number;
+    y?: number;
+    zoneId?: ZoneId;
+    direction?: 'up' | 'down' | 'left' | 'right';
+  }): Promise<void> {
+    try {
+      const res = await fetch('/api/v1/player/move', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const err = await safeJson(res);
+        setActionToast(String(err.detail ?? 'Cannot walk there'));
+      }
+    } catch {
+      // Ignore transient network hiccups during rapid key presses
+    }
+  }
+
   useEffect(() => {
     const host = canvasHostRef.current;
     if (!host) return;
     const scene = new VillageScene();
-    scene.bindCallbacks((vid) => dispatch({ type: 'SELECT_VILLAGER', villagerId: vid }));
+    scene.bindCallbacks(
+      (vid) => {
+        dispatch({ type: 'SELECT_VILLAGER', villagerId: vid });
+      },
+      (tx, ty) => void moveAvatar({ x: tx, y: ty }),
+    );
     sceneRef.current = scene;
 
     const game = new Phaser.Game({
@@ -59,7 +161,9 @@ export function App() {
       width: Math.max(320, host.clientWidth || 1024),
       height: Math.max(240, host.clientHeight || 768),
       backgroundColor: '#020617',
-      pixelArt: true,
+      pixelArt: false,
+      antialias: true,
+      roundPixels: false,
       scale: {
         mode: Phaser.Scale.RESIZE,
         autoCenter: Phaser.Scale.CENTER_BOTH,
@@ -81,6 +185,35 @@ export function App() {
     };
   }, []);
 
+  // Keyboard WASD / Arrow keys for playable visitor avatar
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      const keyMap: Record<string, 'up' | 'down' | 'left' | 'right'> = {
+        ArrowUp: 'up',
+        w: 'up',
+        W: 'up',
+        ArrowDown: 'down',
+        s: 'down',
+        S: 'down',
+        ArrowLeft: 'left',
+        a: 'left',
+        A: 'left',
+        ArrowRight: 'right',
+        d: 'right',
+        D: 'right',
+      };
+      const dir = keyMap[e.key];
+      if (dir) {
+        e.preventDefault();
+        void moveAvatar({ direction: dir });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   useEffect(() => {
     let closed = false;
     let ws: WebSocket | null = null;
@@ -89,9 +222,10 @@ export function App() {
 
     async function loadMapAndState(): Promise<void> {
       try {
-        const [mapRes, stateRes] = await Promise.all([
+        const [mapRes, stateRes, itemsRes] = await Promise.all([
           fetch('/api/v1/world/map'),
           fetch('/api/v1/world/state'),
+          fetch('/api/v1/world/items'),
         ]);
         if (mapRes.status === 401 || mapRes.status === 403 || stateRes.status === 401 || stateRes.status === 403) {
           if (!closed) {
@@ -107,6 +241,12 @@ export function App() {
         }
         const map: VillageMapPayload = await mapRes.json();
         const snap: WorldSnapshot = await stateRes.json();
+        if (itemsRes.ok) {
+          const itemData = await itemsRes.json();
+          if (!closed && Array.isArray(itemData.items)) {
+            setItemCatalog(itemData.items);
+          }
+        }
         if (!closed) {
           dispatch({ type: 'MAP_LOADED', map });
           dispatch({ type: 'SNAPSHOT_RECEIVED', snapshot: snap });
@@ -135,6 +275,7 @@ export function App() {
           } else if (msg.type === 'world_tick' && msg.snapshot) {
             dispatch({ type: 'TICK_RECEIVED', snapshot: msg.snapshot });
           } else if (msg.type === 'dialogue_turn') {
+            soundRef.current?.playChime();
             if (Array.isArray(msg.turns)) {
               dispatch({ type: 'DIALOGUE_APPENDED', turns: msg.turns });
             }
@@ -173,6 +314,48 @@ export function App() {
     };
   }, []);
 
+  const villagers = state.snapshot?.villagers ?? [];
+  const villagerNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const v of villagers) map.set(v.id, v.name);
+    map.set('player', 'Rowan');
+    return map;
+  }, [villagers]);
+
+  const allThreads = useMemo(
+    () => buildConversationThreads(state.transcript, villagers),
+    [state.transcript, villagers],
+  );
+  const filteredThreads = useMemo(() => {
+    const byPerson = filterConversationThreads(allThreads, participantFilter);
+    return searchConversationThreads(byPerson, chatSearchQuery, villagerNameById);
+  }, [allThreads, participantFilter, chatSearchQuery, villagerNameById]);
+  const focusedThread = useMemo(
+    () => (focusedThreadId ? (allThreads.find((t) => t.threadId === focusedThreadId) ?? null) : null),
+    [allThreads, focusedThreadId],
+  );
+
+  // Track unread dialogue turns while user is viewing another tab
+  useEffect(() => {
+    if (activeTab === 'chats' && state.transcript.length > 0) {
+      setLastSeenTurnId(state.transcript[state.transcript.length - 1].turnId);
+    }
+  }, [activeTab, state.transcript]);
+
+  const unreadChatCount = useMemo(
+    () => (activeTab === 'chats' ? 0 : countUnreadTurns(state.transcript, lastSeenTurnId)),
+    [activeTab, state.transcript, lastSeenTurnId],
+  );
+
+  // Support focusing a fresh You <-> Villager conversation even before the first message is sent
+  const focusedParticipants = useMemo(() => {
+    if (focusedThread) return focusedThread.participantIds;
+    if (focusedThreadId && focusedThreadId.startsWith('player::')) {
+      return ['player', focusedThreadId.slice('player::'.length)] as [string, string];
+    }
+    return null;
+  }, [focusedThread, focusedThreadId]);
+
   useEffect(() => {
     if (state.map && sceneRef.current) {
       sceneRef.current.setMap(state.map);
@@ -183,20 +366,46 @@ export function App() {
     if (state.snapshot && sceneRef.current) {
       sceneRef.current.applySnapshot(state.snapshot);
     }
+    if (state.snapshot?.weather) {
+      const hasActiveFestival = (state.snapshot.activeEvents ?? []).some(
+        (e) => e.active && (e.kind === 'FESTIVAL' || e.kind === 'MERCHANT'),
+      );
+      soundRef.current?.updateWorldAudio({
+        zone: state.snapshot.playerAvatar?.currentZone ?? 'town_square',
+        weather: state.snapshot.weather.condition,
+        hasActiveFestival,
+      });
+    }
   }, [state.snapshot]);
 
   useEffect(() => {
     if (sceneRef.current) {
       sceneRef.current.setSelectedVillager(state.selectedVillagerId);
+      sceneRef.current.setFocusedConversation(focusedParticipants ? [...focusedParticipants] : []);
+      if (followMode === 'conversation' && focusedParticipants) {
+        sceneRef.current.setFollowTarget('conversation');
+      } else if (followMode === 'selected') {
+        sceneRef.current.setFollowTarget(state.selectedVillagerId);
+      } else if (followMode === 'player') {
+        sceneRef.current.setFollowTarget('player');
+      } else {
+        sceneRef.current.setFollowTarget(null);
+      }
     }
-  }, [state.selectedVillagerId]);
+  }, [state.selectedVillagerId, focusedParticipants, followMode]);
+
+  // Auto-scroll focused conversation to newest message
+  useEffect(() => {
+    if (activeTab === 'chats' && focusedThreadId && threadBottomRef.current) {
+      threadBottomRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [activeTab, focusedThreadId, focusedThread?.turnCount]);
 
   const latestRelevantTurnId = useMemo(
     () => getLatestRelevantTurnId(state.transcript, state.selectedVillagerId),
     [state.transcript, state.selectedVillagerId],
   );
 
-  // Scoped, debounced memory fetch: avoids double-fetching on multi-turn NPC bursts or initial WS handshakes
   useEffect(() => {
     const vid = state.selectedVillagerId;
     if (!vid) return;
@@ -209,9 +418,7 @@ export function App() {
             setMemories(data.memories);
           }
         })
-        .catch(() => {
-          // Ignore aborted fetches cleanly
-        });
+        .catch(() => {});
     }, 250);
     return () => {
       window.clearTimeout(timer);
@@ -219,28 +426,81 @@ export function App() {
     };
   }, [state.selectedVillagerId, latestRelevantTurnId, state.resetGeneration]);
 
-  const selectedVillager =
-    state.snapshot?.villagers.find((v) => v.id === state.selectedVillagerId) ?? null;
+  const selectedVillager = villagers.find((v) => v.id === state.selectedVillagerId) ?? null;
 
   const zoneNameById = useMemo(() => {
     const map = new Map<string, string>();
-    for (const z of state.map?.zones ?? []) {
-      map.set(z.id, z.name);
-    }
+    for (const z of state.map?.zones ?? []) map.set(z.id, z.name);
     return map;
   }, [state.map]);
 
-  const villagerNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const v of state.snapshot?.villagers ?? []) {
-      map.set(v.id, v.name);
-    }
-    map.set('player', 'You');
+  const villagerById = useMemo(() => {
+    const map = new Map<string, (typeof villagers)[number]>();
+    for (const v of villagers) map.set(v.id, v);
     return map;
-  }, [state.snapshot]);
+  }, [villagers]);
 
-  const activeDraft = selectedVillager ? (chatDrafts[selectedVillager.id] ?? '') : '';
-  const activeFeedback = selectedVillager ? (chatFeedbackById[selectedVillager.id] ?? null) : null;
+  const itemNameById = useMemo(() => {
+    const map = new Map<string, VillageItemSpec>();
+    for (const item of itemCatalog) map.set(item.itemId, item);
+    return map;
+  }, [itemCatalog]);
+
+  const selectedRelationships = useMemo(() => {
+    if (!selectedVillager || !state.snapshot?.relationships) return [];
+    return state.snapshot.relationships
+      .filter((r) => r.sourceId === selectedVillager.id || r.targetId === selectedVillager.id)
+      .sort((a, b) => b.affinity - a.affinity);
+  }, [selectedVillager, state.snapshot]);
+
+  function focusThread(threadId: string): void {
+    setFocusedThreadId(threadId);
+    setActiveTab('chats');
+    setFollowMode('conversation');
+    const thread = allThreads.find((t) => t.threadId === threadId) ?? null;
+    const defaultTarget =
+      threadId.startsWith('player::')
+        ? threadId.slice('player::'.length)
+        : getReplyTargetForThread(thread, state.selectedVillagerId);
+    if (defaultTarget && defaultTarget !== 'player') {
+      setThreadReplyTargetId(defaultTarget);
+      dispatch({ type: 'SELECT_VILLAGER', villagerId: defaultTarget });
+    }
+  }
+
+  function startDirectChatWith(villagerId: string): void {
+    const [tid] = canonicalThreadKey('player', villagerId);
+    dispatch({ type: 'SELECT_VILLAGER', villagerId });
+    setThreadReplyTargetId(villagerId);
+    setFocusedThreadId(tid);
+    setActiveTab('chats');
+    setFollowMode('conversation');
+  }
+
+  function exitConversationFocus(): void {
+    setFocusedThreadId(null);
+    if (followMode === 'conversation') {
+      setFollowMode('none');
+    }
+  }
+
+  const effectiveReplyVillagerId =
+    activeTab === 'chats' && focusedParticipants
+      ? focusedParticipants[0] === 'player'
+        ? focusedParticipants[1]
+        : focusedParticipants[1] === 'player'
+          ? focusedParticipants[0]
+          : threadReplyTargetId && focusedParticipants.includes(threadReplyTargetId)
+            ? threadReplyTargetId
+            : focusedParticipants[0]
+      : (selectedVillager?.id ?? null);
+
+  const effectiveReplyVillager = effectiveReplyVillagerId
+    ? (villagerById.get(effectiveReplyVillagerId) ?? null)
+    : null;
+
+  const activeDraft = effectiveReplyVillager ? (chatDrafts[effectiveReplyVillager.id] ?? '') : '';
+  const activeFeedback = effectiveReplyVillager ? (chatFeedbackById[effectiveReplyVillager.id] ?? null) : null;
 
   function setVillagerFeedback(
     villagerId: string,
@@ -266,19 +526,9 @@ export function App() {
       if (res.ok) {
         const snap = (await res.json()) as WorldSnapshot;
         dispatch({ type: 'TICK_RECEIVED', snapshot: snap });
-      } else {
-        const errBody = await safeJson(res);
-        if (selectedVillager) {
-          setVillagerFeedback(
-            selectedVillager.id,
-            String(errBody.detail ?? `Speed change failed (HTTP ${res.status})`),
-          );
-        }
       }
     } catch (err) {
-      if (selectedVillager) {
-        setVillagerFeedback(selectedVillager.id, `Network error changing speed: ${String(err)}`);
-      }
+      setActionToast(`Network error changing speed: ${String(err)}`);
     }
   }
 
@@ -299,27 +549,20 @@ export function App() {
         setMemories([]);
         setChatDrafts({});
         setChatFeedbackById({});
-      } else {
-        const errBody = await safeJson(res);
-        if (selectedVillager) {
-          setVillagerFeedback(
-            selectedVillager.id,
-            String(errBody.detail ?? `Reset failed (HTTP ${res.status})`),
-          );
-        }
+        setFocusedThreadId(null);
+        setActionToast('Willowbrook reset to Day 1 (06:00)');
       }
     } catch (err) {
-      if (selectedVillager) {
-        setVillagerFeedback(selectedVillager.id, `Network error resetting world: ${String(err)}`);
-      }
+      setActionToast(`Reset failed: ${String(err)}`);
     }
   }
 
-  async function sendChat(e: React.FormEvent): Promise<void> {
+  async function sendChat(e: React.FormEvent, targetVillagerId?: string): Promise<void> {
     e.preventDefault();
-    if (!selectedVillager || chatSending) return;
-    const vid = selectedVillager.id;
-    const validation = validateChatDraft(activeDraft);
+    const vid = targetVillagerId ?? effectiveReplyVillager?.id;
+    if (!vid || chatSending) return;
+    const draft = chatDrafts[vid] ?? '';
+    const validation = validateChatDraft(draft);
     if (!validation.valid) {
       setVillagerFeedback(vid, validation.error);
       return;
@@ -327,6 +570,12 @@ export function App() {
 
     setChatSending(true);
     setVillagerFeedback(vid, null);
+    // Physical avatar presence: optionally auto-walk ⭐ You toward the villager when chatting
+    const targetV = villagerById.get(vid);
+    const avatarPos = state.snapshot?.playerAvatar?.position;
+    if (autoWalkOnChat && targetV && avatarPos && manhattanDistance(avatarPos, targetV.position) > 3) {
+      void moveAvatar({ zoneId: targetV.currentZone });
+    }
     try {
       const res = await fetch(`/api/v1/villagers/${vid}/chat`, {
         method: 'POST',
@@ -339,6 +588,7 @@ export function App() {
       const body = await safeJson(res);
       if (res.ok && body.turn && body.reply) {
         setChatDrafts((prev) => ({ ...prev, [vid]: '' }));
+        soundRef.current?.playChime();
         if (body.scheduleAdapted && typeof body.adaptationSummary === 'string') {
           setVillagerFeedback(vid, `Plan adapted — ${body.adaptationSummary}`, 'info');
         }
@@ -346,6 +596,21 @@ export function App() {
           type: 'DIALOGUE_APPENDED',
           turns: [body.turn as never, body.reply as never],
         });
+        // v2.6 Live Gemini TTS speech for Rowan <-> Villager conversation!
+        if (soundRef.current?.isVoiceEnabled()) {
+          const playerText = String((body.turn as { text?: string })?.text ?? validation.cleaned);
+          const replyText = String((body.reply as { text?: string })?.text ?? '');
+          const replyMood = targetV?.mood;
+          soundRef.current.enqueueSpeech('player', playerText, 'warm');
+          if (replyText) {
+            soundRef.current.enqueueSpeech(vid, replyText, replyMood);
+          }
+        }
+        // Focus the You <-> Villager thread when chatting so the user immediately sees the conversation
+        const [directTid] = canonicalThreadKey('player', vid);
+        if (activeTab === 'chats' && focusedThreadId !== directTid) {
+          setFocusedThreadId(directTid);
+        }
       } else if (res.status === 401) {
         dispatch({ type: 'AUTH_ERROR', message: 'Session expired — please refresh your IAP sign-in.' });
       } else if (res.status === 403) {
@@ -367,13 +632,254 @@ export function App() {
     }
   }
 
+  async function ringBell(): Promise<void> {
+    soundRef.current?.playBell();
+    const res = await fetch('/api/v1/player/ring-bell', { method: 'POST' });
+    const body = await safeJson(res);
+    if (res.ok) {
+      setActionToast(`🔔 Town Bell rang! Summoned ${String(body.gatheredCount ?? 0)} villagers to Town Square.`);
+    }
+  }
+
+  async function giveGift(): Promise<void> {
+    if (!selectedVillager) return;
+    const res = await fetch(`/api/v1/villagers/${selectedVillager.id}/gift`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ itemId: selectedGiftItem }),
+    });
+    const body = await safeJson(res);
+    if (res.ok) {
+      soundRef.current?.playChime(784);
+      setVillagerFeedback(
+        selectedVillager.id,
+        `Gift accepted (${String(body.relationshipLabel)}, affinity ${String(body.affinity)}): ${String(body.reactionText)}`,
+        'info',
+      );
+    } else {
+      setVillagerFeedback(selectedVillager.id, String(body.detail ?? 'Could not give gift'));
+    }
+  }
+
+  async function handleWeatherChange(condition: WeatherType): Promise<void> {
+    const res = await fetch('/api/v1/world/weather', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ condition }),
+    });
+    if (res.ok) {
+      setActionToast(`${WEATHER_ICON[condition]} Weather changed to ${condition}`);
+    }
+  }
+
+  async function submitBulletin(e: React.FormEvent): Promise<void> {
+    e.preventDefault();
+    if (!bulletinTitle.trim() || !bulletinBody.trim()) return;
+    const res = await fetch('/api/v1/world/bulletin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: bulletinTitle.trim(), body: bulletinBody.trim(), zoneId: 'town_square' }),
+    });
+    const body = await safeJson(res);
+    if (res.ok) {
+      setBulletinTitle('');
+      setBulletinBody('');
+      setActionToast(`📌 Pinned "${String(body.title)}" to Town Square Bulletin Board`);
+    } else {
+      setActionToast(String(body.detail ?? 'Bulletin blocked by policy'));
+    }
+  }
+
+  async function submitWorldEvent(e: React.FormEvent, forceMorning = false): Promise<void> {
+    e.preventDefault();
+    if (!eventTitle.trim() || !eventDesc.trim()) return;
+    const useMorning = forceMorning || scheduleEventForMorning;
+    const curMin = state.snapshot?.gameMinute ?? 360;
+    const payload: Record<string, unknown> = {
+      title: eventTitle.trim(),
+      description: eventDesc.trim(),
+      kind: 'DIRECTOR',
+      zoneId: eventZone,
+      durationMinutes: 90,
+    };
+    if (useMorning) {
+      payload.startMinute = 540;
+      payload.scheduledDay = curMin >= 540 ? 'next' : 'current';
+    }
+    const res = await fetch('/api/v1/world/events', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const body = await safeJson(res);
+    if (res.ok) {
+      setEventTitle('');
+      setEventDesc('');
+      setScheduleEventForMorning(false);
+      setActionToast(
+        useMorning
+          ? `🌅 Scheduled "${String(body.title)}" for 09:00 Morning (Day ${String(body.day ?? '')})`
+          : `✨ World Event launched: "${String(body.title)}"`,
+      );
+    } else {
+      setActionToast(String(body.detail ?? 'World Event blocked by policy'));
+    }
+  }
+
+  async function questAction(questId: string, verb: 'accept' | 'complete'): Promise<void> {
+    const res = await fetch(`/api/v1/world/quests/${questId}/${verb}`, { method: 'POST' });
+    const body = await safeJson(res);
+    if (res.ok) {
+      soundRef.current?.playChime(880);
+      setActionToast(verb === 'accept' ? '📜 Quest accepted!' : '🏆 Quest completed! Reward added to inventory.');
+    } else {
+      setActionToast(String(body.detail ?? `Quest ${verb} failed`));
+    }
+  }
+
+  async function endorseSteward(candidateId: string): Promise<void> {
+    const res = await fetch('/api/v1/world/steward/endorse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidateId }),
+    });
+    const body = await safeJson(res);
+    if (res.ok) {
+      soundRef.current?.playChime(880);
+      setActionToast(String(body.note ?? '👑 Endorsed candidate for Day 5 Village Steward!'));
+    } else {
+      setActionToast(String(body.detail ?? 'Could not endorse candidate'));
+    }
+  }
+
+  async function contributeProject(
+    projectId: string,
+    payload: { goldAmount?: number; itemId?: string },
+  ): Promise<void> {
+    const res = await fetch(`/api/v1/world/projects/${projectId}/contribute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const body = await safeJson(res);
+    if (res.ok) {
+      soundRef.current?.playChime(body.completedNow ? 988 : 740);
+      setActionToast(String(body.note ?? '🏗️ Contributed to village guild project!'));
+    } else {
+      setActionToast(String(body.detail ?? 'Project contribution failed'));
+    }
+  }
+
+  async function submitMarketTrade(side: 'buy' | 'sell'): Promise<void> {
+    const res = await fetch(`/api/v1/world/market/${side}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        villagerId: tradeVillagerId,
+        itemId: tradeItemId,
+        quantity: 1,
+      }),
+    });
+    const body = await safeJson(res);
+    if (res.ok) {
+      soundRef.current?.playChime(side === 'buy' ? 660 : 784);
+      const tx = (body.transaction ?? {}) as Record<string, unknown>;
+      setActionToast(
+        side === 'buy'
+          ? `💰 Bought 1× ${itemNameById.get(tradeItemId)?.name ?? tradeItemId} for ${String(tx.totalGold ?? '')}g`
+          : `💰 Sold 1× ${itemNameById.get(tradeItemId)?.name ?? tradeItemId} for ${String(tx.totalGold ?? '')}g`,
+      );
+    } else {
+      setActionToast(String(body.detail ?? `Market ${side} failed`));
+    }
+  }
+
+  async function mediateConflict(
+    conflictId: string,
+    stance: 'compromise' | 'side_a' | 'side_b',
+  ): Promise<void> {
+    const rawNote = (mediationNotes[conflictId] ?? '').trim();
+    const note =
+      rawNote ||
+      (stance === 'compromise'
+        ? 'Let us balance commerce with quiet hours and fair market terms.'
+        : stance === 'side_a'
+          ? 'Backing side A in this village dispute.'
+          : 'Backing side B in this village dispute.');
+    const res = await fetch(`/api/v1/world/conflicts/${conflictId}/mediate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stance, note }),
+    });
+    const body = await safeJson(res);
+    if (res.ok) {
+      setMediationNotes((prev) => ({ ...prev, [conflictId]: '' }));
+      setActionToast(
+        `⚖️ Updated conflict (${String(body.status ?? '')}, tension ${String(body.tension ?? '')}/100)`,
+      );
+    } else {
+      setActionToast(String(body.detail ?? 'Mediation blocked by policy'));
+    }
+  }
+
+  async function submitFeedback(e: React.FormEvent): Promise<void> {
+    e.preventDefault();
+    if (!fbTitle.trim() || !fbDesc.trim()) return;
+    const res = await fetch('/api/v1/agent/feedback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: fbKind,
+        severity: fbSeverity,
+        title: fbTitle.trim(),
+        description: fbDesc.trim(),
+      }),
+    });
+    const body = await safeJson(res);
+    if (res.ok) {
+      setFbTitle('');
+      setFbDesc('');
+      setActionToast(`✅ Logged ${fbKind}: "${String(body.title)}"`);
+    } else {
+      setActionToast(String(body.detail ?? 'Feedback blocked by policy'));
+    }
+  }
+
   const isPaused = currentSpeed === 0;
   const cognitiveStatus = state.snapshot?.cognitiveStatus ?? 'ONLINE';
   const currentMinute = state.snapshot?.gameMinute ?? 360;
-  const recentConversations = useMemo(
-    () => [...state.transcript.slice(-25)].reverse(),
-    [state.transcript],
-  );
+  const weather = state.snapshot?.weather;
+  const activeWorldEvent = state.snapshot?.activeEvents?.find((e) => e.active) ?? null;
+  const playerInv = state.snapshot?.playerAvatar?.inventory ?? {};
+  const playerGold = state.snapshot?.playerAvatar?.gold ?? 100;
+  const playerReputation = state.snapshot?.playerAvatar?.reputation ?? 50;
+  const projects = state.snapshot?.projects ?? [];
+  const market = state.snapshot?.market;
+  const conflicts = state.snapshot?.conflicts ?? [];
+  const activeConflictCount = conflicts.filter(
+    (c) => c.status === 'ACTIVE' || c.status === 'ESCALATING',
+  ).length;
+  const playerPos = state.snapshot?.playerAvatar?.position ?? null;
+  const liveThreads = allThreads.filter((t) => t.isLive);
+  const liveThreadCount = liveThreads.length;
+  const sleepingVillagers = villagers.filter((v) => v.activity === 'SLEEPING');
+  const peekVillager = effectiveReplyVillager ?? selectedVillager;
+  const peekRelationship = useMemo(() => {
+    if (!peekVillager || !state.snapshot?.relationships) return null;
+    const otherId =
+      focusedParticipants && focusedParticipants[0] !== peekVillager.id
+        ? focusedParticipants[0]
+        : focusedParticipants && focusedParticipants[1] !== peekVillager.id
+          ? focusedParticipants[1]
+          : 'player';
+    return (
+      state.snapshot.relationships.find(
+        (r) =>
+          (r.sourceId === peekVillager.id && r.targetId === otherId) ||
+          (r.targetId === peekVillager.id && r.sourceId === otherId),
+      ) ?? null
+    );
+  }, [peekVillager, focusedParticipants, state.snapshot]);
 
   const connectionLabel =
     state.connectionStatus === 'AuthError'
@@ -389,8 +895,20 @@ export function App() {
       <header className="top-bar">
         <div className="brand">
           <span className="dot" />
-          <h1>Willowbrook Village</h1>
-          <span className="tag">Phaser 3 • Gemini 4 Hydrogen</span>
+          <h1>Willowbrook</h1>
+          {weather && (
+            <span className="weather-pill" title={weather.description}>
+              {WEATHER_ICON[weather.condition]}{' '}
+              {weather.frontName ? `${weather.frontName} • ` : ''}
+              {weather.condition.toLowerCase()} • {weather.temperatureC}°C
+            </span>
+          )}
+          <span className="gold-pill" title="Your village coin wallet">
+            💰 {playerGold}g
+          </span>
+          <span className="gold-pill" title="Rowan's village credibility & reputation (0–100)">
+            ⭐ {playerReputation}
+          </span>
         </div>
 
         <div className="clock-controls">
@@ -403,7 +921,7 @@ export function App() {
             aria-pressed={isPaused}
             onClick={() => void setSpeed(resolvePauseToggleSpeed(currentSpeed, lastNonZeroSpeedRef.current))}
           >
-            {isPaused ? 'Resume' : 'Pause'}
+            {isPaused ? '▶ Resume' : '⏸ Pause'}
           </button>
           {([1, 2, 4] as const).map((spd) => (
             <button
@@ -415,6 +933,144 @@ export function App() {
               {spd}×
             </button>
           ))}
+          <span className="toolbar-divider" />
+          <button className="btn" title="Ring Town Square Bell to gather awake villagers" onClick={() => void ringBell()}>
+            🔔 Bell
+          </button>
+          <button
+            className={audioOn ? 'btn active' : 'btn'}
+            title={
+              audioState
+                ? `Audio: ${audioState.zoneAmbienceLabel} · Music: ${audioState.currentTrackTitle}`
+                : 'Toggle spatial sound effects & cozy village music'
+            }
+            aria-pressed={audioOn}
+            onClick={() => setAudioOn(soundRef.current?.toggle() ?? false)}
+          >
+            {audioOn ? '🔊 Audio' : '🔇 Audio'}
+          </button>
+          <button
+            className={audioState?.voiceEnabled !== false ? 'btn active' : 'btn'}
+            title="Toggle live Gemini TTS speaking voices for Rowan & villagers"
+            aria-pressed={audioState?.voiceEnabled !== false}
+            onClick={() =>
+              soundRef.current?.setVoiceEnabled(!(audioState?.voiceEnabled ?? true))
+            }
+          >
+            {audioState?.ttsSpeaking
+              ? '🗣️ Speaking…'
+              : audioState?.voiceEnabled !== false
+                ? '🗣️ Voice'
+                : '🗣️ Muted'}
+          </button>
+          {audioOn && audioState && (
+            <button
+              className="btn"
+              title={`Now playing: ${audioState.currentTrackTitle} (${audioState.zoneAmbienceLabel}) — click to shuffle next song`}
+              onClick={() => soundRef.current?.skipTrack()}
+            >
+              🎵 {audioState.currentTrackTitle} ⏭
+            </button>
+          )}
+          <div className="mixer-anchor">
+            <button
+              className={audioMixerOpen ? 'btn active' : 'btn'}
+              title="Adjust Music, SFX, and Voice (TTS) volume levels"
+              aria-expanded={audioMixerOpen}
+              onClick={() => setAudioMixerOpen((prev) => !prev)}
+            >
+              🎚️ Mixer
+            </button>
+            {audioMixerOpen && (
+              <div className="audio-mixer-popover" role="dialog" aria-label="Audio Volume Mixer">
+                <div className="row-between">
+                  <strong>🎚️ Audio Levels</strong>
+                  <button
+                    type="button"
+                    className="btn-link"
+                    onClick={() => setAudioMixerOpen(false)}
+                  >
+                    Close
+                  </button>
+                </div>
+                <label className="mixer-row">
+                  <span className="row-between">
+                    <span>
+                      <input
+                        type="checkbox"
+                        checked={audioState?.musicEnabled !== false}
+                        onChange={(e) => soundRef.current?.setMusicEnabled(e.target.checked)}
+                      />{' '}
+                      🎵 Music
+                    </span>
+                    <strong>{Math.round((audioState?.musicVolume ?? 0.45) * 100)}%</strong>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Music volume"
+                    min={0}
+                    max={100}
+                    value={Math.round((audioState?.musicVolume ?? 0.45) * 100)}
+                    onChange={(e) =>
+                      soundRef.current?.setMusicVolume(Number(e.target.value) / 100)
+                    }
+                  />
+                </label>
+                <label className="mixer-row">
+                  <span className="row-between">
+                    <span>
+                      <input
+                        type="checkbox"
+                        checked={audioState?.sfxEnabled !== false}
+                        onChange={(e) => soundRef.current?.setSfxEnabled(e.target.checked)}
+                      />{' '}
+                      🌿 SFX
+                    </span>
+                    <strong>{Math.round((audioState?.sfxVolume ?? 0.65) * 100)}%</strong>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="SFX volume"
+                    min={0}
+                    max={100}
+                    value={Math.round((audioState?.sfxVolume ?? 0.65) * 100)}
+                    onChange={(e) =>
+                      soundRef.current?.setSfxVolume(Number(e.target.value) / 100)
+                    }
+                  />
+                </label>
+                <label className="mixer-row">
+                  <span className="row-between">
+                    <span>
+                      <input
+                        type="checkbox"
+                        checked={audioState?.voiceEnabled !== false}
+                        onChange={(e) => soundRef.current?.setVoiceEnabled(e.target.checked)}
+                      />{' '}
+                      🗣️ Voice
+                    </span>
+                    <strong>{Math.round((audioState?.voiceVolume ?? 0.9) * 100)}%</strong>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Voice volume"
+                    min={0}
+                    max={100}
+                    value={Math.round((audioState?.voiceVolume ?? 0.9) * 100)}
+                    onChange={(e) =>
+                      soundRef.current?.setVoiceVolume(Number(e.target.value) / 100)
+                    }
+                  />
+                </label>
+                {audioState && (
+                  <div className="muted">
+                    Track: <strong>{audioState.currentTrackTitle}</strong> ·{' '}
+                    {audioState.zoneAmbienceLabel}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
           <button className="btn danger" onClick={() => setConfirmResetOpen(true)}>
             Reset
           </button>
@@ -429,6 +1085,23 @@ export function App() {
           </span>
         </div>
       </header>
+
+      {activeWorldEvent && (
+        <div className="event-banner">
+          <span>
+            ✨ <strong>{activeWorldEvent.title}</strong> ({zoneNameById.get(activeWorldEvent.zoneId) ?? activeWorldEvent.zoneId}) — {activeWorldEvent.description}
+          </span>
+        </div>
+      )}
+
+      {actionToast && (
+        <div className="toast-banner">
+          <span>{actionToast}</span>
+          <button className="btn-link" onClick={() => setActionToast(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {(state.phase === 'Degraded' ||
         state.connectionStatus === 'AuthError' ||
@@ -449,162 +1122,1480 @@ export function App() {
 
       <main className="layout">
         <section className="canvas-panel">
+          {/* Compact Map Spotlight Bar (no duplicate full conversation list — only focused/LIVE status) */}
+          <div className="spotlight-bar">
+            {focusedParticipants ? (
+              <div className="spotlight-active">
+                <span className="spotlight-label">
+                  🎯 Focusing: <strong>{villagerNameById.get(focusedParticipants[0]) ?? focusedParticipants[0]}</strong> ↔{' '}
+                  <strong>{villagerNameById.get(focusedParticipants[1]) ?? focusedParticipants[1]}</strong>
+                  {focusedThread?.isLive && <span className="live-badge">LIVE</span>}
+                </span>
+                <div className="spotlight-actions">
+                  <button
+                    type="button"
+                    className={followMode === 'conversation' ? 'btn-xs active' : 'btn-xs'}
+                    onClick={() =>
+                      setFollowMode((prev) => (prev === 'conversation' ? 'none' : 'conversation'))
+                    }
+                  >
+                    {followMode === 'conversation' ? '📍 Following' : '📍 Follow'}
+                  </button>
+                  <button type="button" className="btn-xs" onClick={exitConversationFocus}>
+                    ✕ Clear Focus
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="spotlight-chips">
+                {liveThreads.length > 0 ? (
+                  <>
+                    <span className="spotlight-heading">🟢 Live Now:</span>
+                    {liveThreads.slice(0, 2).map((t) => (
+                      <button
+                        key={t.threadId}
+                        type="button"
+                        className="conv-pill live"
+                        onClick={() => focusThread(t.threadId)}
+                      >
+                        <span className="live-dot" />
+                        {villagerNameById.get(t.participantIds[0]) ?? t.participantIds[0]} ↔{' '}
+                        {villagerNameById.get(t.participantIds[1]) ?? t.participantIds[1]}
+                      </button>
+                    ))}
+                  </>
+                ) : (
+                  <span className="muted">
+                    Select any conversation in 💬 Chats to spotlight it on the map, or click a villager to inspect.
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
           <div ref={canvasHostRef} className="phaser-host" />
+
           <div className="map-hint">
-            <span>Click any villager to inspect &amp; chat • Drag to pan • Scroll to zoom</span>
-            <button
-              type="button"
-              className="btn-link"
-              onClick={() => sceneRef.current?.resetCameraView()}
-            >
-              Reset View
-            </button>
+            <span>
+              Click conversation above to spotlight • Click villager to inspect • WASD or click map to walk ⭐ Rowan
+              {audioState ? ` • 🎧 ${audioState.zoneAmbienceLabel}` : ''}
+            </span>
+            <div className="hint-actions">
+              <button
+                type="button"
+                className={followMode === 'player' ? 'btn-xs active' : 'btn-xs'}
+                onClick={() => setFollowMode((prev) => (prev === 'player' ? 'none' : 'player'))}
+              >
+                ⭐ Follow You
+              </button>
+              <button
+                type="button"
+                className="btn-xs"
+                onClick={() => {
+                  setFollowMode('none');
+                  sceneRef.current?.resetCameraView();
+                }}
+              >
+                Reset View
+              </button>
+            </div>
           </div>
         </section>
 
         <aside className="sidebar">
-          <div className="roster-strip">
-            {state.snapshot?.villagers.map((v) => (
-              <button
-                key={v.id}
-                className={v.id === state.selectedVillagerId ? 'chip selected' : 'chip'}
-                style={{ borderColor: v.accentColor }}
-                aria-pressed={v.id === state.selectedVillagerId}
-                onClick={() => dispatch({ type: 'SELECT_VILLAGER', villagerId: v.id })}
-              >
-                {v.name}
-              </button>
-            ))}
-          </div>
-
-          {selectedVillager && (
-            <section className="inspector-card">
-              <div className="inspector-head">
-                <h2>
-                  {selectedVillager.name} <span className="role">({selectedVillager.role})</span>
-                </h2>
-                <span className="mood">{selectedVillager.mood}</span>
-              </div>
-              <p className="activity-line">
-                <strong>Now:</strong> {selectedVillager.activityLabel} (
-                {zoneNameById.get(selectedVillager.currentZone) ?? selectedVillager.currentZone})
-              </p>
-              <p className="bio">{selectedVillager.personality}</p>
-
-              <form className="chat-form" onSubmit={(e) => void sendChat(e)}>
-                <input
-                  id="villager-chat-input"
-                  name="villagerChat"
-                  type="text"
-                  aria-label={`Talk to ${selectedVillager.name}`}
-                  value={activeDraft}
-                  maxLength={MAX_CHAT_LENGTH}
-                  placeholder={`Talk to ${selectedVillager.name}...`}
-                  onChange={(e) =>
-                    setChatDrafts((prev) => ({ ...prev, [selectedVillager.id]: e.target.value }))
-                  }
-                  disabled={chatSending}
-                />
-                <button className="btn primary" type="submit" disabled={chatSending}>
-                  {chatSending ? '...' : 'Say'}
-                </button>
-              </form>
-              {activeFeedback && (
-                <p
-                  className={
-                    activeFeedback.tone === 'info' ? 'chat-feedback info' : 'chat-feedback'
-                  }
-                  role="status"
-                >
-                  {activeFeedback.text}
-                </p>
+          <nav className="tab-strip five-tabs" aria-label="Sidebar sections">
+            <button
+              className={activeTab === 'chats' ? 'tab-btn active' : 'tab-btn'}
+              onClick={() => setActiveTab('chats')}
+            >
+              💬 Chats
+              {unreadChatCount > 0 ? (
+                <span className="tab-badge unread" title={`${unreadChatCount} new message(s)`}>
+                  +{unreadChatCount}
+                </span>
+              ) : liveThreadCount > 0 ? (
+                <span className="tab-badge live">{liveThreadCount}</span>
+              ) : allThreads.length > 0 ? (
+                <span className="tab-badge">{allThreads.length}</span>
+              ) : null}
+            </button>
+            <button
+              className={activeTab === 'inspector' ? 'tab-btn active' : 'tab-btn'}
+              onClick={() => setActiveTab('inspector')}
+            >
+              👤 Villager
+            </button>
+            <button
+              className={activeTab === 'village' ? 'tab-btn active' : 'tab-btn'}
+              onClick={() => setActiveTab('village')}
+            >
+              🏘️ Village
+              {activeConflictCount > 0 && (
+                <span className="tab-badge" title={`${activeConflictCount} active village dispute(s)`}>
+                  ⚖️{activeConflictCount}
+                </span>
               )}
+            </button>
+            <button
+              className={activeTab === 'chronicle' ? 'tab-btn active' : 'tab-btn'}
+              onClick={() => setActiveTab('chronicle')}
+            >
+              📰 News
+            </button>
+            <button
+              className={activeTab === 'agent' ? 'tab-btn active' : 'tab-btn'}
+              onClick={() => setActiveTab('agent')}
+            >
+              🤖 API
+            </button>
+          </nav>
 
-              {selectedVillager.schedule.length > 0 && (
-                <div className="schedule-strip">
-                  <h3>Daily Schedule</h3>
-                  <ul>
-                    {selectedVillager.schedule.map((block) => {
-                      const isActive =
-                        currentMinute >= block.startMinute && currentMinute < block.endMinute;
-                      const itemClass = [
-                        'sched-item',
-                        isActive ? 'active' : '',
-                        block.isAdapted ? 'adapted' : '',
-                      ]
-                        .filter(Boolean)
-                        .join(' ');
-                      return (
-                        <li
-                          key={`${block.startMinute}-${block.endMinute}-${block.zoneId}`}
-                          className={itemClass}
-                          title={block.reason ?? block.description}
+          {/* TAB 1: FOCUSED CONVERSATIONS HUB */}
+          {activeTab === 'chats' && (
+            <section className="inspector-card chat-hub-card">
+              {focusedParticipants ? (
+                <div className="focused-thread-view">
+                  <div className="thread-header">
+                    <button type="button" className="btn-xs" onClick={exitConversationFocus}>
+                      ← All Chats
+                    </button>
+                    <div className="thread-title-block">
+                      <strong>
+                        {villagerNameById.get(focusedParticipants[0]) ?? focusedParticipants[0]} ↔{' '}
+                        {villagerNameById.get(focusedParticipants[1]) ?? focusedParticipants[1]}
+                      </strong>
+                      {focusedThread?.isLive && <span className="live-badge">LIVE</span>}
+                    </div>
+                    <button
+                      type="button"
+                      className={memoryPeekOpen ? 'btn-xs active' : 'btn-xs'}
+                      aria-expanded={memoryPeekOpen}
+                      onClick={() => setMemoryPeekOpen((prev) => !prev)}
+                      title="Inspect memories, beliefs, and relationship behind this conversation"
+                    >
+                      🧠 Why?
+                    </button>
+                  </div>
+
+                  {/* Quick participant info strip with proximity distance */}
+                  <div className="thread-meta-bar">
+                    {focusedParticipants
+                      .filter((pid) => pid !== 'player')
+                      .map((pid) => {
+                        const v = villagerById.get(pid);
+                        if (!v) return null;
+                        const dist = playerPos ? manhattanDistance(playerPos, v.position) : null;
+                        return (
+                          <button
+                            key={pid}
+                            type="button"
+                            className="meta-person-chip"
+                            style={{ borderColor: v.accentColor }}
+                            onClick={() => {
+                              dispatch({ type: 'SELECT_VILLAGER', villagerId: pid });
+                              setActiveTab('inspector');
+                            }}
+                            title="Open full villager profile"
+                          >
+                            <strong>{v.name}</strong> • {v.mood} •{' '}
+                            {zoneNameById.get(v.currentZone) ?? v.currentZone}
+                            {dist !== null && (
+                              <span className="dist-tag">
+                                {' '}
+                                • 📍 {dist <= 3 ? 'Nearby' : `${dist} tiles`}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                  </div>
+
+                  {/* Toggleable "Why Did They Say That?" Memory & Belief Peek Drawer */}
+                  {memoryPeekOpen && peekVillager && (
+                    <div className="memory-peek-drawer">
+                      <div className="row-between">
+                        <strong>🧠 Inside {peekVillager.name}&apos;s Mind</strong>
+                        {peekRelationship && (
+                          <span className="mood">
+                            {peekRelationship.label} (aff {peekRelationship.affinity} / trust{' '}
+                            {peekRelationship.trust})
+                          </span>
+                        )}
+                      </div>
+                      {(peekVillager.beliefs?.length ?? 0) > 0 && (
+                        <div className="peek-section">
+                          <span className="peek-label">Beliefs &amp; Rumors:</span>
+                          <ul>
+                            {peekVillager.beliefs!.slice(-3).map((b) => (
+                              <li key={b.beliefId}>
+                                <span
+                                  className={
+                                    b.debunked
+                                      ? 'belief-tag debunked'
+                                      : b.verified
+                                        ? 'belief-tag verified'
+                                        : 'belief-tag rumor'
+                                  }
+                                >
+                                  {b.debunked ? 'Debunked' : b.verified ? 'Verified' : 'Rumor'}
+                                </span>{' '}
+                                {b.claim}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {(peekVillager.coreMemories?.length ?? 0) > 0 && (
+                        <div className="peek-section">
+                          <span className="peek-label">Core Memories:</span>
+                          <ul>
+                            {peekVillager.coreMemories!.slice(0, 2).map((cm, idx) => (
+                              <li key={idx}>{cm}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      <div className="peek-section">
+                        <span className="peek-label">Recent Episodic Memories:</span>
+                        {memories.length === 0 ? (
+                          <p className="muted">No episodic memories recorded yet.</p>
+                        ) : (
+                          <ul>
+                            {memories.slice(0, 3).map((m) => (
+                              <li key={m.memoryId}>
+                                <span className="mem-meta">D{m.gameDay}</span> {m.summary}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Chronological Chat-App Bubbles */}
+                  <div className="chat-thread-messages">
+                    {!focusedThread || focusedThread.turns.length === 0 ? (
+                      <div className="empty-thread">
+                        <p>
+                          Start a conversation with{' '}
+                          <strong>{effectiveReplyVillager?.name ?? 'this villager'}</strong>!
+                        </p>
+                        <p className="muted">
+                          Ask about their day, invite them to Lantern Inn, or share village news —
+                          they remember and adapt their plans.
+                        </p>
+                      </div>
+                    ) : (
+                      focusedThread.turns.map((turn) => {
+                        const isRight =
+                          turn.speakerId === 'player' ||
+                          turn.speakerId === focusedParticipants[1];
+                        const speakerObj = villagerById.get(turn.speakerId);
+                        return (
+                          <div
+                            key={turn.turnId}
+                            className={isRight ? 'chat-bubble-row right' : 'chat-bubble-row left'}
+                          >
+                            <div
+                              className={
+                                turn.speakerId === 'player'
+                                  ? 'chat-bubble player-bubble'
+                                  : 'chat-bubble npc-bubble'
+                              }
+                              style={
+                                speakerObj
+                                  ? { borderLeftColor: speakerObj.accentColor }
+                                  : undefined
+                              }
+                            >
+                              <div className="bubble-meta">
+                                <span className="bubble-sender">
+                                  {turn.speakerId === 'player' ? 'Rowan' : turn.speakerName}
+                                </span>
+                                <span className="time">
+                                  {formatGameClock(turn.gameMinute)}
+                                  <button
+                                    type="button"
+                                    className="btn-link"
+                                    style={{ marginLeft: '6px', fontSize: '0.78rem' }}
+                                    title="Speak aloud with Gemini TTS voice"
+                                    onClick={() => {
+                                      soundRef.current?.setVoiceEnabled(true);
+                                      soundRef.current?.enqueueSpeech(
+                                        turn.speakerId,
+                                        turn.text,
+                                        speakerObj?.mood,
+                                      );
+                                    }}
+                                  >
+                                    🔊
+                                  </button>
+                                </span>
+                              </div>
+                              <p>{turn.text}</p>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                    <div ref={threadBottomRef} />
+                  </div>
+
+                  {/* Jump-in / Direct Reply Composer */}
+                  {effectiveReplyVillager && (
+                    <div className="thread-composer">
+                      {!focusedParticipants.includes('player') && (
+                        <div className="jump-in-bar">
+                          <span className="muted">Join in &amp; talk to:</span>
+                          {focusedParticipants.map((pid) => (
+                            <button
+                              key={pid}
+                              type="button"
+                              className={
+                                effectiveReplyVillager.id === pid ? 'btn-xs active' : 'btn-xs'
+                              }
+                              onClick={() => setThreadReplyTargetId(pid)}
+                            >
+                              {villagerNameById.get(pid) ?? pid}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <div className="row-between composer-options">
+                        <label className="inline-toggle">
+                          <input
+                            type="checkbox"
+                            checked={autoWalkOnChat}
+                            onChange={(e) => setAutoWalkOnChat(e.target.checked)}
+                          />
+                          <span>Walk ⭐ Rowan over when chatting</span>
+                        </label>
+                      </div>
+                      <form
+                        className="chat-form"
+                        onSubmit={(e) => void sendChat(e, effectiveReplyVillager.id)}
+                      >
+                        <input
+                          id="focused-chat-input"
+                          name="focusedChat"
+                          type="text"
+                          aria-label={`Message ${effectiveReplyVillager.name}`}
+                          value={activeDraft}
+                          maxLength={MAX_CHAT_LENGTH}
+                          placeholder={`Message ${effectiveReplyVillager.name}...`}
+                          onChange={(e) =>
+                            setChatDrafts((prev) => ({
+                              ...prev,
+                              [effectiveReplyVillager.id]: e.target.value,
+                            }))
+                          }
+                          disabled={chatSending}
+                        />
+                        <button className="btn primary" type="submit" disabled={chatSending}>
+                          {chatSending ? '...' : 'Send'}
+                        </button>
+                      </form>
+                      {activeFeedback && (
+                        <p
+                          className={
+                            activeFeedback.tone === 'info' ? 'chat-feedback info' : 'chat-feedback'
+                          }
+                          role="status"
                         >
-                          <span className="mem-meta">
-                            {formatGameClock(block.startMinute)}–{formatGameClock(block.endMinute)}
-                          </span>{' '}
-                          <span>{zoneNameById.get(block.zoneId) ?? block.zoneId}</span>
-                          {block.isAdapted && <span className="adapted-tag">Adapted</span>}
-                        </li>
+                          {activeFeedback.text}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="thread-inbox-view">
+                  <div className="inbox-section">
+                    <div className="chat-search-row">
+                      <input
+                        type="search"
+                        aria-label="Search conversations"
+                        placeholder="Search chats by keyword or name..."
+                        value={chatSearchQuery}
+                        onChange={(e) => setChatSearchQuery(e.target.value)}
+                      />
+                      {participantFilter !== 'all' && participantFilter !== 'player' && (
+                        <button
+                          type="button"
+                          className="btn-xs active"
+                          onClick={() => startDirectChatWith(participantFilter)}
+                        >
+                          💬 Chat {villagerNameById.get(participantFilter)}
+                        </button>
+                      )}
+                      {chatSearchQuery && (
+                        <button
+                          type="button"
+                          className="btn-xs"
+                          onClick={() => setChatSearchQuery('')}
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <div className="filter-pills">
+                      <button
+                        type="button"
+                        className={participantFilter === 'all' ? 'chip selected' : 'chip'}
+                        onClick={() => setParticipantFilter('all')}
+                      >
+                        All ({allThreads.length})
+                      </button>
+                      <button
+                        type="button"
+                        className={participantFilter === 'player' ? 'chip selected' : 'chip'}
+                        onClick={() => setParticipantFilter('player')}
+                      >
+                        ⭐ Rowan
+                      </button>
+                      {villagers.map((v) => (
+                        <button
+                          key={v.id}
+                          type="button"
+                          className={participantFilter === v.id ? 'chip selected' : 'chip'}
+                          style={{ borderColor: v.accentColor }}
+                          onClick={() => setParticipantFilter(v.id)}
+                        >
+                          {v.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="inbox-list">
+                    <h3>
+                      {participantFilter === 'all'
+                        ? 'All Village Conversations'
+                        : `Conversations with ${villagerNameById.get(participantFilter) ?? participantFilter}`}
+                    </h3>
+                    {filteredThreads.length === 0 ? (
+                      <div className="empty-thread">
+                        <p className="muted">
+                          No conversations match this filter yet. Click a villager button above to
+                          start chatting!
+                        </p>
+                      </div>
+                    ) : (
+                      filteredThreads.map((thread) => {
+                        const [p1, p2] = thread.participantIds;
+                        const name1 = villagerNameById.get(p1) ?? p1;
+                        const name2 = villagerNameById.get(p2) ?? p2;
+                        const v1 = villagerById.get(p1);
+                        const v2 = villagerById.get(p2);
+                        return (
+                          <button
+                            key={thread.threadId}
+                            type="button"
+                            className={thread.isLive ? 'thread-card live' : 'thread-card'}
+                            onClick={() => focusThread(thread.threadId)}
+                          >
+                            <div className="thread-card-top">
+                              <span className="thread-card-names">
+                                <span
+                                  className="person-dot"
+                                  style={{ background: v1?.accentColor ?? '#22d3ee' }}
+                                />
+                                {name1} ↔{' '}
+                                <span
+                                  className="person-dot"
+                                  style={{ background: v2?.accentColor ?? '#22d3ee' }}
+                                />
+                                {name2}
+                                {thread.isLive && <span className="live-badge">LIVE</span>}
+                              </span>
+                              <span className="time">
+                                {formatGameClock(thread.lastGameMinute)} • {thread.turnCount} msg
+                                {thread.turnCount === 1 ? '' : 's'}
+                              </span>
+                            </div>
+                            <p className="thread-preview">
+                              <strong>{thread.lastTurn.speakerName}:</strong> {thread.lastTurn.text}
+                            </p>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* TAB 2: DECLUTTERED VILLAGER PROFILE, 2-TIER OBJECTIVES & SUB-TABS */}
+          {activeTab === 'inspector' && (
+            <>
+              <div className="roster-strip">
+                {villagers.map((v) => (
+                  <button
+                    key={v.id}
+                    className={v.id === state.selectedVillagerId ? 'chip selected' : 'chip'}
+                    style={{ borderColor: v.accentColor }}
+                    aria-pressed={v.id === state.selectedVillagerId}
+                    onClick={() => {
+                      dispatch({ type: 'SELECT_VILLAGER', villagerId: v.id });
+                      setShowAllMemories(false);
+                    }}
+                  >
+                    {v.name}
+                  </button>
+                ))}
+              </div>
+
+              {selectedVillager && (
+                <section className="inspector-card scrollable-card">
+                  <div className="inspector-head">
+                    <h2>
+                      {selectedVillager.name} <span className="role">({selectedVillager.role})</span>
+                    </h2>
+                    <div className="row-gap-tight">
+                      <span className="gold-pill-sm">💰 {selectedVillager.gold ?? 80}g</span>
+                      <span className="gold-pill-sm" title="Village Reputation (0–100)">
+                        ⭐ {selectedVillager.reputation ?? 50}
+                      </span>
+                      {selectedVillager.craftMasteryTier && (
+                        <span
+                          className="gold-pill-sm"
+                          title={`Craft Mastery XP: ${selectedVillager.craftXp ?? 0}`}
+                        >
+                          🔨 {selectedVillager.craftMasteryTier}
+                        </span>
+                      )}
+                      <span className="mood">{selectedVillager.mood}</span>
+                      <button
+                        type="button"
+                        className="btn-xs active"
+                        onClick={() => startDirectChatWith(selectedVillager.id)}
+                      >
+                        💬 Chat
+                      </button>
+                      {!state.snapshot?.steward && (
+                        <button
+                          type="button"
+                          className="btn-xs"
+                          title="Endorse for Day 5 Village Steward Election"
+                          onClick={() => void endorseSteward(selectedVillager.id)}
+                        >
+                          👑 Endorse
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <p className="activity-line">
+                    <strong>Now:</strong> {selectedVillager.activityLabel} (
+                    {zoneNameById.get(selectedVillager.currentZone) ?? selectedVillager.currentZone})
+                  </p>
+                  {(selectedVillager.emotionDrivers?.length ?? 0) > 0 && (
+                    <p className="muted">
+                      <strong>Mood Drivers ({selectedVillager.emotionValence ?? 0}):</strong>{' '}
+                      {selectedVillager.emotionDrivers!.join(' • ')}
+                    </p>
+                  )}
+
+                  {selectedVillager.needs && (
+                    <div className="needs-grid">
+                      {(
+                        [
+                          ['Energy', selectedVillager.needs.energy],
+                          ['Hunger', selectedVillager.needs.hunger],
+                          ['Social', selectedVillager.needs.social],
+                          ['Inspire', selectedVillager.needs.inspiration],
+                        ] as const
+                      ).map(([label, val]) => (
+                        <div key={label} className="need-bar">
+                          <span>
+                            {label} <strong>{val}</strong>
+                          </span>
+                          <div className="bar-track">
+                            <div className="bar-fill" style={{ width: `${val}%` }} />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* 2-Tier Interests & Personal Objectives (CORE + EMERGENT) */}
+                  {(selectedVillager.wants?.length ?? 0) > 0 && (
+                    <div className="wants-box">
+                      <h3>🎯 Objectives (Core &amp; Emergent)</h3>
+                      <div className="stack-list">
+                        {selectedVillager.wants!.slice(0, 4).map((w) => (
+                          <div key={w.wantId} className="want-item">
+                            <div className="row-between">
+                              <span>
+                                <span
+                                  className={
+                                    w.tier === 'CORE' ? 'tier-tag core' : 'tier-tag emergent'
+                                  }
+                                >
+                                  {w.tier}
+                                </span>{' '}
+                                {w.title}
+                              </span>
+                              <span
+                                className={
+                                  w.status === 'FRUSTRATED'
+                                    ? 'belief-tag debunked'
+                                    : w.status === 'SATISFIED'
+                                      ? 'belief-tag verified'
+                                      : 'mood'
+                                }
+                              >
+                                {w.satisfaction}%
+                              </span>
+                            </div>
+                            <div className="bar-track">
+                              <div className="bar-fill" style={{ width: `${w.satisfaction}%` }} />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Clean Sub-Tab Switcher to eliminate vertical clutter */}
+                  <div className="subtab-strip">
+                    <button
+                      type="button"
+                      className={villagerSubTab === 'plan' ? 'btn-xs active' : 'btn-xs'}
+                      onClick={() => setVillagerSubTab('plan')}
+                    >
+                      📅 Plan &amp; Stock
+                    </button>
+                    <button
+                      type="button"
+                      className={villagerSubTab === 'bonds' ? 'btn-xs active' : 'btn-xs'}
+                      onClick={() => setVillagerSubTab('bonds')}
+                    >
+                      🤝 Bonds &amp; Gift
+                    </button>
+                    <button
+                      type="button"
+                      className={villagerSubTab === 'mind' ? 'btn-xs active' : 'btn-xs'}
+                      onClick={() => setVillagerSubTab('mind')}
+                    >
+                      🧠 Mind
+                    </button>
+                  </div>
+
+                  {villagerSubTab === 'plan' && (
+                    <>
+                      {selectedVillager.inventory &&
+                        Object.keys(selectedVillager.inventory).length > 0 && (
+                          <div className="inv-chips">
+                            {Object.entries(selectedVillager.inventory).map(([iid, qty]) => {
+                              const spec = itemNameById.get(iid);
+                              return (
+                                <span key={iid} className="sched-item">
+                                  {spec?.icon ?? '📦'} {spec?.name ?? iid} ×{qty}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
+                      {selectedVillager.schedule.length > 0 && (
+                        <div className="schedule-strip">
+                          <h3>Daily Schedule</h3>
+                          <ul>
+                            {selectedVillager.schedule.map((block) => {
+                              const isActive =
+                                currentMinute >= block.startMinute &&
+                                currentMinute < block.endMinute;
+                              const itemClass = [
+                                'sched-item',
+                                isActive ? 'active' : '',
+                                block.isAdapted ? 'adapted' : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' ');
+                              return (
+                                <li
+                                  key={`${block.startMinute}-${block.endMinute}-${block.zoneId}`}
+                                  className={itemClass}
+                                  title={block.reason ?? block.description}
+                                >
+                                  <span className="mem-meta">
+                                    {formatGameClock(block.startMinute)}–
+                                    {formatGameClock(block.endMinute)}
+                                  </span>{' '}
+                                  <span>{zoneNameById.get(block.zoneId) ?? block.zoneId}</span>
+                                  {block.isAdapted && <span className="adapted-tag">Adapted</span>}
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {villagerSubTab === 'bonds' && (
+                    <>
+                      <div className="gift-row">
+                        <select
+                          aria-label="Select gift item"
+                          value={selectedGiftItem}
+                          onChange={(e) => setSelectedGiftItem(e.target.value)}
+                        >
+                          {itemCatalog.map((item) => (
+                            <option key={item.itemId} value={item.itemId}>
+                              {item.icon} {item.name} ({playerInv[item.itemId] ?? 0})
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={(playerInv[selectedGiftItem] ?? 0) <= 0}
+                          onClick={() => void giveGift()}
+                        >
+                          🎁 Gift
+                        </button>
+                      </div>
+                      {chatFeedbackById[selectedVillager.id] && (
+                        <p
+                          className={
+                            chatFeedbackById[selectedVillager.id]?.tone === 'info'
+                              ? 'chat-feedback info'
+                              : 'chat-feedback'
+                          }
+                          role="status"
+                        >
+                          {chatFeedbackById[selectedVillager.id]?.text}
+                        </p>
+                      )}
+                      {selectedRelationships.length > 0 && (
+                        <div className="schedule-strip">
+                          <h3>Relationships</h3>
+                          <ul>
+                            {selectedRelationships.slice(0, 6).map((r) => {
+                              const otherId =
+                                r.sourceId === selectedVillager.id ? r.targetId : r.sourceId;
+                              return (
+                                <li
+                                  key={`${r.sourceId}-${r.targetId}`}
+                                  className={
+                                    r.label === 'Rival' ? 'sched-item rival' : 'sched-item'
+                                  }
+                                  title={r.lastGossip ?? ''}
+                                >
+                                  <strong>{villagerNameById.get(otherId) ?? otherId}</strong> •{' '}
+                                  {r.label} (aff {r.affinity} / trust {r.trust})
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {villagerSubTab === 'mind' && (
+                    <>
+                      {(selectedVillager.coreInterests?.length ?? 0) > 0 && (
+                        <div className="schedule-strip">
+                          <h3>Core Interests</h3>
+                          <ul>
+                            {selectedVillager.coreInterests!.map((ci, i) => (
+                              <li key={i} className="sched-item">
+                                {ci}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {(selectedVillager.beliefs?.length ?? 0) > 0 && (
+                        <div className="schedule-strip">
+                          <h3>Fresh Beliefs &amp; Rumors</h3>
+                          <ul>
+                            {selectedVillager.beliefs!.slice(-3).map((b) => (
+                              <li key={b.beliefId} className="sched-item">
+                                <span
+                                  className={
+                                    b.debunked
+                                      ? 'belief-tag debunked'
+                                      : b.verified
+                                        ? 'belief-tag verified'
+                                        : 'belief-tag rumor'
+                                  }
+                                >
+                                  {b.debunked ? 'Debunked' : b.verified ? 'Verified' : 'Rumor'}
+                                </span>{' '}
+                                {b.claim}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      <div className="memories">
+                        <div className="row-between">
+                          <h3>Memory Highlights</h3>
+                          {memories.length > 3 && (
+                            <button
+                              type="button"
+                              className="btn-link"
+                              onClick={() => setShowAllMemories((prev) => !prev)}
+                            >
+                              {showAllMemories ? 'Show less' : `Show all (${memories.length})`}
+                            </button>
+                          )}
+                        </div>
+                        {memories.length === 0 ? (
+                          <p className="muted">No episodic memories recorded yet.</p>
+                        ) : (
+                          <ul>
+                            {(showAllMemories ? memories : memories.slice(0, 3)).map((m) => (
+                              <li key={m.memoryId}>
+                                <span className="mem-meta">D{m.gameDay}</span> {m.summary}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </section>
+              )}
+            </>
+          )}
+
+          {/* TAB 3: ORGANIZED VILLAGE HUB (MARKET | CONFLICTS | QUESTS | DIRECTOR) */}
+          {activeTab === 'village' && (
+            <section className="inspector-card scrollable-card">
+              <div className="subtab-strip four-cols">
+                <button
+                  type="button"
+                  className={villageSubTab === 'market' ? 'btn-xs active' : 'btn-xs'}
+                  onClick={() => setVillageSubTab('market')}
+                >
+                  💰 Market
+                </button>
+                <button
+                  type="button"
+                  className={villageSubTab === 'conflicts' ? 'btn-xs active' : 'btn-xs'}
+                  onClick={() => setVillageSubTab('conflicts')}
+                >
+                  ⚖️ Conflicts ({activeConflictCount})
+                </button>
+                <button
+                  type="button"
+                  className={villageSubTab === 'quests' ? 'btn-xs active' : 'btn-xs'}
+                  onClick={() => setVillageSubTab('quests')}
+                >
+                  📜 Quests
+                </button>
+                <button
+                  type="button"
+                  className={villageSubTab === 'director' ? 'btn-xs active' : 'btn-xs'}
+                  onClick={() => setVillageSubTab('director')}
+                >
+                  🎬 Director
+                </button>
+              </div>
+
+              {villageSubTab === 'market' && (
+                <>
+                  <div className="row-between">
+                    <h3>Live Village Market</h3>
+                    <span className="muted">
+                      Vol: {market?.totalVolumeGold ?? 0}g • Idx:{' '}
+                      {(market?.inflationIndex ?? 1).toFixed(2)}×
+                    </span>
+                  </div>
+                  <div className="market-grid">
+                    {itemCatalog.map((item) => {
+                      const q = market?.prices?.[item.itemId];
+                      const trendClass =
+                        q?.trend === 'RISING'
+                          ? 'trend-up'
+                          : q?.trend === 'FALLING'
+                            ? 'trend-down'
+                            : 'muted';
+                      const trendSymbol =
+                        q?.trend === 'RISING' ? '▲' : q?.trend === 'FALLING' ? '▼' : '•';
+                      return (
+                        <div key={item.itemId} className="market-row">
+                          <span>
+                            {item.icon} <strong>{item.name}</strong>
+                          </span>
+                          <span className="row-gap-tight">
+                            <strong>{q?.currentPrice ?? 10}g</strong>
+                            <span className={trendClass}>{trendSymbol}</span>
+                            <span className="muted">sup {q?.villageSupply ?? 0}</span>
+                          </span>
+                        </div>
                       );
                     })}
-                  </ul>
-                </div>
+                  </div>
+
+                  <h3 className="section-gap">Buy / Sell with Villagers (Wallet: {playerGold}g)</h3>
+                  <div className="stack-form">
+                    <div className="row-gap">
+                      <select
+                        aria-label="Trade villager"
+                        value={tradeVillagerId}
+                        onChange={(e) => setTradeVillagerId(e.target.value)}
+                      >
+                        {villagers.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.name} ({v.gold ?? 80}g)
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        aria-label="Trade item"
+                        value={tradeItemId}
+                        onChange={(e) => setTradeItemId(e.target.value)}
+                      >
+                        {itemCatalog.map((item) => (
+                          <option key={item.itemId} value={item.itemId}>
+                            {item.icon} {item.name} ({market?.prices?.[item.itemId]?.currentPrice ?? 10}g)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="row-gap">
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={() => void submitMarketTrade('buy')}
+                      >
+                        🛒 Buy 1
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void submitMarketTrade('sell')}
+                      >
+                        💵 Sell 1 ({playerInv[tradeItemId] ?? 0} owned)
+                      </button>
+                    </div>
+                  </div>
+
+                  {(market?.activeModifiers?.length ?? 0) > 0 && (
+                    <div className="stack-list">
+                      {market!.activeModifiers!.slice(0, 4).map((m, idx) => (
+                        <div key={idx} className="turn">
+                          <span>{m}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <h3 className="section-gap">Recent Trade Ledger</h3>
+                  <div className="stack-list">
+                    {(market?.tradeLedger?.length ?? 0) === 0 ? (
+                      <p className="muted">No coin transactions yet — trades appear here live.</p>
+                    ) : (
+                      [...(market?.tradeLedger ?? [])]
+                        .reverse()
+                        .slice(0, 8)
+                        .map((tx) => (
+                          <div key={tx.txId} className="turn">
+                            <div className="row-between">
+                              <strong>
+                                {villagerNameById.get(tx.buyerId) ?? tx.buyerId} ←{' '}
+                                {villagerNameById.get(tx.sellerId) ?? tx.sellerId}
+                              </strong>
+                              <span className="gold-pill-sm">{tx.totalGold}g</span>
+                            </div>
+                            <span className="muted">
+                              D{tx.day} {formatGameClock(tx.gameMinute)} • {tx.quantity}×{' '}
+                              {itemNameById.get(tx.itemId)?.name ?? tx.itemId} ({tx.kind})
+                            </span>
+                          </div>
+                        ))
+                    )}
+                  </div>
+                </>
               )}
 
-              {selectedVillager.coreMemories && selectedVillager.coreMemories.length > 0 && (
-                <div className="memories">
-                  <h3>Long-Term Core Memories</h3>
-                  <ul>
-                    {selectedVillager.coreMemories.map((cm, idx) => (
-                      <li key={`core-${idx}`}>
-                        <span className="mem-meta">★</span> {cm}
-                      </li>
+              {villageSubTab === 'conflicts' && (
+                <>
+                  {state.snapshot?.steward && (
+                    <div className="turn">
+                      <div className="row-between">
+                        <strong>👑 Village Steward: {state.snapshot.steward.stewardName}</strong>
+                        <span className="belief-tag verified">Day {state.snapshot.steward.electedDay} Term</span>
+                      </div>
+                      <p>
+                        <strong>{state.snapshot.steward.policyTitle}:</strong>{' '}
+                        {state.snapshot.steward.policyEffect}
+                      </p>
+                    </div>
+                  )}
+                  {state.snapshot?.harvestFair && (
+                    <div className="turn">
+                      <div className="row-between">
+                        <strong>🏅 Day {state.snapshot.harvestFair.day} Harvest Fair Champions</strong>
+                        <span className="belief-tag verified">Blue Ribbon</span>
+                      </div>
+                      <p>{state.snapshot.harvestFair.summary}</p>
+                    </div>
+                  )}
+                  {(state.snapshot?.communityLoans?.length ?? 0) > 0 && (
+                    <div className="turn">
+                      <strong>🤝 Cooperative Micro-Loans</strong>
+                      {state.snapshot!.communityLoans!.slice(-3).map((ln) => (
+                        <div key={ln.loanId} className="muted">
+                          {villagerNameById.get(ln.lenderId) ?? ln.lenderId} →{' '}
+                          {villagerNameById.get(ln.borrowerId) ?? ln.borrowerId} ({ln.amountGold}g • {ln.status})
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {(state.snapshot?.alliances?.length ?? 0) > 0 && (
+                    <>
+                      <h3>🤝 Active Village Coalitions</h3>
+                      <div className="stack-list">
+                        {state.snapshot!.alliances!.map((al) => (
+                          <div key={al.allianceId} className="turn">
+                            <div className="row-between">
+                              <strong>{al.name}</strong>
+                              <span className="belief-tag verified">-{al.discountPct}% Ally Trade</span>
+                            </div>
+                            <span className="muted">
+                              Members: {al.memberIds.map((m) => villagerNameById.get(m) ?? m).join(', ')} •{' '}
+                              {al.sharedCause}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                  <h3>Active &amp; Emergent Village Disputes</h3>
+                  <div className="stack-list">
+                    {conflicts.map((c) => (
+                      <div key={c.conflictId} className="turn conflict-card">
+                        <div className="row-between">
+                          <span>
+                            <span
+                              className={
+                                c.scope === 'MAJOR' ? 'tier-tag core' : 'tier-tag emergent'
+                              }
+                            >
+                              {c.scope}
+                            </span>{' '}
+                            <strong>{c.title}</strong>
+                          </span>
+                          <span
+                            className={
+                              c.isOpenConflict || c.status === 'ESCALATING'
+                                ? 'belief-tag debunked'
+                                : c.status === 'COMPROMISED' || c.status === 'RESOLVED'
+                                  ? 'belief-tag verified'
+                                  : 'belief-tag rumor'
+                            }
+                          >
+                            {c.isOpenConflict ? '🚨 OPEN CONFLICT' : c.status} • {c.tension}%
+                          </span>
+                        </div>
+                        <div className="bar-track">
+                          <div
+                            className={c.tension >= 65 ? 'bar-fill danger' : 'bar-fill'}
+                            style={{ width: `${c.tension}%` }}
+                          />
+                        </div>
+                        <p>{c.description}</p>
+                        <div className="conflict-sides">
+                          <span>
+                            <strong>A ({c.sideALabel}):</strong>{' '}
+                            {c.sideAIds.map((id) => villagerNameById.get(id) ?? id).join(', ') || 'None'}
+                          </span>
+                          <span>
+                            <strong>B ({c.sideBLabel}):</strong>{' '}
+                            {c.sideBIds.map((id) => villagerNameById.get(id) ?? id).join(', ') || 'None'}
+                          </span>
+                        </div>
+                        {c.policyEffect && (
+                          <p className="muted">
+                            <strong>🏛️ Policy ({c.winningSide?.toUpperCase() ?? 'COUNCIL'}):</strong> {c.policyEffect}
+                          </p>
+                        )}
+                        {c.voteTallies && Object.keys(c.voteTallies).length > 0 && (
+                          <p className="muted">
+                            <strong>Votes:</strong> A {c.voteTallies.side_a ?? 0} • B {c.voteTallies.side_b ?? 0} •
+                            Compromise {c.voteTallies.compromise ?? 0}
+                          </p>
+                        )}
+                        {(c.activeConsequences?.length ?? 0) > 0 && (
+                          <p className="muted">{c.activeConsequences!.join(' | ')}</p>
+                        )}
+                        {c.resolutionNote && <p className="muted">Note: {c.resolutionNote}</p>}
+                        {c.status !== 'RESOLVED' && (
+                          <div className="stack-form">
+                            <input
+                              type="text"
+                              placeholder="Call Town Vote or lobby reason..."
+                              value={mediationNotes[c.conflictId] ?? ''}
+                              onChange={(e) =>
+                                setMediationNotes((prev) => ({
+                                  ...prev,
+                                  [c.conflictId]: e.target.value,
+                                }))
+                              }
+                            />
+                            <div className="row-gap">
+                              <button
+                                type="button"
+                                className="btn primary"
+                                onClick={() => void mediateConflict(c.conflictId, 'compromise')}
+                              >
+                                🏛️ Town Vote
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-xs"
+                                onClick={() => void mediateConflict(c.conflictId, 'side_a')}
+                              >
+                                📣 Lobby A
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-xs"
+                                onClick={() => void mediateConflict(c.conflictId, 'side_b')}
+                              >
+                                📣 Lobby B
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     ))}
-                  </ul>
-                </div>
+                  </div>
+                </>
               )}
 
-              <div className="memories">
-                <h3>Recent Memories</h3>
-                {memories.length === 0 ? (
-                  <p className="muted">No episodic memories recorded yet.</p>
+              {villageSubTab === 'quests' && (
+                <>
+                  <h3>
+                    Your Bag ({playerGold}g •{' '}
+                    {zoneNameById.get(state.snapshot?.playerAvatar?.currentZone ?? 'town_square')})
+                  </h3>
+                  <div className="inv-chips">
+                    {Object.entries(playerInv).length === 0 ? (
+                      <span className="muted">Inventory empty</span>
+                    ) : (
+                      Object.entries(playerInv).map(([id, qty]) => {
+                        const spec = itemNameById.get(id);
+                        return (
+                          <span key={id} className="sched-item">
+                            {spec?.icon ?? '📦'} {spec?.name ?? id} ×{qty}
+                          </span>
+                        );
+                      })
+                    )}
+                  </div>
+                  {projects.length > 0 && (
+                    <>
+                      <h3 className="section-gap">🏗️ Cooperative Guild Projects</h3>
+                      <div className="stack-list">
+                        {projects.map((p) => {
+                          const pct = Math.min(
+                            100,
+                            Math.round((p.progressPoints / Math.max(1, p.targetPoints)) * 100),
+                          );
+                          const matchingItem = p.requiredItems.find(
+                            (iid) => (playerInv[iid] ?? 0) > 0,
+                          );
+                          return (
+                            <div key={p.projectId} className="turn">
+                              <div className="row-between">
+                                <strong>{p.title}</strong>
+                                <span
+                                  className={
+                                    p.status === 'COMPLETED' ? 'belief-tag verified' : 'mood'
+                                  }
+                                >
+                                  {p.progressPoints}/{p.targetPoints} ({p.status})
+                                </span>
+                              </div>
+                              <div className="bar-track">
+                                <div className="bar-fill" style={{ width: `${pct}%` }} />
+                              </div>
+                              <p>{p.description}</p>
+                              <span className="muted">
+                                Lead: {villagerNameById.get(p.leadBuilderId) ?? p.leadBuilderId} •
+                                Materials:{' '}
+                                {p.requiredItems
+                                  .map((iid) => itemNameById.get(iid)?.name ?? iid)
+                                  .join(', ')}
+                              </span>
+                              {p.status !== 'COMPLETED' && (
+                                <div className="row-gap">
+                                  <button
+                                    type="button"
+                                    className="btn primary"
+                                    disabled={playerGold < 15}
+                                    onClick={() =>
+                                      void contributeProject(p.projectId, { goldAmount: 15 })
+                                    }
+                                  >
+                                    🪙 Fund 15g
+                                  </button>
+                                  {matchingItem && (
+                                    <button
+                                      type="button"
+                                      className="btn"
+                                      onClick={() =>
+                                        void contributeProject(p.projectId, {
+                                          itemId: matchingItem,
+                                        })
+                                      }
+                                    >
+                                      📦 Supply{' '}
+                                      {itemNameById.get(matchingItem)?.name ?? matchingItem}
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                  <h3 className="section-gap">Village Quests</h3>
+                  <div className="stack-list">
+                    {(state.snapshot?.quests ?? []).map((q) => (
+                      <div key={q.questId} className="turn">
+                        <div className="row-between">
+                          <strong>{q.title}</strong>
+                          <span className="mood">{q.status}</span>
+                        </div>
+                        <p>{q.description}</p>
+                        <div className="row-gap">
+                          {q.status === 'OPEN' && (
+                            <button
+                              className="btn primary"
+                              onClick={() => void questAction(q.questId, 'accept')}
+                            >
+                              Accept
+                            </button>
+                          )}
+                          {q.status === 'ACTIVE' && (
+                            <button
+                              className="btn primary"
+                              onClick={() => void questAction(q.questId, 'complete')}
+                            >
+                              Deliver ({itemNameById.get(q.requiredItemId)?.name ?? q.requiredItemId})
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {villageSubTab === 'director' && (
+                <>
+                  <h3>Director: Weather &amp; World Events</h3>
+                  {sleepingVillagers.length > 0 && (
+                    <div className="sleep-warning-banner" role="note">
+                      🌙 <strong>{sleepingVillagers.length}/{villagers.length}</strong> villager(s)
+                      are currently sleeping — use <strong>09:00 Morning</strong> to gather everyone
+                      when they wake!
+                    </div>
+                  )}
+                  <div className="inv-chips">
+                    {(['SUNNY', 'BREEZY', 'RAIN', 'THUNDERSTORM', 'FOG'] as WeatherType[]).map((w) => (
+                      <button
+                        key={w}
+                        className={weather?.condition === w ? 'btn active' : 'btn'}
+                        onClick={() => void handleWeatherChange(w)}
+                      >
+                        {WEATHER_ICON[w]} {w}
+                      </button>
+                    ))}
+                  </div>
+                  <form className="stack-form" onSubmit={(e) => void submitWorldEvent(e)}>
+                    <input
+                      type="text"
+                      placeholder="Event title (e.g., Traveling Spice Merchant)"
+                      value={eventTitle}
+                      onChange={(e) => setEventTitle(e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      placeholder="Event description..."
+                      value={eventDesc}
+                      onChange={(e) => setEventDesc(e.target.value)}
+                    />
+                    <div className="row-gap">
+                      <select
+                        value={eventZone}
+                        onChange={(e) => setEventZone(e.target.value as ZoneId)}
+                      >
+                        {(state.map?.zones ?? []).map((z) => (
+                          <option key={z.id} value={z.id}>
+                            {z.name}
+                          </option>
+                        ))}
+                      </select>
+                      <button className="btn primary" type="submit">
+                        ✨ Launch Now
+                      </button>
+                      <button
+                        className="btn"
+                        type="button"
+                        onClick={(e) => void submitWorldEvent(e, true)}
+                      >
+                        🌅 09:00 Morning
+                      </button>
+                    </div>
+                  </form>
+
+                  <h3 className="section-gap">Village Bulletin Board</h3>
+                  <form className="stack-form" onSubmit={(e) => void submitBulletin(e)}>
+                    <input
+                      type="text"
+                      placeholder="Notice headline..."
+                      value={bulletinTitle}
+                      onChange={(e) => setBulletinTitle(e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      placeholder="Message for villagers to read & discuss..."
+                      value={bulletinBody}
+                      onChange={(e) => setBulletinBody(e.target.value)}
+                    />
+                    <button className="btn primary" type="submit">
+                      📌 Pin Notice
+                    </button>
+                  </form>
+                  <div className="stack-list">
+                    {[...(state.snapshot?.bulletinBoard ?? [])].reverse().map((p) => (
+                      <div key={p.postId} className="turn">
+                        <strong>{p.title}</strong> <span className="time">by {p.author}</span>
+                        <p>{p.body}</p>
+                        <span className="muted">Read by {p.readBy.length} villager(s)</span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </section>
+          )}
+
+          {/* TAB 4: WILLOWBROOK CHRONICLE */}
+          {activeTab === 'chronicle' && (
+            <section className="inspector-card scrollable-card">
+              <h3>📰 The Willowbrook Chronicle</h3>
+              {(state.snapshot?.chronicle ?? []).length === 0 ? (
+                <p className="muted">
+                  The first morning newspaper publishes at midnight when Day 1 rolls into Day 2.
+                </p>
+              ) : (
+                <div className="stack-list">
+                  {[...(state.snapshot?.chronicle ?? [])].reverse().map((ed) => (
+                    <article key={ed.day} className="turn">
+                      <strong>{ed.headline}</strong>
+                      <p>{ed.summary}</p>
+                      <ul className="chronicle-list">
+                        {ed.highlights.map((h, i) => (
+                          <li key={i}>{h}</li>
+                        ))}
+                      </ul>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* TAB 5: AGENT API & QA */}
+          {activeTab === 'agent' && (
+            <section className="inspector-card scrollable-card">
+              <h3>🤖 External AI Agent UI-as-API</h3>
+              <p className="bio">
+                External AI agents can observe, play, test, and file bugs/suggestions via full REST,
+                SSE &amp; OpenAPI endpoints:
+              </p>
+              <div className="inv-chips">
+                <a className="btn-link" href="/docs" target="_blank" rel="noreferrer">
+                  OpenAPI Swagger (/docs)
+                </a>
+                <a className="btn-link" href="/api/v1/agent/observation" target="_blank" rel="noreferrer">
+                  Live Observation JSON
+                </a>
+                <a className="btn-link" href="/api/v1/agent/history" target="_blank" rel="noreferrer">
+                  Telemetry History JSON
+                </a>
+                <a className="btn-link" href="/api/v1/docs/agent-api" target="_blank" rel="noreferrer">
+                  Agent Playbook (.md)
+                </a>
+              </div>
+
+              <h3 className="section-gap">Submit Bug Report or Feature Suggestion</h3>
+              <form className="stack-form" onSubmit={(e) => void submitFeedback(e)}>
+                <div className="row-gap">
+                  <select
+                    value={fbKind}
+                    onChange={(e) => setFbKind(e.target.value as 'BUG_REPORT' | 'FEATURE_SUGGESTION')}
+                  >
+                    <option value="FEATURE_SUGGESTION">Feature Suggestion</option>
+                    <option value="BUG_REPORT">Bug Report</option>
+                  </select>
+                  <select
+                    value={fbSeverity}
+                    onChange={(e) =>
+                      setFbSeverity(e.target.value as 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL')
+                    }
+                  >
+                    <option value="LOW">LOW</option>
+                    <option value="MEDIUM">MEDIUM</option>
+                    <option value="HIGH">HIGH</option>
+                    <option value="CRITICAL">CRITICAL</option>
+                  </select>
+                </div>
+                <input
+                  type="text"
+                  placeholder="Title..."
+                  value={fbTitle}
+                  onChange={(e) => setFbTitle(e.target.value)}
+                />
+                <textarea
+                  rows={3}
+                  placeholder="Details, repro steps, or gameplay suggestion..."
+                  value={fbDesc}
+                  onChange={(e) => setFbDesc(e.target.value)}
+                />
+                <button className="btn primary" type="submit">
+                  Submit Feedback
+                </button>
+              </form>
+
+              <h3 className="section-gap">Recent AI Agent &amp; Player QA Tickets</h3>
+              <div className="stack-list">
+                {(state.snapshot?.recentFeedback ?? []).length === 0 ? (
+                  <p className="muted">
+                    No tickets filed yet. External AI agents can POST /api/v1/agent/feedback.
+                  </p>
                 ) : (
-                  <ul>
-                    {memories.map((m) => (
-                      <li key={m.memoryId}>
-                        <span className="mem-meta">D{m.gameDay}</span> {m.summary}
-                      </li>
-                    ))}
-                  </ul>
+                  (state.snapshot?.recentFeedback ?? []).map((fb) => (
+                    <div key={fb.feedbackId} className="turn">
+                      <div className="row-between">
+                        <span className="speaker">
+                          {fb.kind === 'BUG_REPORT' ? '🐛 BUG' : '💡 FEATURE'}
+                        </span>
+                        <span className="mood">{fb.severity}</span>
+                      </div>
+                      <strong>{fb.title}</strong>
+                      <p>{fb.description}</p>
+                      <span className="muted">
+                        by {fb.author} • Day {fb.worldDay}
+                      </span>
+                    </div>
+                  ))
                 )}
               </div>
             </section>
           )}
-
-          <section className="transcript-card">
-            <h3>Village Conversations (Newest First)</h3>
-            <div className="transcript-list">
-              {recentConversations.length === 0 ? (
-                <p className="muted">
-                  Conversations appear here as villagers meet or when you talk to them.
-                </p>
-              ) : (
-                recentConversations.map((t) => {
-                  const listenerLabel = villagerNameById.get(t.listenerId) ?? t.listenerId;
-                  return (
-                    <div key={t.turnId} className={t.speakerId === 'player' ? 'turn player' : 'turn'}>
-                      <span className="speaker">
-                        {t.speakerName} <span className="arrow">→</span> {listenerLabel}
-                      </span>
-                      <span className="time">{formatGameClock(t.gameMinute)}</span>
-                      <p>{t.text}</p>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </section>
         </aside>
       </main>
 
@@ -617,7 +2608,7 @@ export function App() {
             aria-labelledby="reset-modal-title"
           >
             <h3 id="reset-modal-title">Reset Willowbrook to Day 1 (06:00)?</h3>
-            <p>This clears all villager memories and conversation history.</p>
+            <p>This clears villager memories, quests, events, and conversation history.</p>
             <div className="modal-actions">
               <button className="btn" onClick={() => setConfirmResetOpen(false)}>
                 Cancel

@@ -1,4 +1,4 @@
-"""Initial 6-villager roster and 24-hour non-overlapping baseline daily schedules."""
+"""Initial 10-villager roster and 24-hour non-overlapping baseline daily schedules."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def _schedule(blocks: list[tuple[int, int, ZoneId, ActivityType, str]]) -> list[
 
 
 def create_initial_villagers() -> list[VillagerState]:
-    """Return the 6 canonical Willowbrook villagers initialized at 06:00."""
+    """Return the 10 canonical Willowbrook villagers initialized at 06:00."""
     return [
         VillagerState(
             id="clara-baker",
@@ -186,6 +186,119 @@ def create_initial_villagers() -> list[VillagerState]:
                     (930, 1050, ZoneId.HERBAL_SHOP, ActivityType.SOCIALIZING, "Picking up fresh culinary herbs from Mei"),
                     (1050, 1350, ZoneId.INN, ActivityType.SOCIALIZING, "Hosting evening dinner and lively tavern talk"),
                     (1350, 1440, ZoneId.INN, ActivityType.SLEEPING, "Banking the hearth lanterns for the night"),
+                ]
+            ),
+        ),
+        VillagerState(
+            id="darius-carpenter",
+            name="Darius",
+            role="Carpenter",
+            personality=(
+                "Pragmatic, booming-voiced millwright who planes seasoned oak planks and repairs bridges. "
+                "Values sturdy timber, honest contracts, and lively craft debates."
+            ),
+            accentColor="#d97706",
+            homeZone=ZoneId.MILL,
+            workZone=ZoneId.MILL,
+            position=TileCoord(x=35, y=4),
+            currentZone=ZoneId.MILL,
+            activity=ActivityType.WORKING,
+            activityLabel="Planing oak beams at Timber Mill",
+            mood="focused",
+            schedule=_schedule(
+                [
+                    (0, 360, ZoneId.MILL, ActivityType.SLEEPING, "Sleeping in the Timber Mill loft"),
+                    (360, 720, ZoneId.MILL, ActivityType.WORKING, "Sawing seasoned oak planks and framing beams"),
+                    (720, 810, ZoneId.BAKERY, ActivityType.EATING, "Grabbing warm sourdough at Sunlit Bakery"),
+                    (810, 1020, ZoneId.MILL, ActivityType.WORKING, "Crafting market stalls and repair timber"),
+                    (1020, 1140, ZoneId.DOCK, ActivityType.SOCIALIZING, "Inspecting dock pilings with Mateo"),
+                    (1140, 1320, ZoneId.INN, ActivityType.EATING, "Sharing evening stew and craft talk at Lantern Inn"),
+                    (1320, 1440, ZoneId.MILL, ActivityType.SLEEPING, "Banking sawdust lanterns for sleep"),
+                ]
+            ),
+        ),
+        VillagerState(
+            id="elena-tailor",
+            name="Elena",
+            role="Weaver",
+            personality=(
+                "Artistic, poised tailor who weaves botanical-dyed linen cloaks and notices every village fashion and rumor. "
+                "Proud of fine textile craft and keen on bustling market fairs."
+            ),
+            accentColor="#ec4899",
+            homeZone=ZoneId.TAILOR,
+            workZone=ZoneId.TAILOR,
+            position=TileCoord(x=35, y=11),
+            currentZone=ZoneId.TAILOR,
+            activity=ActivityType.WORKING,
+            activityLabel="Threading the loom at Loom House",
+            mood="inspired",
+            schedule=_schedule(
+                [
+                    (0, 360, ZoneId.TAILOR, ActivityType.SLEEPING, "Resting above Loom House"),
+                    (360, 690, ZoneId.TAILOR, ActivityType.WORKING, "Weaving weatherproof linen cloaks and ribbons"),
+                    (690, 780, ZoneId.BAKERY, ActivityType.EATING, "Picking up warm sourdough and tea at Sunlit Bakery"),
+                    (780, 990, ZoneId.TAILOR, ActivityType.WORKING, "Dyeing cloth with herbal pigments"),
+                    (990, 1140, ZoneId.TOWN_SQUARE, ActivityType.SOCIALIZING, "Displaying dyed scarves and chatting in Town Square"),
+                    (1140, 1320, ZoneId.INN, ActivityType.EATING, "Dining and catching up on village news at Lantern Inn"),
+                    (1320, 1440, ZoneId.TAILOR, ActivityType.SLEEPING, "Folding bolts of linen before sleep"),
+                ]
+            ),
+        ),
+        VillagerState(
+            id="mateo-fisher",
+            name="Mateo",
+            role="Fisher",
+            personality=(
+                "Easygoing, sharp-eyed river boatman who smokes fresh Willow Creek trout and reads the currents. "
+                "Dislikes heavy mill runoff or dock tolls and loves trading tall tales."
+            ),
+            accentColor="#0ea5e9",
+            homeZone=ZoneId.DOCK,
+            workZone=ZoneId.DOCK,
+            position=TileCoord(x=16, y=25),
+            currentZone=ZoneId.DOCK,
+            activity=ActivityType.WORKING,
+            activityLabel="Casting morning nets at Willow Creek Dock",
+            mood="calm",
+            schedule=_schedule(
+                [
+                    (0, 330, ZoneId.INN, ActivityType.SLEEPING, "Sleeping in a warm loft room at Lantern Inn"),
+                    (330, 690, ZoneId.DOCK, ActivityType.WORKING, "Netting and smoking fresh Willow Creek trout"),
+                    (690, 780, ZoneId.INN, ActivityType.EATING, "Delivering smoked trout and eating breakfast with Nora"),
+                    (780, 990, ZoneId.DOCK, ActivityType.WORKING, "Mending fishing nets along the sunlit pier"),
+                    (990, 1140, ZoneId.TOWN_SQUARE, ActivityType.SOCIALIZING, "Trading smoked trout and river news in Town Square"),
+                    (1140, 1290, ZoneId.INN, ActivityType.EATING, "Sharing smoked trout supper and river stories at Lantern Inn"),
+                    (1290, 1440, ZoneId.INN, ActivityType.SLEEPING, "Turning in at Lantern Inn after a day by the water"),
+                ]
+            ),
+        ),
+        VillagerState(
+            id="priya-potter",
+            name="Priya",
+            role="Ceramicist",
+            personality=(
+                "Expressive, enterprising potter who fires glazed clay lanterns and stoneware bowls from creek clay. "
+                "Champions vibrant evening festivals and fair artisan trade."
+            ),
+            accentColor="#f97316",
+            homeZone=ZoneId.KILN,
+            workZone=ZoneId.KILN,
+            position=TileCoord(x=35, y=19),
+            currentZone=ZoneId.KILN,
+            activity=ActivityType.WORKING,
+            activityLabel="Shaping clay lanterns at Clay Kiln",
+            mood="curious",
+            schedule=_schedule(
+                [
+                    (0, 360, ZoneId.KILN, ActivityType.SLEEPING, "Resting beside the cooling brick kiln"),
+                    (360, 720, ZoneId.KILN, ActivityType.WORKING, "Throwing stoneware bowls and glazed clay lanterns"),
+                    (720, 810, ZoneId.BAKERY, ActivityType.EATING, "Sharing midday bread and tea at Sunlit Bakery"),
+                    (810, 1020, ZoneId.KILN, ActivityType.WORKING, "Firing iridescent cobalt and amber glazes"),
+                    (1020, 1140, ZoneId.TOWN_SQUARE, ActivityType.SOCIALIZING, "Hanging sample lanterns across Town Square"),
+                    (1140, 1260, ZoneId.INN, ActivityType.EATING, "Sharing evening stew and kiln stories at Lantern Inn"),
+                    (1260, 1320, ZoneId.LIBRARY, ActivityType.REFLECTING, "Sketching kiln designs and folklore motifs with Owen"),
+                    (1320, 1440, ZoneId.KILN, ActivityType.SLEEPING, "Damping the kiln embers for the night"),
                 ]
             ),
         ),

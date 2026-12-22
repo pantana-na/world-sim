@@ -74,9 +74,9 @@ variable "min_instances" {
 }
 
 variable "max_instances" {
-  description = "Maximum Cloud Run instances cap (SAIF-DMS)."
+  description = "Maximum Cloud Run instances cap (1 for single-writer in-memory simulation consistency)."
   type        = number
-  default     = 3
+  default     = 1
 }
 
 variable "cost_center" {

@@ -1,3 +1,4 @@
+import { MAP_COLS, MAP_ROWS } from '../game/sceneLayout';
 import type { DialogueTurn, VillageMapPayload, VillagerState, WorldSnapshot } from '../types/world';
 
 export const MAX_TRANSCRIPT_ENTRIES = 100;
@@ -46,7 +47,11 @@ export const initialWorldUiState: WorldUiState = {
   errorBanner: null,
 };
 
-function dedupeVillagers(villagers: VillagerState[]): VillagerState[] {
+function dedupeVillagers(
+  villagers: VillagerState[],
+  maxX = MAP_COLS - 1,
+  maxY = MAP_ROWS - 1,
+): VillagerState[] {
   const seen = new Set<string>();
   const unique: VillagerState[] = [];
   for (const v of villagers) {
@@ -55,8 +60,8 @@ function dedupeVillagers(villagers: VillagerState[]): VillagerState[] {
       unique.push({
         ...v,
         position: {
-          x: Math.max(0, Math.min(31, v.position.x)),
-          y: Math.max(0, Math.min(23, v.position.y)),
+          x: Math.max(0, Math.min(maxX, v.position.x)),
+          y: Math.max(0, Math.min(maxY, v.position.y)),
         },
       });
     }
@@ -125,10 +130,23 @@ function applySnapshotState(
     return state;
   }
 
-  const cleanVillagers = dedupeVillagers(incoming.villagers);
+  const maxX = Math.max(1, (state.map?.width ?? MAP_COLS) - 1);
+  const maxY = Math.max(1, (state.map?.height ?? MAP_ROWS) - 1);
+  const cleanVillagers = dedupeVillagers(incoming.villagers, maxX, maxY);
   const cleanSnapshot: WorldSnapshot = {
     ...incoming,
     villagers: cleanVillagers,
+    ...(incoming.playerAvatar
+      ? {
+          playerAvatar: {
+            ...incoming.playerAvatar,
+            position: {
+              x: Math.max(0, Math.min(maxX, incoming.playerAvatar.position.x)),
+              y: Math.max(0, Math.min(maxY, incoming.playerAvatar.position.y)),
+            },
+          },
+        }
+      : {}),
   };
   const phase: ConnectionPhase =
     cleanSnapshot.cognitiveStatus === 'DEGRADED'

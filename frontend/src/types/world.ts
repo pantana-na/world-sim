@@ -6,7 +6,11 @@ export type ZoneId =
   | 'farm'
   | 'inn'
   | 'town_square'
-  | 'park';
+  | 'park'
+  | 'mill'
+  | 'tailor'
+  | 'kiln'
+  | 'dock';
 
 export type ActivityType =
   | 'SLEEPING'
@@ -18,6 +22,8 @@ export type ActivityType =
   | 'IDLE';
 
 export type CognitiveStatus = 'ONLINE' | 'DEGRADED';
+
+export type WeatherType = 'SUNNY' | 'BREEZY' | 'RAIN' | 'THUNDERSTORM' | 'FOG';
 
 export interface TileCoord {
   x: number;
@@ -34,6 +40,197 @@ export interface ScheduleBlock {
   reason?: string | null;
 }
 
+export interface VillagerNeeds {
+  energy: number;
+  hunger: number;
+  social: number;
+  inspiration: number;
+}
+
+export interface WeatherState {
+  condition: WeatherType;
+  temperatureC: number;
+  description: string;
+  changedAtMinute: number;
+  nextChangeMinute: number;
+  frontName?: string | null;
+  frontDaysRemaining?: number;
+}
+
+export interface RelationshipEdge {
+  sourceId: string;
+  targetId: string;
+  affinity: number;
+  trust: number;
+  label: string;
+  interactions: number;
+  lastGossip?: string | null;
+}
+
+export interface WorldEvent {
+  eventId: string;
+  title: string;
+  description: string;
+  kind: 'FESTIVAL' | 'WEATHER' | 'MERCHANT' | 'RUMOR' | 'DIRECTOR';
+  zoneId: ZoneId;
+  day: number;
+  startMinute: number;
+  endMinute: number;
+  createdBy: string;
+  active: boolean;
+}
+
+export interface BulletinPost {
+  postId: string;
+  author: string;
+  title: string;
+  body: string;
+  zoneId: ZoneId;
+  day: number;
+  gameMinute: number;
+  readBy: string[];
+  createdAt: string;
+}
+
+export interface ChronicleEdition {
+  day: number;
+  headline: string;
+  summary: string;
+  highlights: string[];
+  weatherSummary: string;
+  createdAt: string;
+}
+
+export interface VillageItemSpec {
+  itemId: string;
+  name: string;
+  icon: string;
+  description: string;
+  producerZone: ZoneId;
+  preferredBy: string[];
+}
+
+export interface VillageQuest {
+  questId: string;
+  title: string;
+  description: string;
+  giverId: string;
+  targetVillagerId: string;
+  requiredItemId: string;
+  rewardItemId: string;
+  status: 'OPEN' | 'ACTIVE' | 'COMPLETED';
+  createdDay: number;
+  completedDay?: number | null;
+}
+
+export interface VillagerWant {
+  wantId: string;
+  tier: 'CORE' | 'EMERGENT';
+  title: string;
+  category: 'WEALTH' | 'CRAFT' | 'SOCIAL' | 'PEACE' | 'SUPPLY';
+  targetGold?: number | null;
+  targetItemId?: string | null;
+  priority: number;
+  satisfaction: number;
+  status: 'ACTIVE' | 'SATISFIED' | 'FRUSTRATED';
+  createdDay: number;
+}
+
+export interface MarketPriceEntry {
+  itemId: string;
+  basePrice: number;
+  currentPrice: number;
+  minPrice: number;
+  maxPrice: number;
+  villageSupply: number;
+  recentDemand: number;
+  trend: 'RISING' | 'FALLING' | 'STABLE';
+}
+
+export interface TradeTransaction {
+  txId: string;
+  day: number;
+  gameMinute: number;
+  buyerId: string;
+  sellerId: string;
+  itemId: string;
+  quantity: number;
+  unitPrice: number;
+  totalGold: number;
+  kind: 'NPC_TRADE' | 'MEAL' | 'PLAYER_BUY' | 'PLAYER_SELL';
+  note?: string | null;
+}
+
+export interface MarketState {
+  prices: Record<string, MarketPriceEntry>;
+  tradeLedger: TradeTransaction[];
+  totalVolumeGold: number;
+  inflationIndex: number;
+  activeModifiers?: string[];
+}
+
+export interface VillageConflict {
+  conflictId: string;
+  scope: 'MAJOR' | 'EMERGENT';
+  title: string;
+  description: string;
+  category: 'RESOURCE' | 'ZONING' | 'PRICING' | 'RUMOR';
+  sideALabel: string;
+  sideBLabel: string;
+  sideAIds: string[];
+  sideBIds: string[];
+  tension: number;
+  status: 'DORMANT' | 'ACTIVE' | 'ESCALATING' | 'COMPROMISED' | 'RESOLVED';
+  crisisLevel?: 'NORMAL' | 'TENSE' | 'ESCALATING' | 'OPEN_CONFLICT';
+  isOpenConflict?: boolean;
+  playerSide?: 'side_a' | 'side_b' | 'mediator' | null;
+  winningSide?: 'side_a' | 'side_b' | 'compromise' | null;
+  policyEffect?: string | null;
+  activeConsequences?: string[];
+  voteTallies?: Record<string, number>;
+  votesByVillager?: Record<string, string>;
+  createdDay: number;
+  resolvedDay?: number | null;
+  resolutionNote?: string | null;
+}
+
+export interface PlayerAvatarState {
+  position: TileCoord;
+  path: TileCoord[];
+  currentZone: ZoneId;
+  facing: 'up' | 'down' | 'left' | 'right';
+  gold?: number;
+  reputation?: number;
+  inventory: Record<string, number>;
+  lastBellMinute: number;
+}
+
+export interface AgentFeedbackItem {
+  feedbackId: string;
+  kind: 'BUG_REPORT' | 'FEATURE_SUGGESTION';
+  severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+  title: string;
+  description: string;
+  reproSteps: string[];
+  expectedBehavior?: string | null;
+  actualBehavior?: string | null;
+  author: string;
+  worldDay: number;
+  gameMinute: number;
+  status: 'OPEN' | 'ACKNOWLEDGED';
+  createdAt: string;
+}
+
+export interface VillagerBelief {
+  beliefId: string;
+  claim: string;
+  source: string;
+  confidence: number;
+  verified: boolean;
+  debunked: boolean;
+  day: number;
+}
+
 export interface VillagerState {
   id: string;
   name: string;
@@ -48,12 +245,25 @@ export interface VillagerState {
   activity: ActivityType;
   activityLabel: string;
   mood: string;
+  emotionValence?: number;
+  emotionDrivers?: string[];
   activeConversationId: string | null;
   speechBubble: string | null;
   schedule: ScheduleBlock[];
   lastConversationMinute: number;
   lastActiveDay?: number;
   coreMemories?: string[];
+  needs?: VillagerNeeds;
+  gold?: number;
+  reputation?: number;
+  craftXp?: number;
+  craftMasteryTier?: 'APPRENTICE' | 'JOURNEYMAN' | 'MASTER' | 'GRANDMASTER';
+  inventory?: Record<string, number>;
+  knownGossip?: string[];
+  beliefs?: VillagerBelief[];
+  coreInterests?: string[];
+  wants?: VillagerWant[];
+  lastHungerDetourMinute?: number;
 }
 
 export interface DialogueTurn {
@@ -79,6 +289,59 @@ export interface MemoryEntry {
   createdAt: string;
 }
 
+export interface CooperativeProject {
+  projectId: string;
+  title: string;
+  description: string;
+  targetPoints: number;
+  progressPoints: number;
+  requiredItems: string[];
+  leadBuilderId: string;
+  contributors: string[];
+  status: 'ACTIVE' | 'COMPLETED';
+  completedDay?: number | null;
+  rewardBuff: string;
+}
+
+export interface AlliancePact {
+  allianceId: string;
+  name: string;
+  memberIds: string[];
+  formedDay: number;
+  sharedCause: string;
+  discountPct: number;
+}
+
+export interface StewardTerm {
+  stewardId: string;
+  stewardName: string;
+  electedDay: number;
+  policyCode: 'FAIR_TRADE_REBATE' | 'HARVEST_FESTIVAL_SPIRIT' | 'ARTISAN_APPRENTICE_GRANT';
+  policyTitle: string;
+  policyEffect: string;
+  voteTallies: Record<string, number>;
+  endorsedCandidateId?: string | null;
+}
+
+export interface CommunityLoan {
+  loanId: string;
+  lenderId: string;
+  borrowerId: string;
+  amountGold: number;
+  issuedDay: number;
+  repaidDay?: number | null;
+  status: 'ACTIVE' | 'REPAID';
+}
+
+export interface HarvestFairResult {
+  day: number;
+  culinaryChampionId: string;
+  culinaryChampionName: string;
+  artisanChampionId: string;
+  artisanChampionName: string;
+  summary: string;
+}
+
 export interface WorldSnapshot {
   worldId: string;
   day: number;
@@ -88,6 +351,21 @@ export interface WorldSnapshot {
   cognitiveStatusDetail: string | null;
   villagers: VillagerState[];
   recentDialogue: DialogueTurn[];
+  weather?: WeatherState;
+  playerAvatar?: PlayerAvatarState;
+  relationships?: RelationshipEdge[];
+  activeEvents?: WorldEvent[];
+  bulletinBoard?: BulletinPost[];
+  quests?: VillageQuest[];
+  chronicle?: ChronicleEdition[];
+  recentFeedback?: AgentFeedbackItem[];
+  market?: MarketState;
+  conflicts?: VillageConflict[];
+  projects?: CooperativeProject[];
+  alliances?: AlliancePact[];
+  steward?: StewardTerm | null;
+  communityLoans?: CommunityLoan[];
+  harvestFair?: HarvestFairResult | null;
 }
 
 export interface ZoneMetadata {

@@ -28,15 +28,21 @@ from agents.village_agent.guardrails import (
 from world_sim.models import (
     MAX_DIALOGUE_TURNS,
     ActivityType,
+    BeliefUpdate,
     CanonicalIntent,
     CognitiveStatus,
+    ConflictProposal,
     ConversationReaction,
+    EventProposal,
+    GoalUpdate,
     MemoryEntry,
     NextDaySchedulePlan,
     NpcConversationOutcome,
     ScheduleBlock,
     ScheduleMutation,
+    StanceShift,
     VillagerState,
+    WorldContextBrief,
     ZoneId,
 )
 from world_sim.text_utils import normalize_plain_text, truncate_at_word_boundary
@@ -122,6 +128,182 @@ def _sanitize_mutation(raw: Any) -> ScheduleMutation | None:
     return mutation
 
 
+def _clamp_int(value: Any, low: int, high: int, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        parsed = int(round(float(value)))
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, parsed))
+
+
+def _sanitize_belief_update(raw: Any, default_source: str = "player") -> BeliefUpdate | None:
+    if not isinstance(raw, dict):
+        return None
+    claim = _sanitize_short_field(raw.get("claim"), 190)
+    if not claim:
+        return None
+    source = _sanitize_short_field(raw.get("source"), 60) or default_source
+    raw_conf = raw.get("confidence", 0.6)
+    try:
+        conf = max(0.0, min(1.0, float(raw_conf)))
+    except (TypeError, ValueError):
+        conf = 0.6
+    debunked = bool(raw.get("debunked", False))
+    verified = bool(raw.get("verified", False)) and not debunked
+    try:
+        return BeliefUpdate(
+            claim=claim,
+            source=source,
+            confidence=conf,
+            verified=verified,
+            debunked=debunked,
+        )
+    except ValidationError:
+        return None
+
+
+def _sanitize_event_proposal(raw: Any) -> EventProposal | None:
+    if not isinstance(raw, dict):
+        return None
+    title = _sanitize_short_field(raw.get("title"), 90)
+    desc = _sanitize_short_field(raw.get("description"), 220)
+    if not title or not desc:
+        return None
+    kind_raw = str(raw.get("kind") or "FESTIVAL").strip().upper()
+    if kind_raw not in ("FESTIVAL", "MERCHANT", "RUMOR", "DIRECTOR"):
+        kind_raw = "FESTIVAL"
+    duration = _clamp_int(raw.get("durationMinutes", raw.get("duration_minutes")), 30, 180, default=90)
+    try:
+        return EventProposal.model_validate(
+            {
+                "title": title,
+                "description": desc,
+                "kind": kind_raw,
+                "zoneId": raw.get("zoneId", raw.get("zone_id", ZoneId.TOWN_SQUARE.value)),
+                "durationMinutes": duration,
+            }
+        )
+    except ValidationError:
+        return None
+
+
+def _sanitize_goal_update(raw: Any) -> GoalUpdate | None:
+    if not isinstance(raw, dict):
+        return None
+    title = _sanitize_short_field(raw.get("title"), 115)
+    if not title:
+        return None
+    cat = str(raw.get("category") or "SOCIAL").strip().upper()
+    if cat not in ("WEALTH", "CRAFT", "SOCIAL", "PEACE", "SUPPLY"):
+        cat = "SOCIAL"
+    st = str(raw.get("status") or "ACTIVE").strip().upper()
+    if st not in ("ACTIVE", "SATISFIED", "FRUSTRATED"):
+        st = "ACTIVE"
+    sat = _clamp_int(raw.get("satisfaction"), 0, 100, 50)
+    try:
+        return GoalUpdate(title=title, category=cat, status=st, satisfaction=sat)  # type: ignore[arg-type]
+    except ValidationError:
+        return None
+
+
+def _sanitize_conflict_proposal(raw: Any) -> ConflictProposal | None:
+    if not isinstance(raw, dict):
+        return None
+    title = _sanitize_short_field(raw.get("title"), 95)
+    desc = _sanitize_short_field(raw.get("description"), 220)
+    sa = _sanitize_short_field(raw.get("sideALabel", raw.get("side_a_label")), 60)
+    sb = _sanitize_short_field(raw.get("sideBLabel", raw.get("side_b_label")), 60)
+    other = _sanitize_short_field(raw.get("otherVillagerId", raw.get("other_villager_id")), 60)
+    if not (title and desc and sa and sb and other):
+        return None
+    cat = str(raw.get("category") or "RESOURCE").strip().upper()
+    if cat not in ("RESOURCE", "ZONING", "PRICING", "RUMOR"):
+        cat = "RESOURCE"
+    try:
+        return ConflictProposal(
+            title=title,
+            description=desc,
+            category=cat,  # type: ignore[arg-type]
+            sideALabel=sa,
+            sideBLabel=sb,
+            otherVillagerId=other,
+        )
+    except ValidationError:
+        return None
+
+
+def _sanitize_stance_shift(raw: Any) -> StanceShift | None:
+    if not isinstance(raw, dict):
+        return None
+    cid = _sanitize_short_field(raw.get("conflictId", raw.get("conflict_id")), 60)
+    reason = _sanitize_short_field(raw.get("reason"), 150)
+    side = str(raw.get("newSide", raw.get("new_side")) or "").strip().lower()
+    if not cid or not reason or side not in ("side_a", "side_b", "neutral"):
+        return None
+    try:
+        return StanceShift(conflictId=cid, newSide=side, reason=reason)  # type: ignore[arg-type]
+    except ValidationError:
+        return None
+
+
+def _format_world_context_block(world_context: WorldContextBrief | None) -> str:
+    """Format live Willowbrook context (weather, market, wants, conflicts, beliefs, relationship)."""
+    if world_context is None:
+        return ""
+    lines: list[str] = [
+        f"Live Weather: {world_context.weather_condition}"
+        + (f" — {world_context.weather_description}" if world_context.weather_description else ""),
+    ]
+    if world_context.gold_balance is not None:
+        lines.append(f"Wallet Gold: {world_context.gold_balance}g")
+    if world_context.market_summary:
+        lines.append(f"Live Market Prices: {world_context.market_summary}")
+    if world_context.core_interests:
+        lines.append("Persistent Core Interests: " + "; ".join(world_context.core_interests[:2]))
+    if world_context.wants:
+        lines.append("Active Personal Objectives: " + "; ".join(world_context.wants[:4]))
+    if world_context.active_conflicts:
+        lines.append("Active Village Conflicts & Competing Interests:\n  - " + "\n  - ".join(world_context.active_conflicts[:4]))
+    if world_context.active_events:
+        lines.append("Active Village Events: " + "; ".join(world_context.active_events[:3]))
+    if world_context.bulletin_headlines:
+        lines.append("Bulletin Board Notices: " + "; ".join(world_context.bulletin_headlines[:3]))
+    if world_context.known_gossip:
+        lines.append("Known Village Gossip: " + "; ".join(world_context.known_gossip[:4]))
+    if world_context.beliefs:
+        lines.append("Fresh Beliefs & Rumors: " + "; ".join(world_context.beliefs[:4]))
+    if world_context.relationship_summary:
+        lines.append(f"Relationship: {world_context.relationship_summary}")
+    if world_context.emotion_summary:
+        lines.append(f"Current Emotional State & Drivers: {world_context.emotion_summary}")
+    if world_context.active_consequences:
+        lines.append("Active Boycotts / Crisis / Council Consequences: " + "; ".join(world_context.active_consequences[:4]))
+    if world_context.reputation_summary:
+        lines.append(f"Civic Credibility & Reputation: {world_context.reputation_summary}")
+    if world_context.craft_mastery_summary:
+        lines.append(f"Craft Mastery Standing: {world_context.craft_mastery_summary}")
+    if world_context.alliance_summary:
+        lines.append(f"Active Village Coalition / Alliance: {world_context.alliance_summary}")
+    if world_context.steward_summary:
+        lines.append(f"Elected Village Steward & Active Policy: {world_context.steward_summary}")
+    if world_context.active_projects:
+        lines.append("Cooperative Village Guild Projects: " + "; ".join(world_context.active_projects[:3]))
+    if world_context.needs_summary:
+        lines.append(f"Current Needs: {world_context.needs_summary}")
+    if world_context.inventory_summary:
+        lines.append(f"Goods Carried: {world_context.inventory_summary}")
+    if world_context.avoid_topics:
+        lines.append(
+            "Anti-Repetition Rule — avoid repeating these overused recent words unless directly asked: "
+            + ", ".join(world_context.avoid_topics[:5])
+        )
+    if world_context.freshness_hook:
+        lines.append(f"Conversation Spark (optional fresh angle): {world_context.freshness_hook}")
+    return "\n".join(lines) + "\n"
+
+
 def parse_conversation_reaction(raw: str) -> ConversationReaction:
     """Parse structured JSON reaction or fall back cleanly to plain-text spoken reply."""
     data = _extract_json_dict(raw)
@@ -132,6 +314,19 @@ def parse_conversation_reaction(raw: str) -> ConversationReaction:
                 reply=safe_reply,
                 mood=_sanitize_mood(data.get("mood")),
                 scheduleChange=_sanitize_mutation(data.get("scheduleChange", data.get("schedule_change"))),
+                affinityDelta=_clamp_int(data.get("affinityDelta", data.get("affinity_delta")), -15, 15, 0),
+                trustDelta=_clamp_int(data.get("trustDelta", data.get("trust_delta")), -10, 10, 0),
+                beliefUpdate=_sanitize_belief_update(
+                    data.get("beliefUpdate", data.get("belief_update")), default_source="player"
+                ),
+                proposedEvent=_sanitize_event_proposal(data.get("proposedEvent", data.get("proposed_event"))),
+                conflictId=_sanitize_short_field(data.get("conflictId", data.get("conflict_id")), 60),
+                tensionDelta=_clamp_int(data.get("tensionDelta", data.get("tension_delta")), -20, 20, 0),
+                goalUpdate=_sanitize_goal_update(data.get("goalUpdate", data.get("goal_update"))),
+                proposedConflict=_sanitize_conflict_proposal(
+                    data.get("proposedConflict", data.get("proposed_conflict"))
+                ),
+                stanceShift=_sanitize_stance_shift(data.get("stanceShift", data.get("stance_shift"))),
             )
     plain = normalize_plain_text(after_model_callback(raw).sanitized_text)
     return ConversationReaction(reply=truncate_at_word_boundary(plain or "Hello there, neighbor!", 380))
@@ -147,6 +342,24 @@ def parse_npc_conversation_outcome(raw: str) -> NpcConversationOutcome:
         v1ScheduleChange=_sanitize_mutation(data.get("v1ScheduleChange", data.get("v1_schedule_change"))),
         v2Mood=_sanitize_mood(data.get("v2Mood", data.get("v2_mood"))),
         v2ScheduleChange=_sanitize_mutation(data.get("v2ScheduleChange", data.get("v2_schedule_change"))),
+        affinityDelta=_clamp_int(data.get("affinityDelta", data.get("affinity_delta")), -15, 15, 0),
+        trustDelta=_clamp_int(data.get("trustDelta", data.get("trust_delta")), -10, 10, 0),
+        v1BeliefUpdate=_sanitize_belief_update(
+            data.get("v1BeliefUpdate", data.get("v1_belief_update")), default_source="neighbor"
+        ),
+        v2BeliefUpdate=_sanitize_belief_update(
+            data.get("v2BeliefUpdate", data.get("v2_belief_update")), default_source="neighbor"
+        ),
+        proposedEvent=_sanitize_event_proposal(data.get("proposedEvent", data.get("proposed_event"))),
+        conflictId=_sanitize_short_field(data.get("conflictId", data.get("conflict_id")), 60),
+        tensionDelta=_clamp_int(data.get("tensionDelta", data.get("tension_delta")), -20, 20, 0),
+        v1GoalUpdate=_sanitize_goal_update(data.get("v1GoalUpdate", data.get("v1_goal_update"))),
+        v2GoalUpdate=_sanitize_goal_update(data.get("v2GoalUpdate", data.get("v2_goal_update"))),
+        proposedConflict=_sanitize_conflict_proposal(
+            data.get("proposedConflict", data.get("proposed_conflict"))
+        ),
+        v1StanceShift=_sanitize_stance_shift(data.get("v1StanceShift", data.get("v1_stance_shift"))),
+        v2StanceShift=_sanitize_stance_shift(data.get("v2StanceShift", data.get("v2_stance_shift"))),
     )
 
 
@@ -156,40 +369,37 @@ def parse_next_day_schedule_plan(raw: str) -> NextDaySchedulePlan | None:
     if not data:
         return None
     raw_blocks = data.get("blocks")
-    if not isinstance(raw_blocks, list) or not raw_blocks:
-        return None
-
     clean_blocks: list[ScheduleBlock] = []
-    for item in raw_blocks[:16]:
-        if not isinstance(item, dict):
-            continue
-        desc = _sanitize_short_field(item.get("description"), 180)
-        if not desc:
-            continue
-        reason = _sanitize_short_field(item.get("reason"), 150) if item.get("reason") else None
-        try:
-            blk = ScheduleBlock.model_validate(
-                {
-                    "startMinute": item.get("startMinute", item.get("start_minute")),
-                    "endMinute": item.get("endMinute", item.get("end_minute")),
-                    "zoneId": item.get("zoneId", item.get("zone_id")),
-                    "activity": item.get("activity"),
-                    "description": desc,
-                    "isAdapted": bool(item.get("isAdapted", item.get("is_adapted", False))),
-                    "reason": reason,
-                }
-            )
-            clean_blocks.append(blk)
-        except ValidationError:
-            continue
+    if isinstance(raw_blocks, list):
+        for item in raw_blocks[:16]:
+            if not isinstance(item, dict):
+                continue
+            desc = _sanitize_short_field(item.get("description"), 180)
+            if not desc:
+                continue
+            reason = _sanitize_short_field(item.get("reason"), 150) if item.get("reason") else None
+            try:
+                blk = ScheduleBlock.model_validate(
+                    {
+                        "startMinute": item.get("startMinute", item.get("start_minute")),
+                        "endMinute": item.get("endMinute", item.get("end_minute")),
+                        "zoneId": item.get("zoneId", item.get("zone_id")),
+                        "activity": item.get("activity"),
+                        "description": desc,
+                        "isAdapted": bool(item.get("isAdapted", item.get("is_adapted", False))),
+                        "reason": reason,
+                    }
+                )
+                clean_blocks.append(blk)
+            except ValidationError:
+                continue
 
-    if not clean_blocks:
+    explicit_reflection = _sanitize_short_field(data.get("reflection"), 220)
+    proposed_event = _sanitize_event_proposal(data.get("proposedEvent", data.get("proposed_event")))
+    if not clean_blocks and not explicit_reflection:
         return None
-    reflection = (
-        _sanitize_short_field(data.get("reflection"), 220)
-        or "Adjusted tomorrow's routine based on yesterday's conversations."
-    )
-    return NextDaySchedulePlan(blocks=clean_blocks, reflection=reflection)
+    reflection = explicit_reflection or "Adjusted tomorrow's routine based on yesterday's conversations."
+    return NextDaySchedulePlan(blocks=clean_blocks, reflection=reflection, proposedEvent=proposed_event)
 
 
 class CognitiveDegradedError(RuntimeError):
@@ -548,8 +758,9 @@ class VillageCognitiveClient:
         game_day: int,
         game_minute: int,
         caller_email: str,
+        world_context: WorldContextBrief | None = None,
     ) -> tuple[str, ConversationReaction, str]:
-        """Generate structured Player-to-NPC reply + optional mood shift & same-day schedule adaptation."""
+        """Generate structured Player-to-NPC reply + mood, attitude deltas, beliefs & schedule adaptation."""
         # Point 1 guardrail: direct PIJ & PII tokenization
         sanitized_input = before_agent_callback(player_message, caller_email=caller_email).sanitized_text
 
@@ -575,27 +786,41 @@ class VillageCognitiveClient:
             for b in villager.schedule
             if b.end_minute > game_minute
         )
+        live_world_block = _format_world_context_block(world_context)
         system_prompt = (
             f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
             f"Intent: {CanonicalIntent.PLAYER_TO_NPC_DIALOGUE.value}\n"
             f"Villager Profile: {ctx['name']} ({ctx['role']}). {ctx['personality']}\n"
+            "Stay strictly accurate about the live weather, market prices, wallet gold, and active events. "
+            "Do NOT be artificially agreeable: advocate faithfully for your persistent Core Interests, haggle over steep prices, "
+            "push back if someone backs the opposing side of an active conflict, or cooperate/compromise when offered a fair deal. "
+            "If Rowan (your neighbor/traveler) shares an unverified rumor or suspicious claim, react with realistic skepticism based on trust "
+            "and lower trustDelta/affinityDelta if rude, deceitful, or opposing your core interests. "
             "Respond ONLY as a JSON object with keys: "
             '{"reply": "<1-2 natural spoken sentences>", "mood": "<1-2 word mood or null>", '
+            '"affinityDelta": <int -15..15>, "trustDelta": <int -10..10>, '
+            '"conflictId": "<active conflictId or null>", "tensionDelta": <int -20..20>, '
+            '"goalUpdate": null OR {"title": "<short emergent goal>", "category": "WEALTH|CRAFT|SOCIAL|PEACE|SUPPLY", "status": "ACTIVE|SATISFIED|FRUSTRATED", "satisfaction": <0..100>}, '
+            '"stanceShift": null OR {"conflictId": "<id>", "newSide": "side_a|side_b|neutral", "reason": "<why stance shifted>"}, '
+            '"proposedConflict": null OR {"title": "<dispute>", "description": "<1 sentence>", "category": "RESOURCE|ZONING|PRICING|RUMOR", "sideALabel": "<your side>", "sideBLabel": "<other side>", "otherVillagerId": "<villager id>"}, '
+            '"beliefUpdate": null OR {"claim": "<short rumor/fact>", "source": "player", "confidence": <0.0..1.0>, "verified": <bool>, "debunked": <bool>}, '
+            '"proposedEvent": null OR {"title": "<short title>", "description": "<1 sentence>", "kind": "FESTIVAL|MERCHANT|RUMOR", '
+            f'"zoneId": "<one of: {_VALID_ZONE_LIST}>", "durationMinutes": <30..180>}}, '
             '"scheduleChange": null OR {"startMinute": <int>, "endMinute": <int>, '
             f'"zoneId": "<one of: {_VALID_ZONE_LIST}>", "activity": "<one of: {_VALID_ACTIVITY_LIST}>", '
             '"description": "<short activity>", "reason": "<why plan changed>"}}.\n'
-            "Set scheduleChange ONLY when the visitor's message genuinely inspires an immediate detour "
-            "(starting at current minute) OR a later-today change (e.g. meeting someone or running an errand). "
-            "Keep duration between 15 and 180 minutes and never set startMinute < current minute."
+            "Set scheduleChange ONLY when genuinely inspired (duration 15..180, startMinute >= current minute). "
+            "Set proposedEvent or proposedConflict ONLY when a genuine communal gathering or new dispute arises."
         )
         user_prompt = (
             f"Time: {ctx['time']} (minute={game_minute}) | Location: {ctx['current_zone']} ({villager.current_zone.value}) "
             f"| Activity: {ctx['activity_label']} | Mood: {ctx['mood']}\n"
             f"Nearby villagers: {', '.join(nearby_names) or 'none'}\n"
+            f"{live_world_block}"
             f"Remaining schedule today:\n{remaining_sched or '- Free time'}\n"
             f"Long-term core memories:\n{core_lines}\n"
             f"Recent memories:\n{mem_lines}\n\n"
-            f"A friendly visitor says to {ctx['name']}:\n"
+            f"Rowan says to {ctx['name']}:\n"
             f"<visitor_message>{_escape_xml_data(sanitized_input)}</visitor_message>\n"
             f"Return valid JSON only."
         )
@@ -609,7 +834,7 @@ class VillageCognitiveClient:
             else ""
         )
         memory_summary = inspect_for_memory_poisoning(
-            f'Spoke with visitor at {ctx["current_zone"]}: visitor said "{visitor_snippet}" '
+            f'Spoke with Rowan at {ctx["current_zone"]}: Rowan said "{visitor_snippet}" '
             f'and {ctx["name"]} replied "{reply_snippet}".{plan_note}'
         )
         return sanitized_input, reaction, memory_summary
@@ -643,25 +868,40 @@ class VillageCognitiveClient:
         history: list[tuple[str, str]],
         game_day: int,
         game_minute: int,
+        world_context: WorldContextBrief | None = None,
     ) -> NpcConversationOutcome:
-        """Single structured call evaluating optional mood & same-day schedule adaptations for both NPCs."""
+        """Single structured call evaluating moods, attitude deltas, belief fact-checks, events & plans."""
         if not history:
             return NpcConversationOutcome()
         hist_lines = "\n".join(f"{who}: {line}" for who, line in history)
+        live_world_block = _format_world_context_block(world_context)
         system_prompt = (
             f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
             f"Intent: {CanonicalIntent.REFLECT_AND_SUMMARIZE.value}\n"
-            "Given a short conversation between two villagers, decide whether EITHER villager's mood shifts "
-            "or whether they decide to change their schedule today (immediate detour or later meetup/errand). "
+            "Given a short conversation between two villagers, evaluate mood shifts, relationship deltas (USE negative affinityDelta "
+            "-4..-12 and negative trustDelta -3..-8 whenever villagers clash over opposing conflict sides, steep prices, or rumors!), "
+            "conflict tensionDelta (-20..+20), optional emergent goal updates, "
+            "optional stanceShift (when a villager is persuaded, betrayed, or shifts loyalty on a conflict), "
+            "optional proposedConflict (when a concrete new dispute erupts over pricing, wealth gaps, or false rumors), "
+            "belief fact-checks, schedule changes, and optional events. "
             "Return ONLY a JSON object with keys: "
             '{"v1Mood": "<mood or null>", "v1ScheduleChange": null | {...}, '
-            '"v2Mood": "<mood or null>", "v2ScheduleChange": null | {...}}. '
+            '"v2Mood": "<mood or null>", "v2ScheduleChange": null | {...}, '
+            '"affinityDelta": <int -15..15>, "trustDelta": <int -10..10>, '
+            '"conflictId": "<active conflictId or null>", "tensionDelta": <int -20..20>, '
+            '"v1GoalUpdate": null | {...}, "v2GoalUpdate": null | {...}, '
+            '"v1StanceShift": null | {...}, "v2StanceShift": null | {...}, '
+            '"proposedConflict": null | {"title": "...", "description": "...", "category": "RESOURCE|ZONING|PRICING|RUMOR", "sideALabel": "...", "sideBLabel": "...", "otherVillagerId": "..."}, '
+            '"v1BeliefUpdate": null | {"claim": "...", "source": "...", "confidence": 0.0..1.0, "verified": bool, "debunked": bool}, '
+            '"v2BeliefUpdate": null | {"claim": "...", "source": "...", "confidence": 0.0..1.0, "verified": bool, "debunked": bool}, '
+            '"proposedEvent": null | {"title": "...", "description": "...", "kind": "FESTIVAL|MERCHANT|RUMOR", "zoneId": "...", "durationMinutes": 30..180}}. '
             f"Valid zoneId values: {_VALID_ZONE_LIST}. Valid activity values: {_VALID_ACTIVITY_LIST}. "
             "Each scheduleChange requires startMinute (>= current minute), endMinute (duration 15..180), "
-            "zoneId, activity, description, reason. Return null for scheduleChange if no plan change was agreed."
+            "zoneId, activity, description, reason."
         )
         user_prompt = (
             f"Day {game_day}, minute={game_minute} ({game_minute // 60:02d}:{game_minute % 60:02d})\n"
+            f"{live_world_block}"
             f"v1: {v1.name} ({v1.role}, current mood={v1.mood}, zone={v1.current_zone.value})\n"
             f"v2: {v2.name} ({v2.role}, current mood={v2.mood}, zone={v2.current_zone.value})\n"
             f"Conversation:\n{hist_lines}\n\n"
@@ -670,12 +910,53 @@ class VillageCognitiveClient:
         raw = await self._call_model_with_resilience(system_prompt, user_prompt)
         return parse_npc_conversation_outcome(raw)
 
+    async def generate_dynamic_world_scenario(
+        self,
+        villagers: dict[str, VillagerState],
+        previous_titles: set[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Ask Gemini 4 to invent 3 bespoke fresh MAJOR village conflicts & 6 villager CORE goals on reset."""
+        roster_lines = "\n".join(
+            f"- {v.id}: {v.name} ({v.role}) — {v.personality[:100]}"
+            for v in villagers.values()
+        )
+        avoid_str = ", ".join(sorted(previous_titles or set())) or "none"
+        system_prompt = (
+            f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
+            f"Intent: {CanonicalIntent.PLAN_DAILY_ROUTINE.value}\n"
+            "Generate a fresh, deeply replayable Willowbrook scenario for a brand-new simulation run! "
+            "Invent 3 DISTINCT MAJOR civic/economic/social village conflicts (none repeating the avoided titles) "
+            "and 1 fresh primary CORE objective + 2 CORE interests for each of the 10 villagers. "
+            "Every conflict must pit real opposing villager IDs (2-3 on sideAIds vs 2-3 on sideBIds, disjoint) "
+            "with grounded trade/zoning/pricing/rumor stakes. "
+            "Return ONLY a JSON object with keys: "
+            '{"conflicts": [{"title": "...", "description": "<1-2 sentences>", '
+            '"category": "RESOURCE|ZONING|PRICING|RUMOR", "sideALabel": "...", "sideBLabel": "...", '
+            '"sideAIds": ["<id>"], "sideBIds": ["<id>"], "tension": <40..55>}], '
+            '"villagerGoals": {"<villager_id>": {"coreInterests": ["...", "..."], '
+            '"coreGoalTitle": "...", "coreGoalCategory": "WEALTH|CRAFT|SOCIAL|PEACE|SUPPLY", '
+            '"targetGold": <120..180 or null>, "targetItemId": "<itemId or null>"}}}. '
+            "Valid itemIds: wild_berries, rosemary_sourdough, river_trout, chamomile_tea, hearth_stew, oak_planks, starlight_almanac, glazed_lanterns, linen_cloaks, iron_hinges."
+        )
+        user_prompt = (
+            f"Willowbrook Roster:\n{roster_lines}\n"
+            f"Avoid repeating these previous conflict titles: {avoid_str}\n"
+            "Return valid JSON only."
+        )
+        try:
+            raw = await self._call_model_with_resilience(system_prompt, user_prompt)
+            return _extract_json_dict(raw)
+        except (CognitiveDegradedError, GuardrailBlockedError, Exception) as exc:
+            logger.warning("Dynamic scenario LLM generation fell back to deterministic pool: %s", exc)
+            return None
+
     async def plan_next_day_schedule(
         self,
         villager: VillagerState,
         memories: list[MemoryEntry],
         baseline_schedule: list[ScheduleBlock],
         next_day: int,
+        world_context: WorldContextBrief | None = None,
     ) -> NextDaySchedulePlan | None:
         """Generate a personalized Day N+1 schedule (`PLAN_DAILY_ROUTINE`) grounded in weighted memories."""
         safe_memories = after_tool_callback(
@@ -690,12 +971,15 @@ class VillageCognitiveClient:
             f"- {b.start_minute}-{b.end_minute} ({b.zone_id.value}, {b.activity.value}): {b.description}"
             for b in baseline_schedule
         )
+        live_world_block = _format_world_context_block(world_context)
         system_prompt = (
             f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
             f"Intent: {CanonicalIntent.PLAN_DAILY_ROUTINE.value}\n"
             f"Plan Day {next_day} for {villager.name} ({villager.role}). {villager.personality}\n"
             "Return ONLY a JSON object with keys: "
-            '{"reflection": "<1 sentence reflection on yesterday>", "blocks": ['
+            '{"reflection": "<1 sentence reflection on yesterday>", '
+            '"proposedEvent": null OR {"title": "...", "description": "...", "kind": "FESTIVAL|MERCHANT|RUMOR", "zoneId": "...", "durationMinutes": 30..180}, '
+            '"blocks": ['
             '{"startMinute": 0, "endMinute": 360, "zoneId": "...", "activity": "...", "description": "...", "reason": "..."}'
             "]}.\n"
             f"Valid zoneId values: {_VALID_ZONE_LIST}. Valid activity values: {_VALID_ACTIVITY_LIST}. "
@@ -704,6 +988,7 @@ class VillageCognitiveClient:
         )
         user_prompt = (
             f"Home zone: {villager.home_zone.value} | Work zone: {villager.work_zone.value}\n"
+            f"{live_world_block}"
             f"Baseline routine:\n{base_lines}\n"
             f"Long-term core memories:\n{core_lines}\n"
             f"Key memories from recent days:\n{mem_lines or '- Quiet day in Willowbrook.'}\n\n"
@@ -721,14 +1006,17 @@ class VillageCognitiveClient:
         game_day: int,
         game_minute: int,
         caller_email: str = "system@world-sim.internal",
+        world_context: WorldContextBrief | None = None,
+        group_names: list[str] | None = None,
     ) -> str:
-        """Generate the next natural conversational turn between two nearby villagers."""
+        """Generate the next natural conversational turn between nearby villagers (1-on-1 or roundtable)."""
         if len(history) >= MAX_DIALOGUE_TURNS:
             raise ValueError(f"Dialogue turn cap ({MAX_DIALOGUE_TURNS}) reached (SAIF-DMS)")
 
+        nearby_list = group_names if group_names else [listener.name]
         ctx = build_read_only_village_context(
             villager=speaker,
-            nearby_names=[listener.name],
+            nearby_names=nearby_list,
             game_day=game_day,
             game_minute=game_minute,
             caller_email=caller_email,
@@ -738,15 +1026,26 @@ class VillageCognitiveClient:
         )
         mem_lines = "\n".join(f"- {m['summary']}" for m in safe_memories) or "- Starting a fresh day in Willowbrook."
         hist_lines = "\n".join(f"{who}: {line}" for who, line in history) or "(Conversation just started.)"
+        live_world_block = _format_world_context_block(world_context)
 
         system_prompt = (
             f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
             f"Intent: {CanonicalIntent.NPC_TO_NPC_DIALOGUE.value}\n"
-            f"Speaker: {speaker.name} ({speaker.role}) — {speaker.personality}"
+            f"Speaker: {speaker.name} ({speaker.role}) — {speaker.personality}\n"
+            "Ground your line in the live weather, market prices, your wallet gold, persistent Core Interests, active conflicts, and relationship. "
+            "Do NOT default to bland politeness: if you and the listener sit on opposite sides of an active conflict or disagree on fair prices, "
+            "debate honestly, haggle firmly, or propose a realistic compromise. If you share goals, cooperate or form an alliance. "
+            "Never claim it is sunny during rain/thunderstorm. Keep each line fresh and avoid repeating recent phrases."
+        )
+        group_line = (
+            f"Group gathering participants: {', '.join(group_names)} (addressing {listener.name}).\n"
+            if group_names and len(group_names) > 2
+            else f"Talking with: {listener.name} ({listener.role}, currently {listener.activity_label}).\n"
         )
         user_prompt = (
             f"Time: {ctx['time']} | Location: {ctx['current_zone']} | {speaker.name} is {ctx['activity_label']}.\n"
-            f"Talking with: {listener.name} ({listener.role}, currently {listener.activity_label}).\n"
+            f"{group_line}"
+            f"{live_world_block}"
             f"Recent memories:\n{mem_lines}\n"
             f"Conversation so far:\n{hist_lines}\n\n"
             f"Write {speaker.name}'s next natural spoken line (1-2 short sentences, plain dialogue only)."

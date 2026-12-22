@@ -213,7 +213,44 @@ resource "google_iap_web_cloud_run_service_iam_member" "iap_accessors" {
   member                 = each.value
 }
 
+# Dedicated least-privilege Service Account for programmatic External AI Agents (ADC signJwt -> Direct IAP)
+resource "google_service_account" "agent_player" {
+  account_id   = "sa-world-sim-agent-${var.env}"
+  display_name = "World-Sim External AI Agent Player (${var.env})"
+}
+
+resource "google_cloud_run_v2_service_iam_member" "agent_player_invoker" {
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.gateway.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.agent_player.email}"
+}
+
+resource "google_iap_web_cloud_run_service_iam_member" "agent_player_iap" {
+  count                  = var.enable_direct_iap ? 1 : 0
+  provider               = google-beta
+  project                = var.project_id
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.gateway.name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = "serviceAccount:${google_service_account.agent_player.email}"
+}
+
+# Allow explicit IAP principals to mint short-lived signed JWTs via ADC (zero static keys, WAF-02)
+resource "google_service_account_iam_member" "agent_player_token_creators" {
+  for_each           = toset(var.iap_allowed_principals)
+  service_account_id = google_service_account.agent_player.name
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = each.value
+}
+
 output "gateway_url" {
   description = "HTTPS endpoint for World-Sim Cloud Run gateway (protected by Pattern 1B Direct IAP)."
   value       = google_cloud_run_v2_service.gateway.uri
+}
+
+output "agent_player_service_account" {
+  description = "Least-privilege Service Account for zero-key ADC signJwt programmatic IAP access."
+  value       = google_service_account.agent_player.email
 }

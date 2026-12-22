@@ -57,12 +57,12 @@ def test_health_security_headers_map_state_control_and_reset_endpoints(monkeypat
     monkeypatch.setattr(sim.repo, "list_recent_dialogue", _boom)
     st_resp = client.get("/api/v1/world/state")
     assert st_resp.status_code == 200
-    assert len(st_resp.json()["villagers"]) == 6
+    assert len(st_resp.json()["villagers"]) == 10
 
     m = client.get("/api/v1/world/map")
     assert m.status_code == 200
-    assert m.json()["width"] == 32
-    assert len(m.json()["zones"]) == 8
+    assert m.json()["width"] == 40
+    assert len(m.json()["zones"]) == 12
 
     ctrl = client.post("/api/v1/world/control", json={"speed": 2}, headers={"X-Idempotency-Key": "ctrl-1"})
     assert ctrl.status_code == 200
@@ -195,6 +195,6 @@ def test_websocket_world_initial_snapshot_and_ping(monkeypatch) -> None:
     with client.websocket_connect("/ws/world") as ws:
         msg = ws.receive_json()
         assert msg["type"] == "world_snapshot"
-        assert len(msg["snapshot"]["villagers"]) == 6
+        assert len(msg["snapshot"]["villagers"]) == 10
         ws.send_text("ping")
         assert ws.receive_json() == {"type": "pong"}

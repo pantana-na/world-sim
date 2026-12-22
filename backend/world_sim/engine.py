@@ -157,6 +157,7 @@ from world_sim.village_map import TILE_DOOR, ZONE_BY_ID, astar_path, build_villa
 logger = logging.getLogger("world_sim.engine")
 
 NPC_CONVERSATION_COOLDOWN_MINS = 120
+PAIR_CONVERSATION_COOLDOWN_MINS = 300
 MAX_CONCURRENT_CONVERSATIONS = 3
 NPC_CONVERSATION_TURNS = 2
 MAX_CACHED_DIALOGUE = 40
@@ -244,6 +245,7 @@ class VillageSimulation:
         }
         self._villager_active_day: dict[str, int] = {}
         self._memory_cache: dict[str, list[MemoryEntry]] = {}
+        self._last_pair_conversation_minute: dict[tuple[str, str], int] = {}
         self._pending_replan_day: int | None = None
         self._day_weather_counts: dict[WeatherType, int] = {}
         self._villager_events_by_day: dict[int, int] = {}
@@ -840,12 +842,17 @@ class VillageSimulation:
                 return list(cached[:safe_limit])
             epoch = self._world_epoch
 
-        fetched = await self._repo_call(
-            self.repo.list_memories,
-            self.world_id,
-            villager_id,
-            max(safe_limit, 30),
-        )
+        try:
+            fetched = await self._repo_call(
+                self.repo.list_memories,
+                self.world_id,
+                villager_id,
+                max(safe_limit, 30),
+            )
+        except Exception as exc:
+            # v2.19: Degrade safely on transient Firestore list_memories timeout instead of aborting chat/replan.
+            logger.warning("list_memories failed safely for %s: %s", villager_id, exc)
+            return []
         async with self._lock:
             if self._world_epoch == epoch:
                 self._memory_cache[villager_id] = list(fetched[:MAX_CACHED_MEMORIES_PER_VILLAGER])
@@ -1075,6 +1082,7 @@ class VillageSimulation:
         self._recent_dialogue.clear()
         self._villager_active_day.clear()
         self._memory_cache.clear()
+        self._last_pair_conversation_minute.clear()
         self._pending_replan_day = None
         self.repo.clear_world(self.world_id)
         self.run_id = new_run_id()
@@ -1105,6 +1113,7 @@ class VillageSimulation:
             self._recent_dialogue.clear()
             self._villager_active_day.clear()
             self._memory_cache.clear()
+            self._last_pair_conversation_minute.clear()
             self._pending_replan_day = None
             self.run_id = new_run_id()
             self._saved_seq = 0
@@ -1732,11 +1741,16 @@ class VillageSimulation:
                             continue
                         if (now_total - b.last_conversation_minute) < NPC_CONVERSATION_COOLDOWN_MINS:
                             continue
+                        pair_key = canonical_pair(a.id, b.id)
+                        last_pair_min = self._last_pair_conversation_minute.get(pair_key, -10000)
+                        if (now_total - last_pair_min) < PAIR_CONVERSATION_COOLDOWN_MINS:
+                            continue
                         dist = abs(a.position.x - b.position.x) + abs(a.position.y - b.position.y)
                         if dist <= 3:
                             proximity_pairs.append((a.id, b.id))
                             a.last_conversation_minute = now_total
                             b.last_conversation_minute = now_total
+                            self._last_pair_conversation_minute[pair_key] = now_total
                             self._record_villager_action_locked(a, "npc_chat")
                             self._record_villager_action_locked(b, "npc_chat")
                             break
@@ -2552,8 +2566,12 @@ class VillageSimulation:
                 snap_to_save = self.get_snapshot(for_save=True)
 
         if snap_to_save is not None:
-            await self._repo_call(self.repo.append_dialogue, self.world_id, player_turn)
-            await self._repo_call(self.repo.append_dialogue, self.world_id, npc_turn)
+            for turn_to_save in (player_turn, npc_turn):
+                try:
+                    await self._repo_call(self.repo.append_dialogue, self.world_id, turn_to_save)
+                except Exception as exc:
+                    # v2.19: Retain player chat turn in RAM ring buffer & snapshot on transient Firestore timeout.
+                    logger.warning("append_dialogue failed safely in player chat: %s", exc)
             await self.append_memory_cached(
                 MemoryEntry(
                     memoryId=f"mem-{uuid.uuid4().hex[:10]}",

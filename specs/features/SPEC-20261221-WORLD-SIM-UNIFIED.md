@@ -685,6 +685,19 @@ sequenceDiagram
   - Emitted `rumor_dismissed_low_trust` audit events (`category="civic"`) when `trust < 25` blocks an unverified rumor, and included `stipendRecipients` in `apply_daily_fiscal_policy_and_sinks` return/audit payload plus recipient `known_gossip`.
 - **Unit Tests:** `tests/unit/test_v218_entity_resolution_and_exhaustion.py`.
 
+### Completed Autonomous Stabilization Increment (`v2.19` — Branch `fix/sim-loop-v2.19-realism-stability`, Strictly Bug Fixes, Realism & Stability — Zero New Features)
+- **Step 2.19-1 (Emotion Desync & Stability — `living_world.py`, `engine.py`, `market_and_conflicts.py`, `agent.py`):**
+  - Fixed `BUG-V218-01` (sleeping award `defiant` @ `+45` desync on Nora D10 `18:00`): `apply_valence_boost` now resets stale negative moods to `"content"` whenever `emotion_valence >= 10`.
+  - Wrapped `list_memories` (`list_memories_cached`) and `append_dialogue` (`handle_player_chat`) in safe `try/except Exception` handling so transient Firestore 5s timeouts degrade cleanly without aborting chats or replans.
+  - Added word-boundary `truncate_clean` helper and applied it to dynamic Caravan & Guild `BulletinPost`/`WorldEvent` strings so notices never chop mid-word (`"...2g dut"`) or violate Pydantic `max_length`.
+  - Bumped `plan_next_day_schedule` `timeout_override` `18.0s → 20.0s`.
+- **Step 2.19-2 (Dialogue & Belief Realism — `engine.py`, `market_and_conflicts.py`, `agent.py`):**
+  - Eliminated weather-mention fatigue (`51.7%` of `v2.18` turns) by instructing `generate_npc_dialogue_turn` to stay consistent with weather without mentioning it unless a thunderstorm disrupts them or the partner brings it up.
+  - Added `PAIR_CONVERSATION_COOLDOWN_MINS = 300` (5 in-game hours, reset on world reset) so the same two villagers stop rehashing 1-on-1 chats `4×/day` and mingle across the 10-person cast.
+  - Updated `summarize_market_for_prompt` to cover all 10 goods with producer first names (e.g., `Rosemary Sourdough(Clara)=13g`) so villagers stop misattributing shopkeeper prices.
+  - Tightened `evaluate_npc_conversation_outcome` belief prompt to ignore mundane routine price quotes and reserve `debunked=true` for directly contradicted false claims.
+- **Unit Tests:** `tests/unit/test_v219_realism_and_stability.py`.
+
 ### Queued Hardening Increment (`v1.3` — Pending `GATE_2A_PRE_CODE`)
 - **Step 1 (`WAF-01`, `SAIF-EDH`):** Implement `backend/world_sim/telemetry.py` (W3C `traceparent` / `X-Cloud-Trace-Context` OTel middleware + DLP-safe `CloudJsonLogFormatter` + `X-Trace-Id` header).
   - **Unit Tests:** Verify `traceparent` extraction, JSON Cloud Logging schema, `X-Trace-Id` header, and PII scrubbing.

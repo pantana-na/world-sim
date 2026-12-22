@@ -17,6 +17,7 @@ from world_sim.living_world import (
     friendly_entity_name,
     lookup_directed_affinity,
     lookup_directed_trust,
+    truncate_clean,
 )
 from world_sim.models import (
     AlliancePact,
@@ -1230,12 +1231,17 @@ def archive_stale_emergent_conflicts(conflicts: list[VillageConflict], current_d
 
 
 def summarize_market_for_prompt(market: MarketState) -> str:
-    parts = [
-        f"{ITEM_BY_ID[iid].name}={entry.current_price}g({entry.trend.lower()},sup={entry.village_supply})"
-        for iid, entry in market.prices.items()
-        if iid in ITEM_BY_ID
-    ]
-    return "; ".join(parts[:6])
+    """v2.19: Compact market pulse including producer first names so villagers never misattribute goods."""
+    producer_by_item = {iid: friendly_entity_name(vid) for vid, iid in VILLAGER_SIGNATURE_ITEM.items()}
+    parts: list[str] = []
+    for iid, entry in market.prices.items():
+        if iid not in ITEM_BY_ID:
+            continue
+        maker = producer_by_item.get(iid)
+        maker_tag = f"({maker})" if maker else ""
+        trend_tag = f"{entry.trend.lower()}," if entry.trend in ("RISING", "FALLING") else ""
+        parts.append(f"{ITEM_BY_ID[iid].name}{maker_tag}={entry.current_price}g({trend_tag}sup={entry.village_supply})")
+    return "; ".join(parts[:10])
 
 
 def summarize_conflicts_for_villager(
@@ -2104,8 +2110,11 @@ def contribute_to_project(
         active_events.append(
             WorldEvent(
                 eventId=_new_id(f"evt-proj-d{day}"),
-                title=f"Grand Opening: {project.title}",
-                description=f"Willowbrook celebrates completing {project.title} thanks to {', '.join(project.contributors[:5])}!",
+                title=truncate_clean(f"Grand Opening: {project.title}", 100),
+                description=truncate_clean(
+                    f"Willowbrook celebrates completing {project.title} thanks to {', '.join(project.contributors[:5])}!",
+                    240,
+                ),
                 kind="FESTIVAL",
                 zoneId=ZoneId.TOWN_SQUARE,
                 day=day,
@@ -2119,8 +2128,11 @@ def contribute_to_project(
             BulletinPost(
                 postId=f"post-project-{project.project_id[-6:]}-d{day}",
                 author="Willowbrook Guild Council",
-                title=f"🏗️ Landmark Completed: {project.title}!"[:80],
-                body=f"Contributors ({', '.join(project.contributors[:6])}) completed {project.title}! {project.reward_buff}."[:280],
+                title=truncate_clean(f"🏗️ Landmark Completed: {project.title}!", 80),
+                body=truncate_clean(
+                    f"Contributors ({', '.join(project.contributors[:6])}) completed {project.title}! {project.reward_buff}.",
+                    280,
+                ),
                 zoneId=ZoneId.TOWN_SQUARE,
                 day=day,
                 gameMinute=game_minute,
@@ -2323,7 +2335,7 @@ def execute_caravan_exports(
         gross_total += gross
         duty_total += duty
         budget -= gross
-        notes.append(f"{seller.name} exported {max_sell}× {ITEM_BY_ID[sig].name} for {gross}g ({duty}g duty)")
+        notes.append(f"{seller.name} {max_sell}× {ITEM_BY_ID[sig].name} ({gross}g)")
 
     market.total_money_supply_gold = compute_total_money_supply(villagers, player_gold, market)
     return gross_total, duty_total, notes
@@ -2356,15 +2368,15 @@ def maybe_spawn_traveling_caravan(
             player_gold=player_gold,
         )
         if gross > 0:
-            export_note = f" Purchased {gross}g in local exports ({duty}g stall duty to Treasury): {'; '.join(exp_notes[:3])}."
+            export_note = f" Bought {gross}g exports ({duty}g duty): {', '.join(exp_notes[:3])}."
     evt = WorldEvent(
         eventId=caravan_id,
         title="🐪 Silk & Spice Traveling Merchant Caravan",
-        description=(
-            "Regional caravan traders set up colorful wagons in Town Square, eagerly bidding on "
-            "Willowbrook's handmade lanterns, linen cloaks, iron hinges, and smoked trout!"
-            + export_note
-        )[:240],
+        description=truncate_clean(
+            "Regional caravan traders set up wagons in Town Square, bidding on handmade lanterns, cloaks, ironwork, and trout!"
+            + export_note,
+            240,
+        ),
         kind="MERCHANT",
         zoneId=ZoneId.TOWN_SQUARE,
         day=day,
@@ -2382,11 +2394,12 @@ def maybe_spawn_traveling_caravan(
         BulletinPost(
             postId=f"post-caravan-d{day}",
             author="Caravan Master Tariq's Guild",
-            title=f"🐪 Day {day} Traveling Caravan Arrives!",
-            body=(
-                "Out-of-town merchants are bidding briskly for Willowbrook lanterns, cloaks, planks & ironwork in Town Square!"
-                + export_note
-            )[:280],
+            title=truncate_clean(f"🐪 Day {day} Traveling Caravan Arrives!", 80),
+            body=truncate_clean(
+                "Out-of-town merchants are bidding for Willowbrook lanterns, cloaks, planks & ironwork in Town Square!"
+                + export_note,
+                280,
+            ),
             zoneId=ZoneId.TOWN_SQUARE,
             day=day,
             gameMinute=game_minute,

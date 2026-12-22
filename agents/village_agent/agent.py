@@ -1104,9 +1104,10 @@ class VillageCognitiveClient:
             "conflict tensionDelta (-20..+20), optional emergent goal updates, "
             "optional stanceShift (when a villager is persuaded, betrayed, or shifts loyalty on a conflict), "
             "optional proposedConflict (when a concrete new dispute erupts over pricing, wealth gaps, or false rumors), "
-            "belief fact-checks (whenever a speaker makes a concrete claim/rumor about a price hike, overdue debt, embargo, "
-            "shortage, or rival's conduct, record it in v1BeliefUpdate/v2BeliefUpdate with accurate source villagerId and confidence; "
-            "set verified=true if confirmed or debunked=true if clearly contradicted!), schedule changes, and optional events. "
+            "belief fact-checks (record v1BeliefUpdate/v2BeliefUpdate ONLY for noteworthy claims, rumors, shortages, overdue debts, "
+            "embargoes, or rival accusations—NOT mundane routine price quotes already visible in Live Market! Use canonical "
+            "villagerId in source; set verified=true if confirmed, or debunked=true ONLY when a specific neighbor's false claim "
+            "is directly contradicted by evidence, not normal price swings!), schedule changes, and optional events. "
             "Return ONLY a JSON object with keys: "
             '{"v1Mood": "<mood or null>", "v1ScheduleChange": null | {...}, '
             '"v2Mood": "<mood or null>", "v2ScheduleChange": null | {...}, '
@@ -1244,7 +1245,7 @@ class VillageCognitiveClient:
             actor_ids=[villager.id],
             day=next_day,
             game_minute=0,
-            timeout_override=18.0,
+            timeout_override=20.0,
             max_output_tokens_override=2048,
         )
         return parse_next_day_schedule_plan(raw)
@@ -1284,7 +1285,7 @@ class VillageCognitiveClient:
             f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
             f"Intent: {CanonicalIntent.NPC_TO_NPC_DIALOGUE.value}\n"
             f"Speaker: {speaker.name} ({speaker.role}) — {speaker.personality}\n"
-            "Ground your line in the live weather, market prices, your wallet gold, persistent Core Interests, active conflicts, and relationship. "
+            "Ground your line in live market prices (noting the exact shopkeeper who makes each item), your wallet gold, persistent Core Interests, active conflicts, and relationship. "
             "Do NOT default to bland politeness: match your exact tone to your relationship tier, emotional valence, "
             "economic strain, and active conflicts. If marked HOSTILE/EMBARGOED, be terse, guarded, or blunt and refuse "
             "favors or casual warmth; if RIVAL or opposing on an active conflict, press your grievance or haggle sharply; "
@@ -1292,7 +1293,9 @@ class VillageCognitiveClient:
             "if valence is deeply negative (<= -30), sound irritable or weary even with friends; if allied and calm, cooperate. "
             "Respect 2D archetypes: if 'Grudging Respect' (low affinity, high trust), stay cool but acknowledge their reliability; "
             "if 'Wary Friend' (high affinity, low trust), stay chatty yet skeptical of promises, rumors, or lending coin. "
-            "Never claim it is sunny during rain/thunderstorm. Keep each line fresh and avoid repeating recent phrases."
+            "Stay consistent with the live weather (never contradict it), but do NOT mention rain, breeze, gale, storm, sunshine, "
+            "fog, or weather at all unless a thunderstorm is actively disrupting you or the other person just brought it up—open "
+            "directly with the concrete topic (craft, coin, debt, price, rumor, conflict, or errand). Keep each line fresh and avoid repeating recent phrases."
         )
         group_line = (
             f"Group gathering participants: {', '.join(group_names)} (addressing {listener.name}).\n"

@@ -550,8 +550,33 @@ def relationship_archetype(affinity: int, trust: int) -> str:
     return relationship_label(affinity)
 
 
+_NEGATIVE_MOOD_WORDS: frozenset[str] = frozenset(
+    {
+        "hungry", "exhausted", "stressed", "frustrated", "anxious", "bitter",
+        "angry", "defiant", "tense", "guarded", "lonely", "resentful", "sad",
+        "worried", "annoyed", "upset", "irritable", "weary", "skeptical",
+        "suspicious", "disappointed", "wary", "concerned", "tired",
+    }
+)
+
+
+def truncate_clean(text: str, max_len: int) -> str:
+    """v2.19: Truncate text at a word boundary (with ellipsis when shortened) so internal posts never chop mid-word."""
+    if max_len <= 0:
+        return ""
+    s = " ".join(text.split())
+    if len(s) <= max_len:
+        return s
+    if max_len <= 3:
+        return s[:max_len]
+    cut = s[: max_len - 1].rsplit(" ", 1)[0].rstrip(",;:-–— ")
+    if len(cut) < max_len // 2:
+        cut = s[: max_len - 1].rstrip()
+    return f"{cut}…"
+
+
 def apply_valence_boost(villager: VillagerState, delta: int, *, floor: int | None = None) -> int:
-    """v2.16 BUG-V215-02: Apply an emotion valence boost while respecting severe hunger/exhaustion caps."""
+    """v2.16/v2.19 BUG-V215-02/V218-01: Apply an emotion valence boost with physiology caps & stale-mood sync."""
     val = villager.emotion_valence + int(delta)
     if floor is not None:
         val = max(val, int(floor))
@@ -560,6 +585,9 @@ def apply_valence_boost(villager: VillagerState, delta: int, *, floor: int | Non
     if villager.needs.energy <= 20 and villager.activity != ActivityType.SLEEPING:
         val = min(val, -12)
     villager.emotion_valence = max(-100, min(100, val))
+    # Never leave a stale negative mood (e.g. 'defiant' while napping at award time) paired with valence >= 10.
+    if villager.emotion_valence >= 10 and villager.mood.strip().lower() in _NEGATIVE_MOOD_WORDS:
+        villager.mood = "content"
     return villager.emotion_valence
 
 

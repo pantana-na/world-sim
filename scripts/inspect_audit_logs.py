@@ -181,7 +181,7 @@ class _FirestoreRestReader:
             token = res.get("nextPageToken")
             if not token:
                 break
-        out.sort(key=lambda e: int(e.get("seq") or 0))
+        out.sort(key=lambda e: (str(e.get("recordedAt") or ""), int(e.get("seq") or 0)))
         return out[:limit]
 
 
@@ -254,7 +254,9 @@ class _AuditReader:
         )
         if limit > 0:
             q = q.limit(limit)
-        return [doc.to_dict() or {"eventId": doc.id} for doc in q.stream(timeout=60.0)]
+        docs = [doc.to_dict() or {"eventId": doc.id} for doc in q.stream(timeout=60.0)]
+        docs.sort(key=lambda e: (str(e.get("recordedAt") or ""), int(e.get("seq") or 0)))
+        return docs
 
 
 def _filter_events(events: list[dict[str, Any]], args: argparse.Namespace) -> list[dict[str, Any]]:

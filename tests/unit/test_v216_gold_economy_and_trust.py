@@ -232,9 +232,12 @@ def test_bug_v215_01_02_03_04_fixes() -> None:
     )
     apply_conflict_tension_delta(c, delta=4, day=5)
     assert c.status == "COMPROMISED" and c.tension == 30  # Same-day truce blocked minor drift
+    # v2.25 BUG-V224-02: Extended truce shield protects COMPROMISED for 4 days (days 5..8) against minor drift
     apply_conflict_tension_delta(c, delta=8, day=6)
+    assert c.status == "COMPROMISED" and c.tension == 30
+    apply_conflict_tension_delta(c, delta=8, day=9)
     assert c.status == "COMPROMISED" and c.tension == 38  # Below 45 hysteresis -> stays COMPROMISED
-    apply_conflict_tension_delta(c, delta=10, day=6)
+    apply_conflict_tension_delta(c, delta=10, day=9)
     assert c.status == "ACTIVE" and c.tension == 48
 
     # BUG-V215-04: StateDiffTracker emits diff when forward/reverse shift in opposite directions keeping average equal

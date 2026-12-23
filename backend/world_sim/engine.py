@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import uuid
@@ -28,6 +29,7 @@ from world_sim.civic_dynamics import (
     evaluate_trade_relationship_policy,
     execute_conflict_lobbying_or_town_vote,
     generate_dynamic_scenario_fallback,
+    maybe_dissolve_broken_alliances,
     maybe_form_village_alliances,
     maybe_run_autonomous_town_vote,
     run_village_steward_election,
@@ -169,7 +171,7 @@ RESET_IO_TIMEOUT_SEC = 25.0
 PLAYER_DAILY_ACTION_LIMITS: dict[str, int] = {
     "conflict_side": 1,
     "conflict_mediate": 1,
-    "chat": 8,
+    "chat": 8,  # Applies to legacy REST /chat; Vertex AI Gemini Live (/ws/live/*) has NO conversation count cap.
     "gift": 2,
     "market_trade": 4,
     "bulletin_post": 1,
@@ -180,6 +182,9 @@ PLAYER_DAILY_ACTION_LIMITS: dict[str, int] = {
     "inject_event": 2,
     "set_weather": 2,
 }
+
+LIVE_DAILY_AFFINITY_DELTA_CAP = 25
+LIVE_DAILY_TRUST_DELTA_CAP = 25
 
 VILLAGER_DAILY_ACTION_LIMITS: dict[str, int] = {
     "npc_chat": 4,
@@ -253,6 +258,9 @@ class VillageSimulation:
         self._emergent_conflicts_by_day: dict[int, int] = {}
         self._day_dialogue_count: int = 0
         self._last_autonomous_vote_day: int | None = None
+        self._pending_tabloid_job: tuple[int, dict[str, Any]] | None = None
+        self._pending_season_refresh_day: int | None = None
+        self._live_session_prev_state: dict[str, dict[str, tuple[ActivityType, str]]] = {}
         self.on_snapshot_updated: Callable[[WorldSnapshot], Awaitable[None]] | None = None
 
         loaded = self.repo.load_snapshot(self.world_id)
@@ -319,6 +327,12 @@ class VillageSimulation:
             except Exception as exc:
                 # v2.20: Never block container startup on a transient dialogue-history read timeout.
                 logger.warning("Startup list_recent_dialogue failed safely: %s", exc)
+            # v2.25 BUG-V224-03: Persist an incremented savedSeq snapshot immediately on resume so an outgoing
+            # Cloud Run revision's delayed shutdown flush cannot clobber the incoming instance's state.
+            try:
+                self._save_snapshot_sync(self.get_snapshot(for_save=True), observe=False)
+            except Exception as exc:
+                logger.warning("Startup resume fence snapshot save failed safely: %s", exc)
         else:
             self.day = 1
             self.game_minute = 360  # 06:00 AM
@@ -1113,6 +1127,9 @@ class VillageSimulation:
         self._memory_cache.clear()
         self._last_pair_conversation_minute.clear()
         self._pending_replan_day = None
+        self._pending_tabloid_job = None
+        self._pending_season_refresh_day = None
+        self._live_session_prev_state.clear()
         self.repo.clear_world(self.world_id)
         self.run_id = new_run_id()
         self._saved_seq = 0
@@ -1144,6 +1161,9 @@ class VillageSimulation:
             self._memory_cache.clear()
             self._last_pair_conversation_minute.clear()
             self._pending_replan_day = None
+            self._pending_tabloid_job = None
+            self._pending_season_refresh_day = None
+            self._live_session_prev_state.clear()
             self.run_id = new_run_id()
             self._saved_seq = 0
             self.day = 1
@@ -1255,13 +1275,16 @@ class VillageSimulation:
         self.player_avatar.current_zone = find_zone_for_coord(nxt)
 
     def _record_dialogue_count_locked(self, turn_day: int, count: int = 1) -> None:
-        """v2.23 BUG-V222-01: Keep Chronicle dialogue counts exact when an in-flight LLM turn finishes after midnight."""
+        """v2.23 BUG-V222-01 / v2.25: Keep Chronicle dialogue counts exact (including tabloid editions without regex)."""
         if turn_day == self.day:
             self._day_dialogue_count += count
             return
         for idx in range(len(self.chronicle) - 1, -1, -1):
             ed = self.chronicle[idx]
             if ed.day == turn_day:
+                updates: dict[str, Any] = {}
+                if ed.dialogue_count is not None:
+                    updates["dialogue_count"] = ed.dialogue_count + count
                 marker = " recorded exchange"
                 pos = ed.summary.find(marker)
                 if pos > 0:
@@ -1274,8 +1297,9 @@ class VillageSimulation:
                         after = pos + len(marker) + (
                             1 if ed.summary[pos + len(marker) : pos + len(marker) + 1] == "s" else 0
                         )
-                        new_summary = f"{ed.summary[:num_start]}{new_n} recorded {word}{ed.summary[after:]}"
-                        self.chronicle[idx] = ed.model_copy(update={"summary": new_summary})
+                        updates["summary"] = f"{ed.summary[:num_start]}{new_n} recorded {word}{ed.summary[after:]}"
+                if updates:
+                    self.chronicle[idx] = ed.model_copy(update=updates)
                 break
 
     def _on_day_rollover_locked(self, prev_day: int) -> None:
@@ -1310,7 +1334,52 @@ class VillageSimulation:
         self._day_dialogue_count = 0
         self.player_avatar.daily_action_day = self.day
         self.player_avatar.daily_action_counts = {}
+        self.player_avatar.live_rel_delta_day = self.day
+        self.player_avatar.live_aff_delta_by_villager = {}
+        self.player_avatar.live_trust_delta_by_villager = {}
         self.chronicle = [*self.chronicle, edition][-10:]
+        # v2.25 BUG-V224-04: Dissolve any coalition pact whose members have turned hostile or lost trust.
+        dissolved_pacts = maybe_dissolve_broken_alliances(
+            villagers=self.villagers,
+            relationships=self.relationships,
+            alliances=self.alliances,
+            bulletin_board=self.bulletin_board,
+            day=self.day,
+            game_minute=0,
+        )
+        # v2.25: Capture compact grounded daily facts for async playful cozy-tabloid Chronicle rewrite.
+        sorted_wallets = sorted(self.villagers.values(), key=lambda v: v.gold)
+        overdue_loans = [
+            f"{villager_names.get(ln.borrower_id, ln.borrower_id)} owes {villager_names.get(ln.lender_id, ln.lender_id)} {ln.amount_gold + ln.interest_gold}g (since D{ln.issued_day})"
+            for ln in self.community_loans
+            if ln.status == "ACTIVE" and (self.day - ln.issued_day) >= 3
+        ][:3]
+        recent_quotes = [
+            f"{t.speaker_name}: \"{t.text[:110]}\""
+            for t in list(self._recent_dialogue)[-8:]
+            if t.game_day == prev_day
+        ][-3:]
+        hostile_edges = [
+            f"{villager_names.get(e.source_id, e.source_id)} & {villager_names.get(e.target_id, e.target_id)} ({e.label}, aff {e.affinity:+d}, trust {e.trust})"
+            for e in sorted(self.relationships, key=lambda x: x.affinity)[:2]
+            if e.affinity <= -15
+        ]
+        self._pending_tabloid_job = (
+            prev_day,
+            {
+                "dialogueCount": edition.dialogue_count or 0,
+                "richest": f"{sorted_wallets[-1].name} ({sorted_wallets[-1].gold}g)" if sorted_wallets else None,
+                "poorest": f"{sorted_wallets[0].name} ({sorted_wallets[0].gold}g)" if sorted_wallets else None,
+                "treasuryGold": self.market.treasury_gold,
+                "inflationIndex": round(self.market.inflation_index, 2),
+                "hotConflicts": [f"{c.title} (tension {c.tension}/100, {c.status})" for c in hot_conflicts[:2]],
+                "dissolvedAlliances": [p.name for p in dissolved_pacts],
+                "overdueLoans": overdue_loans,
+                "topRivalries": hostile_edges,
+                "recentBulletins": [p.title for p in self.bulletin_board if p.day >= prev_day][-4:],
+                "overheardQuotes": recent_quotes,
+            },
+        )
         for v in self.villagers.values():
             v.daily_action_day = self.day
             v.daily_action_counts = {}
@@ -1380,10 +1449,13 @@ class VillageSimulation:
         season_day = ((self.day - 1) % 10) + 1
         if self.day > 1 and season_day == 1:
             self._endorsed_steward_id = None
+            for v in self.villagers.values():
+                v.season_craft_xp = 0
             majors = [c for c in self.conflicts if c.scope == "MAJOR"]
             active_majors = [c for c in majors if c.status not in ("RESOLVED", "COMPROMISED")]
             resolved_majors = [c for c in majors if c.status in ("RESOLVED", "COMPROMISED")]
             if not active_majors:
+                self._pending_season_refresh_day = self.day
                 prior = set(self._last_reset_conflict_titles) | {c.title for c in self.conflicts}
                 fresh_majors, _arc = generate_dynamic_scenario_fallback(
                     self.villagers, previous_titles=prior, day=self.day
@@ -1841,6 +1913,8 @@ class VillageSimulation:
     async def step_async(self, ticks: int = 1) -> tuple[list[tuple[str, str]], WorldSnapshot]:
         """Thread/task-safe async simulation tick that offloads snapshot writes & midnight re-planning."""
         replan_day: int | None = None
+        tabloid_job: tuple[int, dict[str, Any]] | None = None
+        season_refresh_day: int | None = None
         async with self._lock:
             pairs = self.step_deterministic(ticks=ticks, persist=False)
             should_persist = self._dirty_snapshot and not self._shutting_down
@@ -1850,8 +1924,22 @@ class VillageSimulation:
                 replan_day = self._pending_replan_day
                 self._last_planned_day = replan_day
                 self._pending_replan_day = None
+            if self._pending_tabloid_job is not None:
+                tabloid_job = self._pending_tabloid_job
+                self._pending_tabloid_job = None
+            if self._pending_season_refresh_day is not None:
+                season_refresh_day = self._pending_season_refresh_day
+                self._pending_season_refresh_day = None
         if replan_day is not None:
             self.schedule_next_day_replanning(replan_day)
+        if tabloid_job is not None:
+            t_task = asyncio.create_task(self.rewrite_chronicle_tabloid_async(tabloid_job[0], tabloid_job[1]))
+            self._active_tasks.add(t_task)
+            t_task.add_done_callback(self._active_tasks.discard)
+        if season_refresh_day is not None:
+            s_task = asyncio.create_task(self.refresh_season_conflicts_async(season_refresh_day))
+            self._active_tasks.add(s_task)
+            s_task.add_done_callback(self._active_tasks.discard)
         if should_persist:
             try:
                 await self._save_snapshot_async(snap)
@@ -2140,6 +2228,7 @@ class VillageSimulation:
                     speakerId=speaker_state.id,
                     speakerName=speaker_state.name,
                     listenerId=listener_state.id,
+                    groupParticipants=list(active_ids) if len(active_ids) > 2 else None,
                     text=line,
                     gameDay=cur_day,
                     gameMinute=cur_min,
@@ -2259,6 +2348,7 @@ class VillageSimulation:
 
                 # Single dual-participant reaction call for mood, attitude, beliefs, events & schedule adaptation
                 outcome = None
+                extra_group_outcomes: dict[str, tuple[Any, str, bool]] = {}
                 if v1_copy and v2_copy and self.cognitive.can_attempt_background_cognition():
                     try:
                         outcome = await self.cognitive.evaluate_npc_conversation_outcome(
@@ -2271,6 +2361,25 @@ class VillageSimulation:
                         )
                     except (CognitiveDegradedError, GuardrailBlockedError) as exc:
                         logger.warning("NPC outcome evaluation skipped safely (%s <-> %s): %s", v1_id, v2_id, exc)
+                    # v2.25 BUG-V224-06: Also evaluate 3rd/4th roundtable participants so they get mood/belief/goal/plan updates!
+                    if len(active_ids) > 2:
+                        extra_copies = [
+                            self.villagers[pid].model_copy(deep=True)
+                            for pid in active_ids[2:]
+                            if pid in self.villagers
+                        ]
+                        if extra_copies:
+                            try:
+                                extra_group_outcomes = await self.cognitive.evaluate_group_conversation_outcomes(
+                                    participants=extra_copies,
+                                    transcript=history,
+                                    game_day=cur_day,
+                                    game_minute=cur_min,
+                                    includes_player=False,
+                                    world_context=outcome_ctx,
+                                )
+                            except Exception as exc:
+                                logger.warning("Extra group participant outcome eval skipped safely: %s", exc)
 
                 adaptation_notes: list[tuple[str, str]] = []
                 async with self._lock:
@@ -2409,6 +2518,20 @@ class VillageSimulation:
                             apply_goal_update(self.villagers[v2_id], outcome.v2_goal_update, cur_day)
                             apply_stance_shift(self.conflicts, v2_id, outcome.v2_stance_shift)
 
+                    for extra_id, (extra_rx, _extra_summ, _extra_secret) in extra_group_outcomes.items():
+                        extra_v = self.villagers.get(extra_id)
+                        if extra_v is None:
+                            continue
+                        ev_val_x = max(-14, min(14, (extra_rx.affinity_delta * 2) - (extra_rx.tension_delta // 2)))
+                        ad_x, note_x = self._apply_villager_reaction_locked(
+                            extra_v, extra_rx.mood, extra_rx.schedule_change, cur_min, event_valence=ev_val_x
+                        )
+                        if ad_x and note_x:
+                            adaptation_notes.append((extra_id, note_x))
+                        self._apply_belief_update_locked(extra_v, extra_rx.belief_update, v1_id, cur_day)
+                        apply_goal_update(extra_v, extra_rx.goal_update, cur_day)
+                        apply_stance_shift(self.conflicts, extra_id, extra_rx.stance_shift)
+
                     # v2.14/v2.16: Bounded gossip spillover (<= 1/day) — listener only absorbs venting if they TRUST venter (>= 40)!
                     if v1_id in self.villagers and v2_id in self.villagers:
                         for venter_id, listener_id in ((v1_id, v2_id), (v2_id, v1_id)):
@@ -2533,6 +2656,436 @@ class VillageSimulation:
                     logger.warning("Failed to persist post-conversation snapshot")
                 await self._notify_snapshot(snap_to_save)
         return produced
+
+    def _apply_live_relationship_delta_locked(
+        self,
+        villager_id: str,
+        *,
+        delta_affinity: int,
+        delta_trust: int,
+        gossip: str,
+        secret: bool = False,
+    ) -> tuple[int, int, bool]:
+        """v2.25: Apply a Live conversation relationship delta clamped to ±25/villager/day (returns eff_aff, eff_trust, capped)."""
+        pa = self.player_avatar
+        if pa.live_rel_delta_day != self.day:
+            pa.live_rel_delta_day = self.day
+            pa.live_aff_delta_by_villager = {}
+            pa.live_trust_delta_by_villager = {}
+        used_aff = int(pa.live_aff_delta_by_villager.get(villager_id, 0))
+        used_trust = int(pa.live_trust_delta_by_villager.get(villager_id, 0))
+        clamped_in_aff = max(-15, min(15, int(delta_affinity)))
+        clamped_in_trust = max(-10, min(10, int(delta_trust)))
+        new_aff = max(-LIVE_DAILY_AFFINITY_DELTA_CAP, min(LIVE_DAILY_AFFINITY_DELTA_CAP, used_aff + clamped_in_aff))
+        new_trust = max(-LIVE_DAILY_TRUST_DELTA_CAP, min(LIVE_DAILY_TRUST_DELTA_CAP, used_trust + clamped_in_trust))
+        eff_aff = new_aff - used_aff
+        eff_trust = new_trust - used_trust
+        capped = (eff_aff != clamped_in_aff) or (eff_trust != clamped_in_trust)
+        pa.live_aff_delta_by_villager[villager_id] = new_aff
+        pa.live_trust_delta_by_villager[villager_id] = new_trust
+        if secret and eff_aff < 0:
+            adjust_directed_relationship(
+                self.relationships,
+                villager_id,
+                "player",
+                delta_affinity=eff_aff,
+                delta_trust=eff_trust,
+                gossip=gossip,
+                secret=True,
+                count_interaction=True,
+            )
+        else:
+            adjust_relationship(
+                self.relationships,
+                "player",
+                villager_id,
+                delta_affinity=eff_aff,
+                delta_trust=eff_trust,
+                gossip=gossip,
+            )
+        return eff_aff, eff_trust, capped
+
+    async def begin_live_conversation_async(
+        self,
+        villager_ids: list[str],
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """v2.25: Start an unlimited Vertex AI Gemini Live 1:1 or group (<=3 NPCs) session, freezing participating NPCs."""
+        from world_sim.live_voice import LIVE_MAX_GROUP_NPCS, build_vocal_delivery_instruction
+        from world_sim.tts import resolve_voice_profile
+
+        unique_ids = list(dict.fromkeys(vid.strip() for vid in villager_ids if vid and vid.strip()))
+        if not unique_ids:
+            raise ValueError("At least one villager_id is required")
+        if len(unique_ids) > LIVE_MAX_GROUP_NPCS:
+            unique_ids = unique_ids[:LIVE_MAX_GROUP_NPCS]
+
+        conv_id = f"plive-{uuid.uuid4().hex[:10]}"
+        copies: list[VillagerState] = []
+        contexts: dict[str, Any] = {}
+        edges: dict[str, RelationshipEdge | None] = {}
+        nearby_by_id: dict[str, list[str]] = {}
+        prev_states: dict[str, tuple[ActivityType, str]] = {}
+
+        async with self._lock:
+            for vid in unique_ids:
+                if vid not in self.villagers:
+                    raise KeyError(f"Unknown villager_id: {vid}")
+            cur_day, cur_min = self.day, self.game_minute
+            group_names = [self.villagers[vid].name for vid in unique_ids] if len(unique_ids) > 1 else None
+            for vid in unique_ids:
+                v = self.villagers[vid]
+                prev_states[vid] = (v.activity, v.activity_label)
+                v.active_conversation_id = conv_id
+                v.activity = ActivityType.SOCIALIZING
+                others_str = ", ".join(n for n in (group_names or []) if n != v.name)
+                v.activity_label = (
+                    f"In live group chat with Rowan & {others_str}"
+                    if others_str
+                    else "Speaking live with Rowan"
+                )
+                copies.append(v.model_copy(deep=True))
+                contexts[vid] = self._build_world_context_locked(v, counterpart_id="player")
+                edges[vid] = self._find_relationship_edge(vid, "player")
+                nearby_by_id[vid] = [
+                    o.name for o in self.villagers.values() if o.id != vid and o.current_zone == v.current_zone
+                ]
+            self._live_session_prev_state[conv_id] = prev_states
+            snap = self.get_snapshot()
+
+        await self._notify_snapshot(snap)
+
+        participants: list[dict[str, Any]] = []
+        group_names_list = [v.name for v in copies] if len(copies) > 1 else None
+        for v in copies:
+            raw_mems = await self.list_memories_cached(v.id, limit=25)
+            mems = select_weighted_memories(raw_mems, current_day=cur_day, current_minute=cur_min, limit=6)
+            vp = resolve_voice_profile(v.id)
+            instruction = build_vocal_delivery_instruction(
+                villager=v,
+                voice_profile=vp,
+                world_context=contexts[v.id],
+                relationship_edge=edges[v.id],
+                memories=mems,
+                game_day=cur_day,
+                game_minute=cur_min,
+                nearby_names=nearby_by_id[v.id],
+                group_names=group_names_list,
+            )
+            participants.append(
+                {
+                    "id": v.id,
+                    "name": v.name,
+                    "voiceName": vp.voice_name,
+                    "mood": v.mood,
+                    "emotionValence": v.emotion_valence,
+                    "systemInstruction": instruction,
+                }
+            )
+        return conv_id, participants
+
+    async def finish_live_conversation_async(
+        self,
+        *,
+        conversation_id: str,
+        villager_ids: list[str],
+        transcript: list[tuple[str, str, str]],
+        caller_email: str,
+    ) -> dict[str, Any]:
+        """v2.25: Release frozen NPCs and settle a finished Gemini Live transcript into relationships & consequences."""
+        unique_ids = list(dict.fromkeys(vid for vid in villager_ids if vid in self.villagers))
+        cleaned_turns = [(sid, sname, txt.strip()[:580]) for sid, sname, txt in transcript if txt and txt.strip()]
+        has_exchange = any(sid == "player" for sid, _, _ in cleaned_turns) and any(
+            sid != "player" for sid, _, _ in cleaned_turns
+        )
+        outcomes_out: list[dict[str, Any]] = []
+        turns_to_persist: list[DialogueTurn] = []
+        memories_to_persist: list[MemoryEntry] = []
+
+        async with self._lock:
+            epoch = self._world_epoch
+            cur_day, cur_min = self.day, self.game_minute
+            copies = [self.villagers[vid].model_copy(deep=True) for vid in unique_ids]
+            primary_ctx = (
+                self._build_world_context_locked(self.villagers[unique_ids[0]], counterpart_id="player")
+                if unique_ids
+                else None
+            )
+
+        evaluated: dict[str, tuple[Any, str, bool]] = {}
+        if has_exchange and copies:
+            plain_history = [(sname, txt) for _, sname, txt in cleaned_turns]
+            try:
+                if len(copies) == 1:
+                    rx, summ, secret = await self.cognitive.evaluate_player_live_conversation_outcome(
+                        villager=copies[0],
+                        transcript=plain_history,
+                        game_day=cur_day,
+                        game_minute=cur_min,
+                        caller_email=caller_email,
+                        world_context=primary_ctx,
+                    )
+                    evaluated[copies[0].id] = (rx, summ, secret)
+                else:
+                    evaluated = await self.cognitive.evaluate_group_conversation_outcomes(
+                        participants=copies,
+                        transcript=plain_history,
+                        game_day=cur_day,
+                        game_minute=cur_min,
+                        includes_player=True,
+                        world_context=primary_ctx,
+                    )
+            except Exception as exc:
+                logger.warning("Live conversation outcome eval skipped safely (%s): %s", conversation_id, exc)
+
+        snap_to_save: WorldSnapshot | None = None
+        async with self._lock:
+            prev_states = self._live_session_prev_state.pop(conversation_id, {})
+            if self._world_epoch == epoch:
+                now_iso = datetime.now(tz=UTC).isoformat()
+                group_parts = ["player", *unique_ids] if len(unique_ids) > 1 else None
+                for sid, sname, txt in cleaned_turns:
+                    listener = unique_ids[0] if sid == "player" and unique_ids else "player"
+                    dt = DialogueTurn(
+                        turnId=f"turn-{uuid.uuid4().hex[:10]}",
+                        conversationId=conversation_id,
+                        speakerId=sid,
+                        speakerName="You" if sid == "player" else sname,
+                        listenerId=listener,
+                        groupParticipants=group_parts,
+                        text=txt,
+                        gameDay=cur_day,
+                        gameMinute=cur_min,
+                        createdAt=now_iso,
+                    )
+                    self._recent_dialogue.append(dt)
+                    turns_to_persist.append(dt)
+                if turns_to_persist:
+                    self._record_dialogue_count_locked(cur_day, len(turns_to_persist))
+
+                for vid in unique_ids:
+                    live_v = self.villagers.get(vid)
+                    if live_v is None:
+                        continue
+                    # Release freeze unconditionally and restore schedule/previous activity
+                    if live_v.active_conversation_id == conversation_id:
+                        live_v.active_conversation_id = None
+                        blk = active_schedule_block(live_v, self.game_minute)
+                        if blk.activity == ActivityType.SLEEPING:
+                            live_v.activity = ActivityType.SLEEPING
+                            live_v.activity_label = blk.description
+                        elif vid in prev_states:
+                            live_v.activity, live_v.activity_label = prev_states[vid]
+                        else:
+                            live_v.activity = blk.activity
+                            live_v.activity_label = blk.description
+
+                    if not has_exchange:
+                        continue
+                    self._villager_active_day[vid] = cur_day
+                    live_v.last_active_day = max(live_v.last_active_day, cur_day)
+                    last_line = next((t for s, _, t in reversed(cleaned_turns) if s == vid), None)
+                    if last_line:
+                        live_v.speech_bubble = last_line[:200]
+                        self._bubble_ttl[vid] = 18
+
+                    ev_entry = evaluated.get(vid)
+                    schedule_adapted = False
+                    adaptation_summary: str | None = None
+                    eff_aff = 0
+                    eff_trust = 0
+                    capped = False
+                    mem_summary = f"Had a live voice conversation with Rowan ({len(cleaned_turns)} turns)."
+                    if ev_entry is not None:
+                        rx, mem_summary, secret = ev_entry
+                        p_ev_val = max(-22, min(20, (rx.affinity_delta * 2) if rx.affinity_delta else 4))
+                        schedule_adapted, adaptation_summary = self._apply_villager_reaction_locked(
+                            live_v, rx.mood, rx.schedule_change, self.game_minute, event_valence=p_ev_val
+                        )
+                        d_aff = rx.affinity_delta if (rx.affinity_delta != 0 or rx.trust_delta != 0) else (5 if schedule_adapted else 2)
+                        d_trust = rx.trust_delta if (rx.affinity_delta != 0 or rx.trust_delta != 0) else 1
+                        eff_aff, eff_trust, capped = self._apply_live_relationship_delta_locked(
+                            vid,
+                            delta_affinity=d_aff,
+                            delta_trust=d_trust,
+                            gossip=f"Live chat with Rowan: {mem_summary[:100]}",
+                            secret=secret,
+                        )
+                        self._apply_belief_update_locked(live_v, rx.belief_update, "player", cur_day)
+                        apply_goal_update(live_v, rx.goal_update, cur_day)
+                        apply_stance_shift(self.conflicts, vid, rx.stance_shift)
+                        self._apply_conflict_updates_locked(
+                            proposer_id=vid,
+                            conflict_id=rx.conflict_id,
+                            tension_delta=rx.tension_delta,
+                            proposed_conflict=rx.proposed_conflict,
+                            cur_day=cur_day,
+                        )
+                        if rx.proposed_event is not None:
+                            self._try_create_villager_event_locked(live_v, rx.proposed_event, cur_day, self.game_minute)
+                    else:
+                        eff_aff, eff_trust, capped = self._apply_live_relationship_delta_locked(
+                            vid,
+                            delta_affinity=2,
+                            delta_trust=1,
+                            gossip="Had a live voice chat with Rowan",
+                        )
+
+                    evaluate_villager_wants(live_v, self.conflicts, cur_day)
+                    live_v.needs.social = min(100, live_v.needs.social + 12)
+                    edge = self._find_relationship_edge(vid, "player")
+                    memories_to_persist.append(
+                        MemoryEntry(
+                            memoryId=f"mem-{uuid.uuid4().hex[:10]}",
+                            villagerId=vid,
+                            kind="CONVERSATION",
+                            summary=mem_summary[:480],
+                            importance=8 if (schedule_adapted or abs(eff_aff) >= 8) else 7,
+                            gameDay=cur_day,
+                            gameMinute=cur_min,
+                        )
+                    )
+                    outcomes_out.append(
+                        {
+                            "villagerId": vid,
+                            "villagerName": live_v.name,
+                            "affinityDelta": eff_aff,
+                            "trustDelta": eff_trust,
+                            "cappedByDailyLimit": capped,
+                            "affinity": edge.affinity if edge else 0,
+                            "trust": edge.trust if edge else 0,
+                            "mood": live_v.mood,
+                            "scheduleAdapted": schedule_adapted,
+                            "adaptationSummary": adaptation_summary,
+                            "summary": mem_summary,
+                        }
+                    )
+
+                snap_to_save = self.get_snapshot(for_save=True)
+            else:
+                snap_to_save = self.get_snapshot()
+
+        for dt in turns_to_persist:
+            try:
+                await self._repo_call(self.repo.append_dialogue, self.world_id, dt)
+            except Exception as exc:
+                logger.warning("append_dialogue failed safely in live chat: %s", exc)
+        for mem in memories_to_persist:
+            await self.append_memory_cached(mem)
+        if snap_to_save is not None:
+            if has_exchange or turns_to_persist:
+                with contextlib.suppress(Exception):
+                    await self._save_snapshot_async(snap_to_save)
+                self.audit.record_event(
+                    category="dialogue",
+                    event_type="player_live_chat",
+                    actor_ids=["player", *unique_ids],
+                    summary=(
+                        f"Live chat ({len(unique_ids)} NPC, {len(cleaned_turns)} turns) "
+                        f"with {', '.join(unique_ids)}"
+                    ),
+                    payload={
+                        "conversationId": conversation_id,
+                        "callerEmail": caller_email,
+                        "participantIds": unique_ids,
+                        "transcript": [
+                            {"speakerId": s, "speakerName": sn, "text": t} for s, sn, t in cleaned_turns
+                        ],
+                        "outcomes": outcomes_out,
+                    },
+                    day=cur_day,
+                    game_minute=cur_min,
+                )
+            await self._notify_snapshot(snap_to_save)
+
+        return {
+            "turnCount": len(cleaned_turns),
+            "outcomes": outcomes_out,
+            "snapshot": snap_to_save.model_dump(mode="json", by_alias=True) if snap_to_save else None,
+        }
+
+    async def rewrite_chronicle_tabloid_async(self, edition_day: int, facts: dict[str, Any]) -> bool:
+        """v2.25: Asynchronously upgrade Day `edition_day`'s Chronicle into playful cozy-tabloid copy."""
+        async with self._lock:
+            epoch = self._world_epoch
+            target_ed = next((e for e in self.chronicle if e.day == edition_day), None)
+            if target_ed is None or not self.cognitive.can_attempt_background_cognition():
+                return False
+            base_h = target_ed.headline
+            base_s = target_ed.summary
+            base_hl = list(target_ed.highlights)
+            w_sum = target_ed.weather_summary
+
+        rewritten = await self.cognitive.rewrite_chronicle_tabloid(
+            day=edition_day,
+            base_headline=base_h,
+            base_summary=base_s,
+            base_highlights=base_hl,
+            weather_summary=w_sum,
+            facts=facts,
+        )
+        if not rewritten:
+            return False
+
+        snap_to_save: WorldSnapshot | None = None
+        async with self._lock:
+            if self._world_epoch != epoch:
+                return False
+            for idx, ed in enumerate(self.chronicle):
+                if ed.day == edition_day:
+                    self.chronicle[idx] = ed.model_copy(
+                        update={
+                            "headline": rewritten["headline"],
+                            "subheadline": rewritten.get("subheadline"),
+                            "summary": rewritten["summary"],
+                            "highlights": rewritten["highlights"],
+                            "style": "TABLOID",
+                        }
+                    )
+                    snap_to_save = self.get_snapshot(for_save=True)
+                    break
+        if snap_to_save is None:
+            return False
+        with contextlib.suppress(Exception):
+            await self._save_snapshot_async(snap_to_save)
+        self.audit.record_event(
+            category="civic",
+            event_type="chronicle_tabloid_published",
+            summary=f"Tabloid Chronicle Day {edition_day}: {rewritten['headline']}",
+            payload={"day": edition_day, **rewritten},
+            day=edition_day + 1,
+            game_minute=0,
+        )
+        await self._notify_snapshot(snap_to_save)
+        return True
+
+    async def refresh_season_conflicts_async(self, new_day: int) -> bool:
+        """v2.25: Ask Gemini 4 for fresh Season 2+ MAJOR conflicts on empty-slate rollovers (deterministic fallback stays if LLM fails)."""
+        async with self._lock:
+            epoch = self._world_epoch
+            if not self.cognitive.can_attempt_background_cognition():
+                return False
+            copies = {k: v.model_copy(deep=True) for k, v in self.villagers.items()}
+            prior = set(self._last_reset_conflict_titles) | {c.title for c in self.conflicts}
+        generated = await self.cognitive.generate_dynamic_world_scenario(copies, previous_titles=prior)
+        if not generated or not isinstance(generated.get("conflicts"), list):
+            return False
+        snap_to_save: WorldSnapshot | None = None
+        async with self._lock:
+            if self._world_epoch != epoch or self.day != new_day:
+                return False
+            fresh_majors = apply_llm_generated_scenario(self.villagers, generated, day=new_day)
+            if not fresh_majors:
+                return False
+            emergents = [c for c in self.conflicts if c.scope == "EMERGENT"][-3:]
+            self.conflicts = [*fresh_majors, *emergents]
+            self._last_reset_conflict_titles = set(list(prior)[-15:]) | {c.title for c in fresh_majors}
+            align_relationships_with_conflicts(self.relationships, self.conflicts)
+            snap_to_save = self.get_snapshot(for_save=True)
+        if snap_to_save is not None:
+            with contextlib.suppress(Exception):
+                await self._save_snapshot_async(snap_to_save)
+            await self._notify_snapshot(snap_to_save)
+        return True
 
     async def handle_player_chat(
         self,

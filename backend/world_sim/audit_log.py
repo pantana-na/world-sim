@@ -333,6 +333,14 @@ class SqliteAuditStore:
             for r in rows
         ]
 
+    def get_last_seq(self, run_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM audit_events WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            return int(row["max_seq"]) if row else 0
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -393,6 +401,31 @@ class FirestoreAuditStore:
             timeout=AUDIT_FIRESTORE_TIMEOUT_SEC,
         )
 
+    def get_last_seq(self, run_id: str) -> int:
+        from google.cloud import firestore
+
+        best = 0
+        try:
+            q = (
+                self._run_doc(run_id)
+                .collection("events")
+                .order_by("seq", direction=firestore.Query.DESCENDING)
+                .limit(1)
+            )
+            for doc in q.stream(timeout=AUDIT_FIRESTORE_TIMEOUT_SEC):
+                data = doc.to_dict() or {}
+                best = max(best, int(data.get("seq") or 0))
+        except Exception:
+            best = 0
+        try:
+            rdoc = self._run_doc(run_id).get(timeout=AUDIT_FIRESTORE_TIMEOUT_SEC)
+            if rdoc.exists:
+                rdata = rdoc.to_dict() or {}
+                best = max(best, int(rdata.get("lastSeq") or 0), int(rdata.get("eventCount") or 0))
+        except Exception as exc:
+            logger.debug("Audit get_last_seq run doc read skipped for %s: %s", run_id, exc)
+        return best
+
     def write_events_batch(self, events: list[AuditEventRecord]) -> None:
         from google.cloud import firestore
 
@@ -432,6 +465,7 @@ class FirestoreAuditStore:
                     "lastEventAt": last.recorded_at,
                     "lastDay": last.day,
                     "lastGameMinute": last.game_minute,
+                    "lastSeq": max(x.seq for x in items),
                     "eventCount": firestore.Increment(len(items)),
                     "llmCallCount": firestore.Increment(sum(1 for x in items if x.category == "llm_call")),
                     "dialogueCount": firestore.Increment(sum(1 for x in items if x.category == "dialogue")),
@@ -969,6 +1003,15 @@ class DetailedAuditLogger:
     ) -> None:
         if not self.enabled:
             return
+        if resumed and self._store is not None:
+            getter = getattr(self._store, "get_last_seq", None)
+            if callable(getter):
+                with self._seq_lock:
+                    if snap.run_id not in self._seq_by_run:
+                        try:
+                            self._seq_by_run[snap.run_id] = max(0, int(getter(snap.run_id)))
+                        except Exception as exc:
+                            self._warn_throttled("Audit resume get_last_seq failed safely: %s", exc)
         self.update_clock(
             run_id=snap.run_id,
             world_id=snap.world_id,

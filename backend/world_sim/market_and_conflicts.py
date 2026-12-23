@@ -46,9 +46,10 @@ from world_sim.models import (
 
 
 def award_craft_xp(villager: VillagerState, delta_xp: int = 1) -> str:
-    """v2.12 BUG-V212-01: Calibrated mastery curve (JOURNEYMAN>=8, MASTER>=20, GRANDMASTER>=40)."""
+    """v2.12 BUG-V212-01 / v2.25: Calibrated mastery curve (JOURNEYMAN>=8, MASTER>=20, GRANDMASTER>=40) + seasonal XP."""
     if delta_xp > 0:
         villager.craft_xp = max(0, villager.craft_xp + delta_xp)
+        villager.season_craft_xp = max(0, villager.season_craft_xp + delta_xp)
     xp = villager.craft_xp
     if xp >= 40:
         villager.craft_mastery_tier = "GRANDMASTER"
@@ -757,7 +758,7 @@ def consume_villager_daily_items(villager: VillagerState) -> str | None:
         if villager.inventory["chamomile_tea"] <= 0:
             del villager.inventory["chamomile_tea"]
         villager.needs.energy = clamp_need(villager.needs.energy + 10)
-        villager.needs.inspiration = clamp_need(villager.needs.inspiration + 8)
+        villager.needs.inspiration = clamp_need(villager.needs.inspiration + 5)
         return f"{villager.name} brewed a soothing cup of Chamomile Tea."
 
     # 2. Craft input usage: Clara/Nora bake/simmer Wild Meadow Berries into signature goods
@@ -775,15 +776,29 @@ def consume_villager_daily_items(villager: VillagerState) -> str | None:
         villager.inventory["iron_hinges"] -= 1
         if villager.inventory["iron_hinges"] <= 0:
             del villager.inventory["iron_hinges"]
-        villager.needs.inspiration = clamp_need(villager.needs.inspiration + 8)
+        villager.needs.inspiration = clamp_need(villager.needs.inspiration + 5)
         return f"{villager.name} installed Forged Iron Hinges around their shop."
+
+    # 3b. v2.25 BUG-V224-05: Wear/use consumption for surplus durable goods (oak planks, glazed lanterns, linen cloaks)
+    # so village inventory doesn't inflate indefinitely and starve carpenters, potters, and weavers of demand.
+    for dur_id, verb, need_field, boost in (
+        ("oak_planks", "repaired shelving and shutters with spare Seasoned Oak Planks.", "inspiration", 4),
+        ("glazed_lanterns", "hung a fresh Glazed Lantern and retired a cracked one.", "inspiration", 4),
+        ("linen_cloaks", "replaced a worn cloak with a fresh Woven Linen Cloak.", "energy", 4),
+    ):
+        if sig != dur_id and villager.inventory.get(dur_id, 0) >= 2:
+            villager.inventory[dur_id] -= 1
+            if villager.inventory[dur_id] <= 0:
+                del villager.inventory[dur_id]
+            setattr(villager.needs, need_field, clamp_need(getattr(villager.needs, need_field) + boost))
+            return f"{villager.name} {verb}"
 
     # 4. Reading surplus Starlight Almanacs (>1 copy) boosts inspiration & shares/retires worn copy
     if sig != "starlight_almanac" and villager.inventory.get("starlight_almanac", 0) >= 2:
         villager.inventory["starlight_almanac"] -= 1
         if villager.inventory["starlight_almanac"] <= 0:
             del villager.inventory["starlight_almanac"]
-        villager.needs.inspiration = clamp_need(villager.needs.inspiration + 10)
+        villager.needs.inspiration = clamp_need(villager.needs.inspiration + 6)
         return f"{villager.name} studied a Starlight Almanac and lent a copy to neighbors."
 
     # 5. Snack on carried secondary food if moderately hungry
@@ -1163,7 +1178,7 @@ def apply_conflict_tension_delta(conflict: VillageConflict, *, delta: int, day: 
         and clamped_delta > 0
         and clamped_delta < 12
         and conflict.resolved_day is not None
-        and (day - conflict.resolved_day) < 1
+        and (day - conflict.resolved_day) < 4
     ):
         return
     conflict.tension = max(0, min(100, conflict.tension + clamped_delta))
@@ -1911,21 +1926,33 @@ def maybe_award_seasonal_craft_champion(
         key=lambda p: p.day,
         reverse=True,
     )
-    prev_champ_name = ""
+    streak_by_name: dict[str, int] = {}
     if prev_champ_posts:
-        title = prev_champ_posts[0].title
         prefix = "Artisan of the Season: "
-        if prefix in title:
-            prev_champ_name = title.split(prefix, 1)[1].rstrip("!").strip()
+        prev_name = ""
+        for idx, p in enumerate(prev_champ_posts):
+            if prefix not in p.title:
+                break
+            nm = p.title.split(prefix, 1)[1].rstrip("!").strip()
+            if idx == 0:
+                prev_name = nm
+                streak_by_name[nm] = 1
+            elif nm == prev_name:
+                streak_by_name[nm] = streak_by_name.get(nm, 0) + 1
+            else:
+                break
 
+    # v2.25 BUG-V224-05: Score per-season craft XP (when tracked) instead of lifetime cumulative XP,
+    # and apply stacking repeat-winner penalty (-40 * consecutive streak) so one artisan can't sweep forever.
+    use_season_xp = any(v.season_craft_xp > 0 for v in villagers.values())
     winner = max(
         villagers.values(),
         key=lambda v: (
             craft_sales_by_seller.get(v.id, 0) * 12
-            + v.craft_xp * 3
+            + (v.season_craft_xp if use_season_xp else v.craft_xp) * 3
             + v.reputation
             + v.gold // 10
-            - (40 if prev_champ_name and v.name == prev_champ_name else 0),
+            - (40 * streak_by_name.get(v.name, 0)),
             v.id,
         ),
     )
@@ -2514,9 +2541,19 @@ def run_seasonal_harvest_fair(
     game_minute: int,
     market: MarketState | None = None,
 ) -> HarvestFairResult:
-    """v2.12 FEAT-V212-1: Crown Day 7 Harvest Fair Culinary & Artisan Champions with ribbons & morale boosts."""
+    """v2.12 FEAT-V212-1 / v2.25: Crown Day 7 Harvest Fair Culinary & Artisan Champions with seasonal XP & repeat penalty."""
+    use_season_xp = any(v.season_craft_xp > 0 for v in villagers.values())
+    prev_fair_posts = sorted(
+        (p for p in bulletin_board if p.post_id.startswith("post-harvest-fair-d") and p.day < day),
+        key=lambda p: p.day,
+        reverse=True,
+    )
+    prev_fair_title = prev_fair_posts[0].title if prev_fair_posts else ""
+
     def _score(v: VillagerState) -> tuple[int, int, str]:
-        return (v.craft_xp * 2 + v.reputation + sum(v.inventory.values()) * 3, v.gold, v.id)
+        xp_val = v.season_craft_xp if use_season_xp else v.craft_xp
+        repeat_pen = 30 if (prev_fair_title and v.name in prev_fair_title) else 0
+        return (xp_val * 2 + v.reputation + sum(v.inventory.values()) * 3 - repeat_pen, v.gold, v.id)
 
     culinary_pool = [v for v in villagers.values() if v.id in _CULINARY_ROSTER] or list(villagers.values())
     artisan_pool = [v for v in villagers.values() if v.id in _ARTISAN_ROSTER] or list(villagers.values())
@@ -2702,6 +2739,40 @@ def maybe_issue_or_repay_community_loan(
             borrower.known_gossip = [*borrower.known_gossip, repay_note][-8:]
             lender.known_gossip = [*lender.known_gossip, repay_note][-8:]
             return repay_note
+        if borrower and lender and age_days >= 10:
+            # v2.25 BUG-V224-05: Settle chronically overdue loans (>= 10 days) via partial recovery (preserving 15g food reserve)
+            # and DEFAULTED status so lenders aren't stuck waiting forever and coin conservation remains exact.
+            recovered = min(repay_total, max(0, borrower.gold - 15))
+            borrower.gold -= recovered
+            lender.gold += recovered
+            loan.status = "DEFAULTED"
+            loan.repaid_day = day
+            adjust_directed_relationship(
+                relationships,
+                lender.id,
+                borrower.id,
+                delta_affinity=-14,
+                delta_trust=-18,
+                gossip=f"Defaulted on {repay_total}g loan after {age_days} days (recovered {recovered}g)",
+            )
+            adjust_directed_relationship(
+                relationships,
+                borrower.id,
+                lender.id,
+                delta_affinity=-4,
+                delta_trust=-2,
+                count_interaction=False,
+            )
+            borrower.reputation = max(0, borrower.reputation - 8)
+            borrower.emotion_valence = max(-100, borrower.emotion_valence - 14)
+            lender.emotion_valence = max(-100, lender.emotion_valence - 12)
+            default_note = (
+                f"Loan default: {borrower.name} defaulted on {repay_total}g owed to {lender.name} "
+                f"after {age_days} days ({recovered}g recovered)."
+            )
+            borrower.known_gossip = [*borrower.known_gossip, default_note][-8:]
+            lender.known_gossip = [*lender.known_gossip, default_note][-8:]
+            return default_note
         if borrower and lender and age_days >= 3 and loan.overdue_warned_day != day:
             loan.overdue_warned_day = day
             # v2.15: Asymmetric overdue debt strain — lender loses far more trust than borrower resents reminder.

@@ -55,10 +55,10 @@ def _make_client(failing_tts: bool = False) -> TestClient:
 
 def test_voice_roster_gender_match_consistency_and_rowan_rename() -> None:
     catalog = list_voice_catalog()
-    assert len(catalog) == 11
-    # Every character has a unique, consistent prebuilt voice
+    assert len(catalog) == 12
+    # Every character (+ v2.25 chronicle tabloid narrator Laomedeia) has a unique, consistent prebuilt voice
     voice_names = [v["voiceName"] for v in catalog]
-    assert len(set(voice_names)) == 11
+    assert len(set(voice_names)) == 12
 
     # Player is renamed to Rowan with a male voice (Orus)
     rowan = resolve_voice_profile("player")
@@ -86,7 +86,7 @@ def test_tts_endpoints_wav_headers_cache_saif_403_and_503_degraded(monkeypatch) 
     vr = client.get("/api/v1/tts/voices")
     assert vr.status_code == 200
     assert vr.json()["playerName"] == "Rowan"
-    assert len(vr.json()["voices"]) == 11
+    assert len(vr.json()["voices"]) == 12
     assert "media-src 'self' blob: data:;" in vr.headers.get("Content-Security-Policy", "")
 
     # 2. Synthesize Rowan (male Orus) -> WAV RIFF bytes + headers + cache hit on repeat

@@ -2,7 +2,8 @@ import type { DialogueTurn, VillagerState } from '../types/world';
 
 export interface ConversationThread {
   threadId: string;
-  participantIds: [string, string];
+  participantIds: string[];
+  isGroup: boolean;
   isLive: boolean;
   includesPlayer: boolean;
   turns: DialogueTurn[];
@@ -10,6 +11,13 @@ export interface ConversationThread {
   lastGameMinute: number;
   lastTimestamp: string;
   turnCount: number;
+}
+
+export interface ConversationSessionGroup {
+  conversationId: string;
+  turns: DialogueTurn[];
+  firstGameMinute: number;
+  participantIds: string[];
 }
 
 export function canonicalThreadKey(a: string, b: string): [string, string, string] {
@@ -23,9 +31,29 @@ export function canonicalThreadKey(a: string, b: string): [string, string, strin
   return [`${first}::${second}`, first, second];
 }
 
+export function canonicalGroupThreadKey(participantIds: string[]): [string, string[]] {
+  const unique = Array.from(new Set(participantIds.filter(Boolean)));
+  const hasPlayer = unique.includes('player');
+  const others = unique.filter((id) => id !== 'player').sort();
+  const ordered = hasPlayer ? ['player', ...others] : others;
+  if (ordered.length === 2) {
+    const [tid, p1, p2] = canonicalThreadKey(ordered[0], ordered[1]);
+    return [tid, [p1, p2]];
+  }
+  return [`group::${ordered.join('::')}`, ordered];
+}
+
+export function parseThreadIdParticipants(threadId: string): string[] {
+  if (threadId.startsWith('group::')) {
+    return threadId.slice('group::'.length).split('::').filter(Boolean);
+  }
+  const parts = threadId.split('::').filter(Boolean);
+  return parts;
+}
+
 /**
- * Group flat dialogue turns into clean pairwise conversation threads (e.g. `You <-> Clara`, `Clara <-> Tariq`),
- * sorted with LIVE active conversations first, then most-recently-active threads.
+ * Group flat dialogue turns into clean pairwise AND multi-party (3-4 villager) conversation threads
+ * (v2.25 BUG-V224-06), sorted with LIVE active conversations first, then most-recently-active threads.
  */
 export function buildConversationThreads(
   transcript: DialogueTurn[],
@@ -41,21 +69,31 @@ export function buildConversationThreads(
   const buckets = new Map<
     string,
     {
-      participantIds: [string, string];
+      participantIds: string[];
       turns: DialogueTurn[];
       lastOrder: number;
     }
   >();
 
   transcript.forEach((turn, idx) => {
-    const [threadId, p1, p2] = canonicalThreadKey(turn.speakerId, turn.listenerId);
+    let threadId: string;
+    let participantIds: string[];
+    if (turn.groupParticipants && turn.groupParticipants.length > 2) {
+      const [gid, ordered] = canonicalGroupThreadKey(turn.groupParticipants);
+      threadId = gid;
+      participantIds = ordered;
+    } else {
+      const [tid, p1, p2] = canonicalThreadKey(turn.speakerId, turn.listenerId);
+      threadId = tid;
+      participantIds = [p1, p2];
+    }
     const existing = buckets.get(threadId);
     if (existing) {
       existing.turns.push(turn);
       existing.lastOrder = idx;
     } else {
       buckets.set(threadId, {
-        participantIds: [p1, p2],
+        participantIds,
         turns: [turn],
         lastOrder: idx,
       });
@@ -64,16 +102,19 @@ export function buildConversationThreads(
 
   const threads: Array<ConversationThread & { _lastOrder: number }> = [];
   for (const [threadId, bucket] of buckets.entries()) {
-    const [p1, p2] = bucket.participantIds;
-    const conv1 = activeConvByVillager.get(p1);
-    const conv2 = activeConvByVillager.get(p2);
-    const isLive = Boolean(conv1 && conv2 && conv1 === conv2);
+    const npcIds = bucket.participantIds.filter((pid) => pid !== 'player');
+    const activeIds = npcIds.map((pid) => activeConvByVillager.get(pid)).filter(Boolean) as string[];
+    const isLive =
+      npcIds.length > 0 &&
+      activeIds.length === npcIds.length &&
+      new Set(activeIds).size === 1;
     const lastTurn = bucket.turns[bucket.turns.length - 1];
     threads.push({
       threadId,
-      participantIds: [p1, p2],
+      participantIds: bucket.participantIds,
+      isGroup: bucket.participantIds.length > 2,
       isLive,
-      includesPlayer: p1 === 'player' || p2 === 'player',
+      includesPlayer: bucket.participantIds.includes('player'),
       turns: bucket.turns,
       lastTurn,
       lastGameMinute: lastTurn.gameMinute,
@@ -94,6 +135,32 @@ export function buildConversationThreads(
   return threads.map(({ _lastOrder: _ignored, ...thread }) => thread);
 }
 
+/**
+ * Partition a thread's flat turns into contiguous/grouped conversation sessions by `conversationId`
+ * so the UI can offer a 1-click "Play Conversation" TTS button for each multi-turn exchange.
+ */
+export function groupTurnsByConversation(turns: DialogueTurn[]): ConversationSessionGroup[] {
+  const groups: ConversationSessionGroup[] = [];
+  for (const turn of turns) {
+    const cid = turn.conversationId || turn.turnId;
+    const prev = groups[groups.length - 1];
+    if (prev && prev.conversationId === cid) {
+      prev.turns.push(turn);
+      if (!prev.participantIds.includes(turn.speakerId)) {
+        prev.participantIds.push(turn.speakerId);
+      }
+    } else {
+      groups.push({
+        conversationId: cid,
+        turns: [turn],
+        firstGameMinute: turn.gameMinute,
+        participantIds: [turn.speakerId],
+      });
+    }
+  }
+  return groups;
+}
+
 export function filterConversationThreads(
   threads: ConversationThread[],
   participantFilter: string | null,
@@ -109,10 +176,8 @@ export function getReplyTargetForThread(
   fallbackVillagerId: string | null,
 ): string | null {
   if (!thread) return fallbackVillagerId;
-  const [p1, p2] = thread.participantIds;
-  if (p1 === 'player') return p2;
-  if (p2 === 'player') return p1;
-  return p1;
+  const firstNpc = thread.participantIds.find((pid) => pid !== 'player');
+  return firstNpc ?? fallbackVillagerId;
 }
 
 export function searchConversationThreads(

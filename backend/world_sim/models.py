@@ -455,10 +455,13 @@ class ChronicleEdition(BaseModel):
     """Automated morning edition of The Willowbrook Chronicle summarizing the prior day."""
 
     day: int = Field(ge=1)
-    headline: str = Field(min_length=1, max_length=120)
-    summary: str = Field(min_length=1, max_length=500)
+    headline: str = Field(min_length=1, max_length=160)
+    subheadline: str | None = Field(default=None, max_length=220)
+    summary: str = Field(min_length=1, max_length=650)
     highlights: list[str] = Field(default_factory=list, max_length=6)
     weather_summary: str = Field(alias="weatherSummary", default="Mild village weather", max_length=120)
+    dialogue_count: int | None = Field(alias="dialogueCount", default=None, ge=0)
+    style: Literal["STANDARD", "TABLOID"] = "STANDARD"
     created_at: str = Field(
         alias="createdAt",
         default_factory=lambda: datetime.now(tz=UTC).isoformat(),
@@ -510,6 +513,9 @@ class PlayerAvatarState(BaseModel):
     last_bell_minute: int = Field(alias="lastBellMinute", default=-1000)
     daily_action_day: int = Field(alias="dailyActionDay", default=1, ge=1)
     daily_action_counts: dict[str, int] = Field(alias="dailyActionCounts", default_factory=dict)
+    live_rel_delta_day: int = Field(alias="liveRelDeltaDay", default=1, ge=1)
+    live_aff_delta_by_villager: dict[str, int] = Field(alias="liveAffDeltaByVillager", default_factory=dict)
+    live_trust_delta_by_villager: dict[str, int] = Field(alias="liveTrustDeltaByVillager", default_factory=dict)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -563,6 +569,7 @@ class VillagerState(BaseModel):
     gold: int = Field(default=80, ge=0)
     reputation: int = Field(default=65, ge=0, le=100)
     craft_xp: int = Field(alias="craftXp", default=0, ge=0)
+    season_craft_xp: int = Field(alias="seasonCraftXp", default=0, ge=0)
     craft_mastery_tier: Literal["APPRENTICE", "JOURNEYMAN", "MASTER", "GRANDMASTER"] = Field(
         alias="craftMasteryTier", default="APPRENTICE"
     )
@@ -584,6 +591,7 @@ class DialogueTurn(BaseModel):
     speaker_id: str = Field(alias="speakerId", min_length=1)
     speaker_name: str = Field(alias="speakerName", min_length=1)
     listener_id: str = Field(alias="listenerId", min_length=1)
+    group_participants: list[str] | None = Field(alias="groupParticipants", default=None)
     text: str = Field(min_length=1, max_length=600)
     game_day: int | None = Field(alias="gameDay", default=None)
     game_minute: int = Field(alias="gameMinute", ge=0, le=1439)
@@ -678,7 +686,7 @@ class CommunityLoan(BaseModel):
     issued_day: int = Field(alias="issuedDay", ge=1, default=1)
     overdue_warned_day: int | None = Field(alias="overdueWarnedDay", default=None)
     repaid_day: int | None = Field(alias="repaidDay", default=None)
-    status: Literal["ACTIVE", "REPAID"] = "ACTIVE"
+    status: Literal["ACTIVE", "REPAID", "DEFAULTED"] = "ACTIVE"
 
     model_config = ConfigDict(populate_by_name=True)
 

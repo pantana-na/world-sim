@@ -1,14 +1,24 @@
 import React, { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import Phaser from 'phaser';
-import { type AudioDebugState, VillageSoundscape } from './game/soundscape';
+import {
+  GeminiLiveVoiceClient,
+  type LiveConnectionStatus,
+  type LiveOutcomeSummary,
+  type LiveReadyPayload,
+} from './game/liveVoiceClient';
+import { type AudioDebugState, type SpeechBatchItem, VillageSoundscape } from './game/soundscape';
 import { VillageScene } from './game/VillageScene';
 import {
   buildConversationThreads,
+  canonicalGroupThreadKey,
   canonicalThreadKey,
+  type ConversationSessionGroup,
   countUnreadTurns,
   filterConversationThreads,
   getReplyTargetForThread,
+  groupTurnsByConversation,
   manhattanDistance,
+  parseThreadIdParticipants,
   searchConversationThreads,
 } from './state/conversationThreads';
 import { formatRelationshipView } from './state/relationshipFormat';
@@ -22,6 +32,7 @@ import {
   worldReducer,
 } from './state/worldReducer';
 import type {
+  ChronicleEdition,
   MemoryEntry,
   VillageItemSpec,
   VillageMapPayload,
@@ -99,9 +110,29 @@ export function App() {
   const [fbTitle, setFbTitle] = useState('');
   const [fbDesc, setFbDesc] = useState('');
 
+  // v2.25 Vertex AI Gemini Live voice/text conversation state (1:1 & Option G1 group)
+  const [liveStatus, setLiveStatus] = useState<LiveConnectionStatus>('idle');
+  const [liveInfo, setLiveInfo] = useState<LiveReadyPayload | null>(null);
+  const [liveMicOn, setLiveMicOn] = useState(false);
+  const [livePauseWorld, setLivePauseWorld] = useState(false);
+  const [liveSpeakingId, setLiveSpeakingId] = useState<string | null>(null);
+  const [livePreferredTargetId, setLivePreferredTargetId] = useState<string | null>(null);
+  const [liveActiveTargetId, setLiveActiveTargetId] = useState<string | null>(null);
+  const [liveDraft, setLiveDraft] = useState('');
+  const [liveLines, setLiveLines] = useState<
+    Array<{ id: string; role: 'user' | 'model'; speakerId: string; speakerName: string; text: string; final: boolean }>
+  >([]);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [liveOutcomes, setLiveOutcomes] = useState<LiveOutcomeSummary[]>([]);
+  const [groupPickerOpen, setGroupPickerOpen] = useState(false);
+  const [groupSelectedIds, setGroupSelectedIds] = useState<string[]>([]);
+
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<VillageScene | null>(null);
   const soundRef = useRef<VillageSoundscape | null>(null);
+  const liveClientRef = useRef<GeminiLiveVoiceClient | null>(null);
+  const livePendingTextRef = useRef<string | null>(null);
+  const livePrevSpeedRef = useRef<0 | 1 | 2 | 4 | null>(null);
   const threadBottomRef = useRef<HTMLDivElement | null>(null);
   const lastNonZeroSpeedRef = useRef<1 | 2 | 4>(1);
 
@@ -113,7 +144,12 @@ export function App() {
     soundRef.current?.bindStateListener((st) => {
       setAudioState(st);
       setAudioOn(st.audioEnabled);
+      liveClientRef.current?.setVolume(st.voiceEnabled ? st.voiceVolume : 0);
     });
+    return () => {
+      liveClientRef.current?.disconnect();
+      liveClientRef.current = null;
+    };
   }, []);
 
   const currentSpeed = state.snapshot?.speed ?? 1;
@@ -348,11 +384,12 @@ export function App() {
     [activeTab, state.transcript, lastSeenTurnId],
   );
 
-  // Support focusing a fresh You <-> Villager conversation even before the first message is sent
+  // Support focusing a fresh 1:1 or group conversation even before the first message is sent
   const focusedParticipants = useMemo(() => {
     if (focusedThread) return focusedThread.participantIds;
-    if (focusedThreadId && focusedThreadId.startsWith('player::')) {
-      return ['player', focusedThreadId.slice('player::'.length)] as [string, string];
+    if (focusedThreadId && (focusedThreadId.startsWith('player::') || focusedThreadId.startsWith('group::'))) {
+      const parsed = parseThreadIdParticipants(focusedThreadId);
+      return parsed.length >= 2 ? parsed : null;
     }
     return null;
   }, [focusedThread, focusedThreadId]);
@@ -456,6 +493,12 @@ export function App() {
       .sort((a, b) => directedAff(b) - directedAff(a));
   }, [selectedVillager, state.snapshot]);
 
+  function formatParticipantNames(ids: string[]): string {
+    const names = ids.map((id) => villagerNameById.get(id) ?? id);
+    if (names.length <= 2) return names.join(' ↔ ');
+    return names.join(' · ');
+  }
+
   function focusThread(threadId: string): void {
     setFocusedThreadId(threadId);
     setActiveTab('chats');
@@ -479,6 +522,224 @@ export function App() {
     setActiveTab('chats');
     setFollowMode('conversation');
   }
+
+  function restoreSpeedAfterLive(): void {
+    const prev = livePrevSpeedRef.current;
+    livePrevSpeedRef.current = null;
+    if (prev !== null && prev !== 0) {
+      void setSpeed(prev);
+    }
+  }
+
+  function startLiveConversation(rawNpcIds: string[], initialText?: string): void {
+    const npcIds = Array.from(new Set(rawNpcIds.filter((id) => id && id !== 'player'))).slice(0, 3);
+    if (npcIds.length === 0) return;
+
+    // Close any previous live session cleanly
+    if (liveClientRef.current) {
+      liveClientRef.current.disconnect();
+      liveClientRef.current = null;
+    }
+    soundRef.current?.stopAllSpeech();
+    setGroupPickerOpen(false);
+    setLiveError(null);
+    setLiveOutcomes([]);
+    setLiveLines([]);
+    setLiveMicOn(false);
+    setLiveSpeakingId(null);
+    setLivePreferredTargetId(null);
+    setLiveActiveTargetId(npcIds[0]);
+    setLiveInfo(null);
+    livePendingTextRef.current = initialText?.trim() || null;
+
+    const [tid] =
+      npcIds.length === 1
+        ? canonicalThreadKey('player', npcIds[0])
+        : canonicalGroupThreadKey(['player', ...npcIds]);
+    setFocusedThreadId(tid);
+    setThreadReplyTargetId(npcIds[0]);
+    dispatch({ type: 'SELECT_VILLAGER', villagerId: npcIds[0] });
+    setActiveTab('chats');
+    setFollowMode('conversation');
+
+    // Optionally walk Rowan over to the first participant
+    const firstV = villagerById.get(npcIds[0]);
+    const avatarPos = state.snapshot?.playerAvatar?.position;
+    if (autoWalkOnChat && firstV && avatarPos && manhattanDistance(avatarPos, firstV.position) > 3) {
+      void moveAvatar({ zoneId: firstV.currentZone });
+    }
+
+    if (livePauseWorld && currentSpeed !== 0) {
+      livePrevSpeedRef.current = currentSpeed;
+      void setSpeed(0);
+    } else {
+      livePrevSpeedRef.current = null;
+    }
+
+    const client = new GeminiLiveVoiceClient({
+      onStatus: (st) => {
+        setLiveStatus(st);
+        if (st === 'closed' || st === 'error') {
+          setLiveMicOn(false);
+          soundRef.current?.setExternalSpeechActive(false);
+          restoreSpeedAfterLive();
+        }
+      },
+      onReady: (info) => {
+        setLiveInfo(info);
+        setLiveActiveTargetId(info.activeTargetId);
+        const queued = livePendingTextRef.current;
+        livePendingTextRef.current = null;
+        if (queued) {
+          client.sendText(queued);
+        }
+      },
+      onTranscript: (ev) => {
+        setLiveLines((prev) => {
+          if (ev.final) {
+            const withoutInterim = prev.filter((l) => !(l.speakerId === ev.speakerId && !l.final));
+            return [
+              ...withoutInterim,
+              {
+                id: randomKey('lt'),
+                role: ev.role,
+                speakerId: ev.speakerId,
+                speakerName: ev.speakerName,
+                text: ev.text,
+                final: true,
+              },
+            ].slice(-60);
+          }
+          const idx = prev.findIndex((l) => l.speakerId === ev.speakerId && !l.final);
+          if (idx >= 0) {
+            const updated = [...prev];
+            updated[idx] = { ...updated[idx], text: `${updated[idx].text} ${ev.text}`.trim() };
+            return updated;
+          }
+          return [
+            ...prev,
+            {
+              id: randomKey('lt'),
+              role: ev.role,
+              speakerId: ev.speakerId,
+              speakerName: ev.speakerName,
+              text: ev.text,
+              final: false,
+            },
+          ].slice(-60);
+        });
+      },
+      onSpeakerChange: (sid) => {
+        setLiveSpeakingId(sid);
+      },
+      onTargetUpdated: (pref, active) => {
+        if (pref !== undefined) setLivePreferredTargetId(pref);
+        if (active) setLiveActiveTargetId(active);
+      },
+      onAudioPlaybackChange: (playing) => {
+        soundRef.current?.setExternalSpeechActive(playing);
+      },
+      onError: (_code, detail) => {
+        setLiveError(detail);
+      },
+      onSessionEnded: (payload) => {
+        setLiveOutcomes(payload.outcomes ?? []);
+        if (payload.snapshot && typeof payload.snapshot === 'object') {
+          dispatch({ type: 'TICK_RECEIVED', snapshot: payload.snapshot as WorldSnapshot });
+        }
+        setLiveInfo(null);
+        setLiveSpeakingId(null);
+        setLiveMicOn(false);
+        setLiveStatus('idle');
+        if ((payload.outcomes ?? []).length > 0) {
+          setActionToast(`Live conversation saved (${payload.turnCount} turn${payload.turnCount === 1 ? '' : 's'}).`);
+        }
+      },
+    });
+    const st = soundRef.current?.getAudioState();
+    client.setVolume(st && !st.voiceEnabled ? 0 : (st?.voiceVolume ?? 0.9));
+    liveClientRef.current = client;
+    client.connect(npcIds);
+  }
+
+  async function toggleLiveMic(): Promise<void> {
+    const client = liveClientRef.current;
+    if (!client || liveStatus !== 'ready') return;
+    if (liveMicOn) {
+      client.stopMic(true);
+      setLiveMicOn(false);
+    } else {
+      const ok = await client.startMic();
+      setLiveMicOn(ok);
+    }
+  }
+
+  function sendLiveText(e?: React.FormEvent): void {
+    e?.preventDefault();
+    const client = liveClientRef.current;
+    const cleaned = liveDraft.trim();
+    if (!client || !cleaned || liveStatus !== 'ready') return;
+    setLiveError(null);
+    if (client.sendText(cleaned)) {
+      setLiveDraft('');
+    }
+  }
+
+  function endLiveConversation(): void {
+    const client = liveClientRef.current;
+    if (!client) {
+      setLiveStatus('idle');
+      return;
+    }
+    setLiveMicOn(false);
+    client.endSession();
+  }
+
+  function playConversationSession(group: ConversationSessionGroup): void {
+    const groupKey = `conv:${group.conversationId}`;
+    if (audioState?.activeSpeechGroupKey === groupKey) {
+      soundRef.current?.stopAllSpeech();
+      return;
+    }
+    const items: SpeechBatchItem[] = group.turns.map((t) => ({
+      speakerId: t.speakerId,
+      text: t.text,
+      mood: villagerById.get(t.speakerId)?.mood,
+      itemKey: t.turnId,
+    }));
+    soundRef.current?.enqueueBatch(items, { groupKey, concurrency: 4, maxRetries: 2 });
+  }
+
+  function playChronicleEdition(ed: ChronicleEdition): void {
+    const groupKey = `chronicle:${ed.day}`;
+    if (audioState?.activeSpeechGroupKey === groupKey) {
+      soundRef.current?.stopAllSpeech();
+      return;
+    }
+    const items: SpeechBatchItem[] = [
+      { speakerId: 'chronicle', text: ed.headline, itemKey: `ch-${ed.day}-h` },
+    ];
+    if (ed.subheadline) {
+      items.push({ speakerId: 'chronicle', text: ed.subheadline, itemKey: `ch-${ed.day}-sub` });
+    }
+    items.push({ speakerId: 'chronicle', text: ed.summary, itemKey: `ch-${ed.day}-s` });
+    ed.highlights.forEach((h, i) => {
+      items.push({ speakerId: 'chronicle', text: h, itemKey: `ch-${ed.day}-b-${i}` });
+    });
+    soundRef.current?.enqueueBatch(items, { groupKey, concurrency: 4, maxRetries: 2 });
+  }
+
+  const activeGatherings = useMemo(() => {
+    const evts = (state.snapshot?.activeEvents ?? []).filter((e) => e.active);
+    return evts
+      .map((evt) => {
+        const present = villagers
+          .filter((v) => v.currentZone === evt.zoneId && v.activity !== 'SLEEPING')
+          .slice(0, 3);
+        return { event: evt, present };
+      })
+      .filter((g) => g.present.length >= 2);
+  }, [state.snapshot?.activeEvents, villagers]);
 
   function exitConversationFocus(): void {
     setFocusedThreadId(null);
@@ -572,6 +833,15 @@ export function App() {
     const validation = validateChatDraft(draft);
     if (!validation.valid) {
       setVillagerFeedback(vid, validation.error);
+      return;
+    }
+
+    // v2.25: Route Rowan's player-to-NPC conversations through Vertex AI Gemini Live (unlimited, voice + text).
+    if (focusedParticipants && focusedParticipants.includes('player')) {
+      const targetIds = focusedParticipants.filter((id) => id !== 'player').slice(0, 3);
+      setChatDrafts((prev) => ({ ...prev, [vid]: '' }));
+      setVillagerFeedback(vid, null);
+      startLiveConversation(targetIds.length > 0 ? targetIds : [vid], validation.cleaned);
       return;
     }
 
@@ -1083,9 +1353,11 @@ export function App() {
                     min={0}
                     max={100}
                     value={Math.round((audioState?.voiceVolume ?? 0.9) * 100)}
-                    onChange={(e) =>
-                      soundRef.current?.setVoiceVolume(Number(e.target.value) / 100)
-                    }
+                    onChange={(e) => {
+                      const val = Number(e.target.value) / 100;
+                      soundRef.current?.setVoiceVolume(val);
+                      liveClientRef.current?.setVolume(val);
+                    }}
                   />
                 </label>
                 {audioState && (
@@ -1153,8 +1425,7 @@ export function App() {
             {focusedParticipants ? (
               <div className="spotlight-active">
                 <span className="spotlight-label">
-                  🎯 Focusing: <strong>{villagerNameById.get(focusedParticipants[0]) ?? focusedParticipants[0]}</strong> ↔{' '}
-                  <strong>{villagerNameById.get(focusedParticipants[1]) ?? focusedParticipants[1]}</strong>
+                  🎯 Focusing: <strong>{formatParticipantNames(focusedParticipants)}</strong>
                   {focusedThread?.isLive && <span className="live-badge">LIVE</span>}
                 </span>
                 <div className="spotlight-actions">
@@ -1185,8 +1456,7 @@ export function App() {
                         onClick={() => focusThread(t.threadId)}
                       >
                         <span className="live-dot" />
-                        {villagerNameById.get(t.participantIds[0]) ?? t.participantIds[0]} ↔{' '}
-                        {villagerNameById.get(t.participantIds[1]) ?? t.participantIds[1]}
+                        {formatParticipantNames(t.participantIds)}
                       </button>
                     ))}
                   </>
@@ -1286,21 +1556,37 @@ export function App() {
                       ← All Chats
                     </button>
                     <div className="thread-title-block">
-                      <strong>
-                        {villagerNameById.get(focusedParticipants[0]) ?? focusedParticipants[0]} ↔{' '}
-                        {villagerNameById.get(focusedParticipants[1]) ?? focusedParticipants[1]}
-                      </strong>
+                      <strong>{formatParticipantNames(focusedParticipants)}</strong>
+                      {focusedParticipants.length > 2 && <span className="tier-tag">👥 Group</span>}
                       {focusedThread?.isLive && <span className="live-badge">LIVE</span>}
                     </div>
-                    <button
-                      type="button"
-                      className={memoryPeekOpen ? 'btn-xs active' : 'btn-xs'}
-                      aria-expanded={memoryPeekOpen}
-                      onClick={() => setMemoryPeekOpen((prev) => !prev)}
-                      title="Inspect memories, beliefs, and relationship behind this conversation"
-                    >
-                      🧠 Why?
-                    </button>
+                    <div className="row-gap">
+                      {liveStatus === 'idle' || liveStatus === 'closed' || liveStatus === 'error' ? (
+                        <button
+                          type="button"
+                          className="btn-xs live-call-btn"
+                          title="Start unlimited Vertex AI Gemini Live voice & text conversation"
+                          onClick={() =>
+                            startLiveConversation(
+                              focusedParticipants.filter((pid) => pid !== 'player').slice(0, 3),
+                            )
+                          }
+                        >
+                          {focusedParticipants.filter((pid) => pid !== 'player').length > 1
+                            ? '🎙️ Join Group Live'
+                            : '🎙️ Live Talk'}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className={memoryPeekOpen ? 'btn-xs active' : 'btn-xs'}
+                        aria-expanded={memoryPeekOpen}
+                        onClick={() => setMemoryPeekOpen((prev) => !prev)}
+                        title="Inspect memories, beliefs, and relationship behind this conversation"
+                      >
+                        🧠 Why?
+                      </button>
+                    </div>
                   </div>
 
                   {/* Quick participant info strip with proximity distance */}
@@ -1407,68 +1693,277 @@ export function App() {
                     </div>
                   )}
 
-                  {/* Chronological Chat-App Bubbles */}
+                  {/* v2.25 Active Vertex AI Gemini Live Voice & Text Call Panel */}
+                  {(liveStatus === 'connecting' || liveStatus === 'ready' || liveStatus === 'settling') && (
+                    <div className="live-call-panel" role="region" aria-label="Gemini Live conversation">
+                      <div className="row-between">
+                        <div className="live-call-status">
+                          <span className="live-dot" />
+                          <strong>
+                            {liveStatus === 'connecting'
+                              ? 'Connecting to Gemini Live...'
+                              : liveStatus === 'settling'
+                                ? 'Saving & evaluating outcomes...'
+                                : liveInfo?.mode === 'group'
+                                  ? 'LIVE GROUP VOICE'
+                                  : 'LIVE VOICE'}
+                          </strong>
+                          {liveInfo && (
+                            <span className="muted" style={{ fontSize: '0.68rem' }}>
+                              {liveInfo.model} · {liveInfo.location}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-xs danger"
+                          disabled={liveStatus === 'settling'}
+                          onClick={endLiveConversation}
+                        >
+                          ⏹ End &amp; Save
+                        </button>
+                      </div>
+
+                      {liveInfo && (
+                        <div className="live-participants-bar">
+                          {liveInfo.participants.length > 1 && (
+                            <button
+                              type="button"
+                              className={livePreferredTargetId === null ? 'chip selected' : 'chip'}
+                              onClick={() => {
+                                setLivePreferredTargetId(null);
+                                liveClientRef.current?.setPreferredTarget('auto');
+                              }}
+                              title="Let the floor manager pick who responds next"
+                            >
+                              Auto
+                            </button>
+                          )}
+                          {liveInfo.participants.map((p) => {
+                            const speaking = liveSpeakingId === p.id;
+                            const targeted =
+                              livePreferredTargetId === p.id ||
+                              (livePreferredTargetId === null && liveActiveTargetId === p.id && liveInfo.participants.length > 1);
+                            return (
+                              <button
+                                key={p.id}
+                                type="button"
+                                className={
+                                  speaking
+                                    ? 'chip live-speaking'
+                                    : targeted
+                                      ? 'chip selected'
+                                      : 'chip'
+                                }
+                                onClick={() => {
+                                  if (liveInfo.participants.length > 1) {
+                                    setLivePreferredTargetId(p.id);
+                                    liveClientRef.current?.setPreferredTarget(p.id);
+                                  }
+                                }}
+                                title={`${p.name} • Voice: ${p.voiceName} • Mood: ${p.mood}`}
+                              >
+                                {speaking ? '🔊 ' : ''}
+                                {p.name} <span className="muted">({p.voiceName})</span>
+                              </button>
+                            );
+                          })}
+                          {liveInfo.participants.length > 1 && liveStatus === 'ready' && (
+                            <button
+                              type="button"
+                              className="btn-xs"
+                              onClick={() => liveClientRef.current?.askNextSpeaker()}
+                              title="Invite the next neighbor in the group to chime in"
+                            >
+                              ↪ Next
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="live-transcript-box">
+                        {liveLines.length === 0 ? (
+                          <p className="muted">
+                            {liveStatus === 'ready'
+                              ? 'Speak with the mic or type below — NPC responds in real-time voice + captions. No daily limit!'
+                              : 'Preparing character voice, mood, and memories...'}
+                          </p>
+                        ) : (
+                          liveLines.map((ln) => (
+                            <div
+                              key={ln.id}
+                              className={ln.role === 'user' ? 'live-line user' : 'live-line npc'}
+                            >
+                              <strong>{ln.speakerName}:</strong>{' '}
+                              <span className={ln.final ? '' : 'muted'}>{ln.text}</span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+
+                      <div className="live-controls-row">
+                        <button
+                          type="button"
+                          className={liveMicOn ? 'btn-xs active mic-on' : 'btn-xs'}
+                          disabled={liveStatus !== 'ready'}
+                          onClick={() => void toggleLiveMic()}
+                        >
+                          {liveMicOn ? '🎤 Mic On (Tap to stop)' : '🔇 Mic Off'}
+                        </button>
+                        <label className="inline-toggle" style={{ fontSize: '0.7rem' }}>
+                          <input
+                            type="checkbox"
+                            checked={livePauseWorld}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setLivePauseWorld(checked);
+                              if (checked && currentSpeed !== 0) {
+                                livePrevSpeedRef.current = currentSpeed;
+                                void setSpeed(0);
+                              } else if (!checked) {
+                                restoreSpeedAfterLive();
+                              }
+                            }}
+                          />
+                          <span>Pause village clock</span>
+                        </label>
+                      </div>
+
+                      <form className="chat-form" onSubmit={sendLiveText}>
+                        <input
+                          type="text"
+                          value={liveDraft}
+                          maxLength={MAX_CHAT_LENGTH}
+                          placeholder={
+                            liveStatus === 'ready' ? 'Type a line to send live...' : 'Connecting...'
+                          }
+                          onChange={(e) => setLiveDraft(e.target.value)}
+                          disabled={liveStatus !== 'ready'}
+                        />
+                        <button className="btn primary" type="submit" disabled={liveStatus !== 'ready'}>
+                          Send
+                        </button>
+                      </form>
+                    </div>
+                  )}
+
+                  {liveError && (
+                    <p className="chat-feedback" role="status">
+                      ⚠️ {liveError}
+                    </p>
+                  )}
+
+                  {liveOutcomes.length > 0 && (
+                    <div className="live-outcome-card" role="status">
+                      <div className="row-between">
+                        <strong>✨ Live Conversation Outcomes</strong>
+                        <button type="button" className="btn-link" onClick={() => setLiveOutcomes([])}>
+                          ✕
+                        </button>
+                      </div>
+                      <ul>
+                        {liveOutcomes.map((oc) => (
+                          <li key={oc.villagerId}>
+                            <strong>{oc.villagerName}</strong>: Affinity{' '}
+                            {oc.affinityDelta >= 0 ? `+${oc.affinityDelta}` : oc.affinityDelta}, Trust{' '}
+                            {oc.trustDelta >= 0 ? `+${oc.trustDelta}` : oc.trustDelta} · mood{' '}
+                            <em>{oc.mood}</em>
+                            {oc.cappedByDailyLimit && ' (daily ±25 cap reached)'}
+                            {oc.scheduleAdapted && oc.adaptationSummary ? ` · Plan: ${oc.adaptationSummary}` : ''}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {/* Chronological Chat-App Bubbles (grouped by conversationId for 1-click TTS playback) */}
                   <div className="chat-thread-messages">
                     {!focusedThread || focusedThread.turns.length === 0 ? (
                       <div className="empty-thread">
                         <p>
-                          Start a conversation with{' '}
+                          Start a live conversation with{' '}
                           <strong>{effectiveReplyVillager?.name ?? 'this villager'}</strong>!
                         </p>
                         <p className="muted">
-                          Ask about their day, invite them to Lantern Inn, or share village news —
-                          they remember and adapt their plans.
+                          Click <strong>🎙️ Live Talk</strong> for real-time voice + text, or type
+                          below — they respond in character and remember what was said.
                         </p>
                       </div>
                     ) : (
-                      focusedThread.turns.map((turn) => {
-                        const isRight =
-                          turn.speakerId === 'player' ||
-                          turn.speakerId === focusedParticipants[1];
-                        const speakerObj = villagerById.get(turn.speakerId);
+                      groupTurnsByConversation(focusedThread.turns).map((session) => {
+                        const isSessionPlaying =
+                          audioState?.activeSpeechGroupKey === `conv:${session.conversationId}`;
                         return (
-                          <div
-                            key={turn.turnId}
-                            className={isRight ? 'chat-bubble-row right' : 'chat-bubble-row left'}
-                          >
-                            <div
-                              className={
-                                turn.speakerId === 'player'
-                                  ? 'chat-bubble player-bubble'
-                                  : 'chat-bubble npc-bubble'
-                              }
-                              style={
-                                speakerObj
-                                  ? { borderLeftColor: speakerObj.accentColor }
-                                  : undefined
-                              }
-                            >
-                              <div className="bubble-meta">
-                                <span className="bubble-sender">
-                                  {turn.speakerId === 'player' ? 'Rowan' : turn.speakerName}
+                          <div key={session.conversationId} className="conv-session-group">
+                            {session.turns.length >= 2 && (
+                              <div className="conv-session-bar">
+                                <span className="muted">
+                                  {formatGameClock(session.firstGameMinute)} • {session.turns.length}{' '}
+                                  turns
                                 </span>
-                                <span className="time">
-                                  {formatGameClock(turn.gameMinute)}
-                                  <button
-                                    type="button"
-                                    className="btn-link"
-                                    style={{ marginLeft: '6px', fontSize: '0.78rem' }}
-                                    title="Speak aloud with Gemini TTS voice"
-                                    onClick={() => {
-                                      soundRef.current?.setVoiceEnabled(true);
-                                      soundRef.current?.enqueueSpeech(
-                                        turn.speakerId,
-                                        turn.text,
-                                        speakerObj?.mood,
-                                      );
-                                    }}
-                                  >
-                                    🔊
-                                  </button>
-                                </span>
+                                <button
+                                  type="button"
+                                  className={isSessionPlaying ? 'btn-xs active' : 'btn-xs'}
+                                  title="Play full multi-turn conversation aloud (parallel Gemini TTS with retry)"
+                                  onClick={() => playConversationSession(session)}
+                                >
+                                  {isSessionPlaying ? '⏹ Stop' : '▶ Play Conversation'}
+                                </button>
                               </div>
-                              <p>{turn.text}</p>
-                            </div>
+                            )}
+                            {session.turns.map((turn) => {
+                              const isRight =
+                                turn.speakerId === 'player' ||
+                                (focusedParticipants.length === 2 &&
+                                  turn.speakerId === focusedParticipants[1]);
+                              const speakerObj = villagerById.get(turn.speakerId);
+                              const isSpeakingNow = audioState?.activeSpeechItemKey === turn.turnId;
+                              return (
+                                <div
+                                  key={turn.turnId}
+                                  className={isRight ? 'chat-bubble-row right' : 'chat-bubble-row left'}
+                                >
+                                  <div
+                                    className={`${
+                                      turn.speakerId === 'player'
+                                        ? 'chat-bubble player-bubble'
+                                        : 'chat-bubble npc-bubble'
+                                    }${isSpeakingNow ? ' speaking-now' : ''}`}
+                                    style={
+                                      speakerObj
+                                        ? { borderLeftColor: speakerObj.accentColor }
+                                        : undefined
+                                    }
+                                  >
+                                    <div className="bubble-meta">
+                                      <span className="bubble-sender">
+                                        {turn.speakerId === 'player' ? 'Rowan' : turn.speakerName}
+                                      </span>
+                                      <span className="time">
+                                        {formatGameClock(turn.gameMinute)}
+                                        <button
+                                          type="button"
+                                          className="btn-link"
+                                          style={{ marginLeft: '6px', fontSize: '0.78rem' }}
+                                          title="Speak aloud with Gemini TTS voice"
+                                          onClick={() => {
+                                            soundRef.current?.setVoiceEnabled(true);
+                                            soundRef.current?.enqueueSpeech(
+                                              turn.speakerId,
+                                              turn.text,
+                                              speakerObj?.mood,
+                                            );
+                                          }}
+                                        >
+                                          🔊
+                                        </button>
+                                      </span>
+                                    </div>
+                                    <p>{turn.text}</p>
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
                         );
                       })
@@ -1555,14 +2050,31 @@ export function App() {
                         onChange={(e) => setChatSearchQuery(e.target.value)}
                       />
                       {participantFilter !== 'all' && participantFilter !== 'player' && (
-                        <button
-                          type="button"
-                          className="btn-xs active"
-                          onClick={() => startDirectChatWith(participantFilter)}
-                        >
-                          💬 Chat {villagerNameById.get(participantFilter)}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            className="btn-xs live-call-btn"
+                            onClick={() => startLiveConversation([participantFilter])}
+                          >
+                            🎙️ Live
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-xs active"
+                            onClick={() => startDirectChatWith(participantFilter)}
+                          >
+                            💬 Chat
+                          </button>
+                        </>
                       )}
+                      <button
+                        type="button"
+                        className={groupPickerOpen ? 'btn-xs active' : 'btn-xs'}
+                        title="Start a live group voice conversation (up to 3 villagers + Rowan)"
+                        onClick={() => setGroupPickerOpen((prev) => !prev)}
+                      >
+                        👥 Group Live
+                      </button>
                       {chatSearchQuery && (
                         <button
                           type="button"
@@ -1602,6 +2114,68 @@ export function App() {
                     </div>
                   </div>
 
+                  {groupPickerOpen && (
+                    <div className="group-picker-panel">
+                      <div className="row-between">
+                        <strong>👥 Start Group Live (pick 2–3 villagers)</strong>
+                        <button
+                          type="button"
+                          className="btn-xs primary"
+                          disabled={groupSelectedIds.length < 2}
+                          onClick={() => startLiveConversation(groupSelectedIds)}
+                        >
+                          🎙️ Start ({groupSelectedIds.length}/3)
+                        </button>
+                      </div>
+                      {activeGatherings.length > 0 && (
+                        <div className="filter-pills" style={{ marginTop: '0.35rem' }}>
+                          {activeGatherings.map(({ event, present }) => (
+                            <button
+                              key={event.eventId}
+                              type="button"
+                              className="btn-xs live-call-btn"
+                              onClick={() => startLiveConversation(present.map((v) => v.id))}
+                            >
+                              Join {event.title.slice(0, 26)} ({present.map((v) => v.name).join(', ')})
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <div className="filter-pills" style={{ marginTop: '0.35rem' }}>
+                        {[...villagers]
+                          .sort((a, b) => {
+                            if (!playerPos) return a.name.localeCompare(b.name);
+                            return manhattanDistance(playerPos, a.position) - manhattanDistance(playerPos, b.position);
+                          })
+                          .map((v) => {
+                            const selected = groupSelectedIds.includes(v.id);
+                            const dist = playerPos ? manhattanDistance(playerPos, v.position) : null;
+                            return (
+                              <button
+                                key={v.id}
+                                type="button"
+                                className={selected ? 'chip selected' : 'chip'}
+                                style={{ borderColor: v.accentColor }}
+                                onClick={() =>
+                                  setGroupSelectedIds((prev) =>
+                                    prev.includes(v.id)
+                                      ? prev.filter((x) => x !== v.id)
+                                      : prev.length < 3
+                                        ? [...prev, v.id]
+                                        : prev,
+                                  )
+                                }
+                              >
+                                {selected ? '✓ ' : ''}
+                                {v.name}
+                                {dist !== null ? ` (${dist}t)` : ''}
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="inbox-list">
                     <h3>
                       {participantFilter === 'all'
@@ -1617,11 +2191,6 @@ export function App() {
                       </div>
                     ) : (
                       filteredThreads.map((thread) => {
-                        const [p1, p2] = thread.participantIds;
-                        const name1 = villagerNameById.get(p1) ?? p1;
-                        const name2 = villagerNameById.get(p2) ?? p2;
-                        const v1 = villagerById.get(p1);
-                        const v2 = villagerById.get(p2);
                         return (
                           <button
                             key={thread.threadId}
@@ -1631,16 +2200,20 @@ export function App() {
                           >
                             <div className="thread-card-top">
                               <span className="thread-card-names">
-                                <span
-                                  className="person-dot"
-                                  style={{ background: v1?.accentColor ?? '#22d3ee' }}
-                                />
-                                {name1} ↔{' '}
-                                <span
-                                  className="person-dot"
-                                  style={{ background: v2?.accentColor ?? '#22d3ee' }}
-                                />
-                                {name2}
+                                {thread.participantIds.map((pid, idx) => {
+                                  const vObj = villagerById.get(pid);
+                                  return (
+                                    <React.Fragment key={pid}>
+                                      {idx > 0 && (thread.isGroup ? ' · ' : ' ↔ ')}
+                                      <span
+                                        className="person-dot"
+                                        style={{ background: vObj?.accentColor ?? '#22d3ee' }}
+                                      />
+                                      {villagerNameById.get(pid) ?? pid}
+                                    </React.Fragment>
+                                  );
+                                })}
+                                {thread.isGroup && <span className="tier-tag">👥</span>}
                                 {thread.isLive && <span className="live-badge">LIVE</span>}
                               </span>
                               <span className="time">
@@ -1701,6 +2274,14 @@ export function App() {
                         </span>
                       )}
                       <span className="mood">{selectedVillager.mood}</span>
+                      <button
+                        type="button"
+                        className="btn-xs live-call-btn"
+                        title="Start unlimited Gemini Live voice & text conversation"
+                        onClick={() => startLiveConversation([selectedVillager.id])}
+                      >
+                        🎙️ Live
+                      </button>
                       <button
                         type="button"
                         className="btn-xs active"
@@ -2528,27 +3109,68 @@ export function App() {
             </section>
           )}
 
-          {/* TAB 4: WILLOWBROOK CHRONICLE */}
+          {/* TAB 4: WILLOWBROOK CHRONICLE (v2.25 Tabloid Edition + 1-Click TTS) */}
           {activeTab === 'chronicle' && (
             <section className="inspector-card scrollable-card">
-              <h3>📰 The Willowbrook Chronicle</h3>
+              <h3>🗞️ The Willowbrook Tattler &amp; Chronicle</h3>
               {(state.snapshot?.chronicle ?? []).length === 0 ? (
                 <p className="muted">
                   The first morning newspaper publishes at midnight when Day 1 rolls into Day 2.
                 </p>
               ) : (
                 <div className="stack-list">
-                  {[...(state.snapshot?.chronicle ?? [])].reverse().map((ed) => (
-                    <article key={ed.day} className="turn">
-                      <strong>{ed.headline}</strong>
-                      <p>{ed.summary}</p>
-                      <ul className="chronicle-list">
-                        {ed.highlights.map((h, i) => (
-                          <li key={i}>{h}</li>
-                        ))}
-                      </ul>
-                    </article>
-                  ))}
+                  {[...(state.snapshot?.chronicle ?? [])].reverse().map((ed) => {
+                    const isTabloid = ed.style === 'TABLOID';
+                    const isReading = audioState?.activeSpeechGroupKey === `chronicle:${ed.day}`;
+                    const curKey = audioState?.activeSpeechItemKey;
+                    return (
+                      <article
+                        key={ed.day}
+                        className={isTabloid ? 'turn tabloid-edition' : 'turn'}
+                      >
+                        <div className="row-between tabloid-masthead">
+                          <span className="tabloid-kicker">
+                            {isTabloid ? '🔥 EXCLUSIVE · DAY ' : '📰 DAY '}
+                            {ed.day} · {ed.weatherSummary}
+                            {ed.dialogueCount != null ? ` · ${ed.dialogueCount} chatter` : ''}
+                          </span>
+                          <button
+                            type="button"
+                            className={isReading ? 'btn-xs active' : 'btn-xs'}
+                            title="Listen to this edition read aloud by our tabloid narrator (Laomedeia)"
+                            onClick={() => playChronicleEdition(ed)}
+                          >
+                            {isReading ? '⏹ Stop' : '🔊 Read Edition'}
+                          </button>
+                        </div>
+                        <strong
+                          className={`tabloid-headline${curKey === `ch-${ed.day}-h` ? ' speaking-line' : ''}`}
+                        >
+                          {ed.headline}
+                        </strong>
+                        {ed.subheadline && (
+                          <p
+                            className={`tabloid-subheadline${curKey === `ch-${ed.day}-sub` ? ' speaking-line' : ''}`}
+                          >
+                            {ed.subheadline}
+                          </p>
+                        )}
+                        <p className={curKey === `ch-${ed.day}-s` ? 'speaking-line' : ''}>
+                          {ed.summary}
+                        </p>
+                        <ul className="chronicle-list">
+                          {ed.highlights.map((h, i) => (
+                            <li
+                              key={i}
+                              className={curKey === `ch-${ed.day}-b-${i}` ? 'speaking-line' : ''}
+                            >
+                              {h}
+                            </li>
+                          ))}
+                        </ul>
+                      </article>
+                    );
+                  })}
                 </div>
               )}
             </section>

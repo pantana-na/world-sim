@@ -24,6 +24,7 @@ from agents.village_agent.agent import CognitiveDegradedError, VillageCognitiveC
 from agents.village_agent.guardrails import GuardrailBlockedError
 from world_sim.audit_log import DetailedAuditLogger, build_default_audit_logger, build_noop_audit_logger
 from world_sim.engine import ActionLimitExceededError, VillageSimulation
+from world_sim.live_voice import LIVE_MAX_GROUP_NPCS, GeminiLiveProxyService, run_live_voice_bridge
 from world_sim.living_world import ITEM_CATALOG
 from world_sim.models import (
     AgentActionRequest,
@@ -152,6 +153,7 @@ def create_app(
     tick_interval_sec: float = 0.5,
     tts_service: GeminiTtsService | None = None,
     audit_logger: DetailedAuditLogger | None = None,
+    live_service: GeminiLiveProxyService | None = None,
 ) -> FastAPI:
     resolved_audit = audit_logger if audit_logger is not None else (
         simulation.audit if simulation is not None else build_default_audit_logger()
@@ -166,11 +168,12 @@ def create_app(
         if audit_logger.enabled and sim.cognitive.on_llm_call is None:
             sim.cognitive.on_llm_call = audit_logger.record_llm_call
     tts = tts_service or GeminiTtsService()
+    live_svc = live_service or GeminiLiveProxyService()
     sandbox_worlds: OrderedDict[str, VillageSimulation] = OrderedDict()
     ws_hub = WebSocketHub()
     sse_hub = SseHub()
     rate_limiter = SlidingWindowRateLimiter(max_requests=10, window_sec=60.0)
-    tts_rate_limiter = SlidingWindowRateLimiter(max_requests=24, window_sec=60.0)
+    tts_rate_limiter = SlidingWindowRateLimiter(max_requests=60, window_sec=60.0)
     idempotency = IdempotencyStore(ttl_sec=300.0)
 
     def _resolve_sim(request: Request) -> VillageSimulation:
@@ -311,7 +314,7 @@ def create_app(
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' ws: wss:; frame-ancestors 'none';",
+            "img-src 'self' data: blob:; media-src 'self' blob: data:; worker-src 'self' blob:; connect-src 'self' ws: wss:; frame-ancestors 'none';",
         )
         return response
 
@@ -1221,7 +1224,7 @@ def create_app(
         if not tts_rate_limiter.check_and_record(caller):
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Voice speech rate limit exceeded (max 24 requests/minute)",
+                detail="Voice speech rate limit exceeded (max 60 requests/minute)",
             )
         try:
             speech = await tts.synthesize(
@@ -1267,6 +1270,75 @@ def create_app(
         if doc_path.exists():
             return PlainTextResponse(doc_path.read_text(encoding="utf-8"), media_type="text/markdown")
         return PlainTextResponse("# World-Sim Agent API v2.0\nSee `/openapi.json` for schema.", media_type="text/markdown")
+
+    @app.get("/api/v1/live/config", tags=["Voice & Audio"])
+    async def get_live_voice_config(_caller: str = Depends(resolve_authenticated_caller)) -> dict[str, Any]:
+        from world_sim.engine import LIVE_DAILY_AFFINITY_DELTA_CAP, LIVE_DAILY_TRUST_DELTA_CAP
+
+        return {
+            **live_svc.config_summary(),
+            "unlimitedConversations": True,
+            "dailyAffinityDeltaCap": LIVE_DAILY_AFFINITY_DELTA_CAP,
+            "dailyTrustDeltaCap": LIVE_DAILY_TRUST_DELTA_CAP,
+            "voices": list_voice_catalog(tts.primary_model, tts.location),
+        }
+
+    async def _handle_live_ws(ws: WebSocket, raw_ids: list[str]) -> None:
+        client_host = ws.client.host if ws.client else None
+        try:
+            caller = authenticate_headers(ws.headers, client_host=client_host)
+        except HTTPException:
+            await ws.close(code=1008)
+            return
+
+        cleaned_ids = list(dict.fromkeys(x.strip() for x in raw_ids if x and x.strip()))
+        if not cleaned_ids or len(cleaned_ids) > LIVE_MAX_GROUP_NPCS:
+            await ws.close(code=1008)
+            return
+        if any(vid not in sim.villagers for vid in cleaned_ids):
+            await ws.close(code=1008)
+            return
+
+        await ws.accept()
+        try:
+            conv_id, participants = await sim.begin_live_conversation_async(cleaned_ids)
+        except Exception:
+            await ws.send_json({"type": "error", "code": "INIT_FAILED", "detail": "Unable to start live session."})
+            await ws.close(code=1011)
+            return
+
+        async def _finalize(transcript: list[tuple[str, str, str]]) -> dict[str, Any]:
+            return await sim.finish_live_conversation_async(
+                conversation_id=conv_id,
+                villager_ids=cleaned_ids,
+                transcript=transcript,
+                caller_email=caller,
+            )
+
+        try:
+            await run_live_voice_bridge(
+                ws=ws,
+                live_service=live_svc,
+                conversation_id=conv_id,
+                participants=participants,
+                caller_email=caller,
+                on_finalize=_finalize,
+            )
+        finally:
+            with contextlib.suppress(Exception):
+                await ws.close()
+
+    @app.websocket("/ws/live/group")
+    async def ws_live_group(ws: WebSocket) -> None:
+        """v2.25 Option G1 multi-session Vertex AI Gemini Live group chat (up to 3 NPCs + Rowan)."""
+        ids_param = (ws.query_params.get("ids") or "").strip()
+        raw_ids = [part.strip() for part in ids_param.split(",") if part.strip()]
+        await _handle_live_ws(ws, raw_ids)
+
+    @app.websocket("/ws/live/{villager_id}")
+    async def ws_live_villager(ws: WebSocket, villager_id: str) -> None:
+        """v2.25 Unlimited 1-on-1 Vertex AI Gemini Live bidirectional voice & text conversation."""
+        await _handle_live_ws(ws, [villager_id])
 
     @app.websocket("/ws/world")
     async def ws_world(ws: WebSocket) -> None:

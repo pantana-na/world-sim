@@ -1095,9 +1095,13 @@ def execute_conflict_lobbying_or_town_vote(
     day: int,
     game_minute: int,
     alliances: list[AlliancePact] | None = None,
+    convened_by_player: bool = True,
 ) -> dict[str, Any]:
     """Execute realistic political lobbying (`side_a`/`side_b`) or a Democratic Town Meeting Vote (`compromise`)."""
     from world_sim.market_and_conflicts import apply_conflict_tension_delta
+
+    prev_status_before_vote = conflict.status
+    prev_winner_before_vote = conflict.winning_side
 
     if stance in ("side_a", "side_b"):
         prev_side = conflict.player_side
@@ -1277,10 +1281,14 @@ def execute_conflict_lobbying_or_town_vote(
     else:
         winner = "compromise"
         conflict.winning_side = "compromise"
-        # v2.7 BUG-V26-02: Cool formal Town Council compromises cleanly to <= 28 (so 5-5 ties at 100 don't bounce back!)
-        conflict.tension = min(28, max(0, conflict.tension - 20))
+        # v2.7 BUG-V26-02 / v2.25 BUG-V224-02: Cool formal Town Council compromises cleanly to <= 28,
+        # and close repeat-compromise EMERGENT disputes as RESOLVED so they cannot flip-flop for weeks.
+        repeat_emergent_compromise = conflict.scope == "EMERGENT" and (
+            prev_status_before_vote == "COMPROMISED" or prev_winner_before_vote == "compromise"
+        )
+        conflict.tension = 12 if repeat_emergent_compromise else min(28, max(0, conflict.tension - 20))
         conflict.resolution_note = f"Town Council Compromise: {note}"[:200]
-        conflict.status = "COMPROMISED"
+        conflict.status = "RESOLVED" if repeat_emergent_compromise else "COMPROMISED"
         conflict.resolved_day = day
         conflict.policy_effect = f"Balanced compromise adopted ({tallies['compromise']} compromise, {tallies['side_a']}A/{tallies['side_b']}B)"
 
@@ -1331,10 +1339,14 @@ def execute_conflict_lobbying_or_town_vote(
                 )
 
     # Update objectives & Holistic Emotion States for every villager (GOOD consequences for winners, BAD for losers!)
+    # v2.25 BUG-V224-01: Only shift Rowan ("player") relationships when Rowan convened the vote or actively lobbied;
+    # autonomous Steward-convened votes must NOT grant passive +100/+100 while Rowan is AFK.
+    player_involved_in_vote = convened_by_player or conflict.player_side in ("side_a", "side_b")
     for vid, v in villagers.items():
         v_choice = raw_vote_choice.get(vid, "compromise")
         if winner == "compromise":
-            adjust_relationship(relationships, "player", vid, delta_affinity=8, delta_trust=6, gossip=f"Convened fair vote on {conflict.title}")
+            if player_involved_in_vote:
+                adjust_relationship(relationships, "player", vid, delta_affinity=8, delta_trust=6, gossip=f"Convened fair vote on {conflict.title}")
             for w in v.wants:
                 w.satisfaction = clamp_need(w.satisfaction + 12)
                 if w.status == "FRUSTRATED" and w.satisfaction >= 50:
@@ -1344,20 +1356,22 @@ def execute_conflict_lobbying_or_town_vote(
             )
         elif v_choice == winner:
             # Winner: objective boost + proud/vindicated emotion + warm bond with player!
-            adjust_relationship(relationships, "player", vid, delta_affinity=10, delta_trust=7, gossip=f"Won Town Council vote on {conflict.title}")
+            if player_involved_in_vote:
+                adjust_relationship(relationships, "player", vid, delta_affinity=10, delta_trust=7, gossip=f"Won Town Council vote on {conflict.title}")
             for w in v.wants:
                 w.satisfaction = clamp_need(w.satisfaction + 25)
                 if w.satisfaction >= 85 and w.tier == "EMERGENT":
                     w.status = "SATISFIED"
                 elif w.status == "FRUSTRATED":
                     w.status = "ACTIVE"
-            v.needs.inspiration = clamp_need(v.needs.inspiration + 15)
+            v.needs.inspiration = clamp_need(v.needs.inspiration + 10)
             compute_holistic_emotion(
                 villager=v, conflicts=[conflict], relationships=relationships, recent_event_valence=38, llm_mood_hint="proud"
             )
         else:
             # Loser: objective frustration setback + bitter/resentful emotion + resentment toward player!
-            adjust_relationship(relationships, "player", vid, delta_affinity=-8, delta_trust=-6, gossip=f"Lost Town Council vote on {conflict.title}")
+            if player_involved_in_vote:
+                adjust_relationship(relationships, "player", vid, delta_affinity=-8, delta_trust=-6, gossip=f"Lost Town Council vote on {conflict.title}")
             for w in v.wants:
                 w.satisfaction = clamp_need(w.satisfaction - 22)
                 if w.satisfaction < 40:
@@ -1411,6 +1425,72 @@ _COALITION_NAMES: tuple[str, ...] = (
     "Lantern & Hearth Compact",
     "Creekside Mutual Aid Circle",
 )
+
+
+def maybe_dissolve_broken_alliances(
+    *,
+    villagers: dict[str, VillagerState],
+    relationships: list[RelationshipEdge],
+    alliances: list[AlliancePact],
+    bulletin_board: list[BulletinPost],
+    day: int,
+    game_minute: int = 0,
+) -> list[AlliancePact]:
+    """v2.25 BUG-V224-04: Dissolve any AlliancePact whose members have turned hostile or lost trust."""
+    if not alliances:
+        return []
+    dissolved: list[AlliancePact] = []
+    remaining: list[AlliancePact] = []
+    for pact in alliances:
+        members = [m for m in pact.member_ids if m in villagers]
+        broken_pair: tuple[str, str, int, int] | None = None
+        for i in range(len(members)):
+            for j in range(i + 1, len(members)):
+                a, b = members[i], members[j]
+                aff_ab = lookup_directed_affinity(relationships, a, b)
+                aff_ba = lookup_directed_affinity(relationships, b, a)
+                aff_avg = _affinity_between(relationships, a, b)
+                trust_ab = lookup_directed_trust(relationships, a, b)
+                trust_ba = lookup_directed_trust(relationships, b, a)
+                min_aff = min(aff_ab, aff_ba, aff_avg)
+                min_trust = min(trust_ab, trust_ba)
+                if min_aff <= -20 or min_trust <= 20:
+                    broken_pair = (a, b, min_aff, min_trust)
+                    break
+            if broken_pair is not None:
+                break
+        if broken_pair is None and len(members) >= 2:
+            remaining.append(pact)
+            continue
+        dissolved.append(pact)
+        if broken_pair is not None:
+            a, b, min_aff, min_trust = broken_pair
+            na = villagers[a].name
+            nb = villagers[b].name
+            bulletin_board.append(
+                BulletinPost(
+                    postId=_uid(f"post-ally-break-d{day}"),
+                    author="Willowbrook Civic Council",
+                    title=truncate_clean(f"💔 Pact Dissolved: {pact.name}", 80),
+                    body=truncate_clean(
+                        f"{na} and {nb} have formally ended the {pact.name} after bitter fallout "
+                        f"(affinity {min_aff:+d}, trust {min_trust}). Coalition discounts & voting blocs are over.",
+                        280,
+                    ),
+                    zoneId=ZoneId.TOWN_SQUARE,
+                    day=day,
+                    gameMinute=game_minute,
+                    readBy=list(members),
+                )
+            )
+            note = f"{pact.name} collapsed after fallout between {na} and {nb}!"
+            for mid in members:
+                villagers[mid].known_gossip = [*villagers[mid].known_gossip, note][-8:]
+    if dissolved:
+        alliances[:] = remaining
+        if len(bulletin_board) > 20:
+            del bulletin_board[:-20]
+    return dissolved
 
 
 def maybe_form_village_alliances(
@@ -1669,6 +1749,7 @@ def maybe_run_autonomous_town_vote(
         day=day,
         game_minute=game_minute,
         alliances=alliances,
+        convened_by_player=False,
     )
     # Rowan did not trigger this vote; do not mark Rowan as mediator
     target.player_side = None

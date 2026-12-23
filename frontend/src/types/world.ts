@@ -104,9 +104,12 @@ export interface BulletinPost {
 export interface ChronicleEdition {
   day: number;
   headline: string;
+  subheadline?: string | null;
   summary: string;
   highlights: string[];
   weatherSummary: string;
+  dialogueCount?: number | null;
+  style?: 'STANDARD' | 'TABLOID';
   createdAt: string;
 }
 
@@ -270,6 +273,7 @@ export interface VillagerState {
   gold?: number;
   reputation?: number;
   craftXp?: number;
+  seasonCraftXp?: number;
   craftMasteryTier?: 'APPRENTICE' | 'JOURNEYMAN' | 'MASTER' | 'GRANDMASTER';
   inventory?: Record<string, number>;
   knownGossip?: string[];
@@ -285,6 +289,7 @@ export interface DialogueTurn {
   speakerId: string;
   speakerName: string;
   listenerId: string;
+  groupParticipants?: string[] | null;
   text: string;
   gameMinute: number;
   createdAt: string;
@@ -343,7 +348,7 @@ export interface CommunityLoan {
   amountGold: number;
   issuedDay: number;
   repaidDay?: number | null;
-  status: 'ACTIVE' | 'REPAID';
+  status: 'ACTIVE' | 'REPAID' | 'DEFAULTED';
 }
 
 export interface HarvestFairResult {

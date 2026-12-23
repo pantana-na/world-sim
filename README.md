@@ -1,6 +1,6 @@
-# World-Sim: Willowbrook — 2D AI Village Life Simulation (`v2.24`)
+# World-Sim: Willowbrook — 2D AI Village Life Simulation (`v2.25`)
 
-An always-on, autonomous **2D AI Village Life Simulation** powered by **Phaser 3 + React 18 / Vite / TypeScript** on the frontend and **FastAPI (REST, SSE & WebSockets) + Google ADK 2.0 / Gemini 4 Hydrogen (`gemini-4-hydrogen`) + Gemini TTS (`gemini-3.8-flash-tts`)** on the backend. Built under the **3-Phase AI-SDLC**, **Google Cloud Well-Architected Framework (WAF 6 Pillars)**, and **Google Secure AI Framework (SAIF 2.0)**.
+An always-on, autonomous **2D AI Village Life Simulation** powered by **Phaser 3 + React 18 / Vite / TypeScript** on the frontend and **FastAPI (REST, SSE & WebSockets) + Google ADK 2.0 / Gemini 4 Hydrogen (`gemini-4-hydrogen`) + Vertex AI Gemini Live (`gemini-3.8-live`) + Gemini TTS (`gemini-3.8-flash-tts`)** on the backend. Built under the **3-Phase AI-SDLC**, **Google Cloud Well-Architected Framework (WAF 6 Pillars)**, and **Google Secure AI Framework (SAIF 2.0)**.
 
 ---
 
@@ -26,7 +26,7 @@ An always-on, autonomous **2D AI Village Life Simulation** powered by **Phaser 3
 - **Cloud Run Service:** `world-sim-gateway-nonprod` (`min_instances=1`, `max_instances=1`, `--no-cpu-throttling` / `cpu_idle=false`, `1 vCPU / 1 GiB`, `timeout=3600s`)
 - **Zero-Trust Auth:** Pattern 1B **Direct Cloud Run IAP** (zero `allUsers` / `allAuthenticatedUsers`). Programmatic agents authenticate via ADC-signed JWTs (`sa-world-sim-agent-nonprod@world-sim-np-202612.iam.gserviceaccount.com`).
 - **Storage:** Google Cloud Firestore (Native, `(default)` database) in GCP; SQLite (`./data/world_sim.sqlite3`) for local development.
-- **Repository:** `pantana-na/world-sim` (`main` branch, PR-only merges; latest release `v2.24`).
+- **Repository:** `pantana-na/world-sim` (`main` branch, PR-only merges; latest release `v2.25`).
 
 ```text
 Browser (Phaser 3 + React SPA) ──(HTTPS + WSS / IAP)──► Cloud Run Gateway (min=1, max=1, no CPU throttling)
@@ -184,9 +184,9 @@ To prevent unlimited spamming by either Rowan (via UI or `/api/v1/agent/act`) or
 | **Village-wide** | Autonomous Town Council vote | `1 / day` | — |
 
 ### 4.6 AI Cognitive Engine & 4-Point SAIF 2.0 Guardrails
-- **Model:** `gemini-4-hydrogen` (`MODEL_LOCATION=global`, regional fallback `gemini-4-argon`), `THINKING_LEVEL_DIALOGUE=LOW`, semaphore-bounded concurrency (`3` for background NPC/replan calls, plus a **dedicated interactive priority semaphore** for player `/chat` so live replies never stall behind midnight schedule replanning, `v2.24`), `12s` default timeout (`16s` conversation outcome / `1,536` max tokens, `20s` next-day schedule replan, `24s` dynamic reset scenario), up to `2` jittered retries. Audit `llm_call` records separate semaphore `queueWaitMs` from `latencyMs` (API execution time).
+- **Model:** `gemini-4-hydrogen` (`MODEL_LOCATION=global`, regional fallback `gemini-4-argon`), `THINKING_LEVEL_DIALOGUE=LOW`, semaphore-bounded concurrency (`3` for background NPC/replan calls, plus a **dedicated interactive priority semaphore** for player `/chat` & Live outcome evaluation so live replies never stall behind midnight schedule replanning, `v2.24`–`v2.25`), `16s` dialogue timeout (`v2.25`, bumped from `12s` to eliminate cold-cancel retry cliffs; `16s`–`22s` outcome eval, `20s` next-day schedule replan & tabloid Chronicle rewrite, `24s` dynamic reset/season scenario), up to `2` jittered retries. Audit `llm_call` records separate semaphore `queueWaitMs` from `latencyMs` (API execution time).
 - **5 Canonical Intents:** `PLAN_DAILY_ROUTINE`, `NPC_TO_NPC_DIALOGUE`, `PLAYER_TO_NPC_DIALOGUE`, `REFLECT_AND_SUMMARIZE`, `OTHERS`.
-- **Proximity & Roundtable Conversations:** Up to `3` concurrent conversations (`dist <= 3` Manhattan, `120m` per-villager cooldown, `300m` per-pair cooldown so villagers mingle across the cast instead of repeating the same 1-on-1 chat, blocked when either villager has `energy <= 18`). Auto-expands to `3–4` villager roundtables during active zone events or Town Bell gatherings (also enforcing `energy > 18` and the `300m` per-pair cooldown across all joined participants, `v2.22`).
+- **Proximity & Roundtable Conversations:** Up to `3` concurrent conversations (`dist <= 3` Manhattan, `120m` per-villager cooldown, `300m` per-pair cooldown so villagers mingle across the cast instead of repeating the same 1-on-1 chat, blocked when either villager has `energy <= 18`). Auto-expands to `3–4` villager roundtables during active zone events or Town Bell gatherings (enforcing `energy > 18` and the `300m` per-pair cooldown across all joined participants, `v2.22`). In `v2.25`, group `DialogueTurn`s carry `groupParticipants` so the UI keeps each roundtable in a single group thread (instead of splintering into pairs), and 3rd/4th participants receive individual mood/belief/goal/plan outcome evaluation via `evaluate_group_conversation_outcomes`.
 - **4-Point Guardrails (`agents/village_agent/guardrails.py`):**
   1. `before_agent_callback` — direct prompt-injection (PIJ) detection + Cloud DLP PII tokenization.
   2. `before_model_callback` — pre-model prompt inspection & Model Armor check.
@@ -211,7 +211,14 @@ To prevent unlimited spamming by either Rowan (via UI or `/api/v1/agent/act`) or
 ## 6. Audio, TTS & Frontend UI
 
 - **Rendering:** HiDPI Phaser 3 canvas (`40×30`), procedural pixel-art tilesets & animated spritesheets, depth-sorted roofs, day/night tinting, weather overlays, camera pan/zoom, clamped speech bubbles, and activity badges.
-- **Live Voice (`gemini-3.8-flash-tts`, fallback `gemini-3.8-flash-lite-tts`):** 11 gender-matched consistent voices returning 24 kHz WAV using a shared pooled Vertex AI `genai.Client`, mood-agnostic LRU cache (`64` entries), and pure verbatim synthesis (no spoken instruction prefixes). In the browser (`v2.24`), Rowan's own line starts synthesizing immediately on Send in parallel with `/chat` (canceled automatically if `/chat` returns an error), and queued NPC reply clips prefetch in parallel while playing strictly in FIFO order.
+- **Realtime Voice & Text (`v2.25` — Vertex AI Gemini Live, `gemini-3.8-live` @ `asia-south1`, fallback `gemini-live-2.5-flash-native-audio` @ `global`):**
+  - Rowan's 1-on-1 (`/ws/live/{villager_id}`) and Option G1 multi-session group (`/ws/live/group?ids=a,b,c`, up to **3 NPCs + Rowan**) conversations proxy bidirectionally through Cloud Run using the same Pattern 1B Direct IAP check (zero credentials exposed to the browser; `worker-src 'self' blob:` CSP for `AudioWorklet` 16 kHz PCM capture; gapless 24 kHz Web Audio playback with barge-in interruption and synchronized input/output transcriptions).
+  - Supports **both voice and text input** and **both voice and text output** in the same session, with `enable_affective_dialog=True` and a dynamic **Vocal Delivery & State** system instruction reflecting each villager's voice persona, mood/valence, energy/hunger, wallet strain, directed relationship & hidden grudges toward Rowan, active conflicts, and memories.
+  - **Unlimited Live conversations per day** (no daily chat count cap); participating NPCs freeze in `SOCIALIZING` during the call (with the existing energy/hunger drain guard) and an optional **Pause village clock** toggle lets the player pause/resume the world. When the session ends, `gemini-4-hydrogen` evaluates the full transcript to apply mood, directed relationship deltas (clamped to **`±25` affinity / `±25` trust per villager per day**), beliefs, goals, conflict tension, stance shifts, events, and schedule adaptations, logging `player_live_chat` to `audit_runs`.
+  - In **group Live mode**, each NPC runs in its own Gemini Live session with their own unique voice & private grudge; a deterministic floor manager routes addressed/next speakers and silently replicates each spoken line (`turn_complete=False`) to the other NPCs so everyone reacts to one another. Launch via **👥 Group Live** picker or active gathering quick-join chips in the chat inbox, or **🎙️ Join Group Live** inside an NPC thread.
+- **On-Demand TTS (`gemini-3.8-flash-tts`, fallback `gemini-3.8-flash-lite-tts`):** **12** unique gender-matched prebuilt HD voices (10 villagers + Rowan `Orus` + dedicated 12th tabloid Chronicle narrator `chronicle` / `Laomedeia`) returning 24 kHz WAV via a pooled Vertex AI `genai.Client`, concurrency semaphore (`6`), `2` retries per model with backoff, `128`-entry LRU cache, and pure verbatim synthesis.
+  - **1-Click Multi-Turn Conversation Playback (`v2.25`):** Non-Rowan (and archived) conversations are grouped by `conversationId` with a **`▶ Play Conversation` / `⏹ Stop`** button that prefetches all turns in parallel (bounded concurrency `4`, up to `2` client retries on `429`/`5xx`) and plays strictly FIFO while highlighting the active speech bubble.
+  - **Tabloid-Style Morning Chronicle + TTS (`v2.25`):** At midnight rollover, `gemini-4-hydrogen` asynchronously rewrites the deterministic *Willowbrook Chronicle* into a playful, cozy-village tabloid edition (*The Willowbrook Tattler & Chronicle*, strictly grounded in verified daily facts, storing an exact integer `dialogueCount` field, falling back cleanly to the deterministic edition if degraded). Every edition includes **`🔊 Read Edition` / `⏹ Stop`** using narrator `Laomedeia` with parallel chunk prefetch and active-line highlighting.
 - **Music & Spatial SFX:**
   - `3` bundled Kevin MacLeod MP3 tracks (`frontend/public/music/`) with non-repeating shuffle, auto-advance, Skip button, and `30%` TTS ducking.
   - `12` preloaded seamless spatial SFX MP3 clips (`frontend/public/sfx/`): creek, festival, forge, inn hearth, library, park birds, square bustle, workshop, chime, town bell, rain, thunder.
@@ -286,8 +293,11 @@ All `/api/*` and `/ws/*` endpoints require IAP authentication (bypassed only whe
 ### Voice & Realtime WebSocket
 | Method | Path | Auth | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/v1/tts/voices` | User | Catalog of all 11 gender-matched Gemini TTS voices. |
-| `POST` | `/api/v1/tts/speak` | User | Synthesize `audio/wav` (`{speakerId, text, mood?}`). Rate-limited `24 req/min`. |
+| `GET` | `/api/v1/tts/voices` | User | Catalog of all 12 unique Gemini TTS voices (10 villagers + Rowan `Orus` + Chronicle narrator `Laomedeia`). |
+| `POST` | `/api/v1/tts/speak` | User | Synthesize `audio/wav` (`{speakerId, text, mood?}`). Rate-limited `60 req/min` (`v2.25`, for parallel multi-turn & news batches). |
+| `GET` | `/api/v1/live/config` | User | Vertex AI Gemini Live configuration (`model`, `location`, sample rates, `unlimitedConversations`, `±25` daily cap, 12 voices). |
+| `WS` | `/ws/live/{villager_id}` | User | Unlimited 1-on-1 Vertex AI Gemini Live bidirectional voice (16/24 kHz PCM) & text proxy (`v2.25`). Settles outcomes on `end`. |
+| `WS` | `/ws/live/group?ids=...` | User | Option G1 multi-session Gemini Live group voice & text proxy (up to 3 NPCs + Rowan, `v2.25`). |
 | `WS` | `/ws/world` | User | Realtime bidirectional socket (4 KiB max msg, `ping` → `{"type":"pong"}`, broadcasts snapshots/ticks/events). |
 
 OpenAPI interactive schema is served at `/openapi.json` and `/docs` when authenticated.
@@ -312,6 +322,8 @@ Copy [`.env.example`](./.env.example) → `.env` (never commit `.env`).
 | `THINKING_LEVEL_DIALOGUE` | `LOW` | `LOW`, `MEDIUM`, `HIGH`, or `XHIGH`. |
 | `MODEL_MAX_OUTPUT_TOKENS` | `1024` | Clamped `256..2048`. |
 | `GEMINI_TTS_MODEL` | `gemini-3.8-flash-tts` | Primary TTS model (`GEMINI_TTS_FALLBACK_MODEL=gemini-3.8-flash-lite-tts`). |
+| `GEMINI_LIVE_MODEL` | `gemini-3.8-live` | Primary Vertex AI Gemini Live model (`v2.25`). |
+| `GEMINI_LIVE_LOCATION` | `asia-south1` | Closest GA Vertex AI region for `gemini-3.8-live` (fallback `GEMINI_LIVE_FALLBACK_MODEL=gemini-live-2.5-flash-native-audio` @ `GEMINI_LIVE_FALLBACK_LOCATION=global`). |
 | `IAP_AUDIENCE` | — | Expected IAP JWT audience on Cloud Run. |
 | `DIRECTOR_ALLOWED_EMAILS` | — | Comma-separated emails allowed to call Director routes (control/reset/events/weather). |
 | `MODEL_ARMOR_TEMPLATE` | `""` | Optional Model Armor template resource name. |

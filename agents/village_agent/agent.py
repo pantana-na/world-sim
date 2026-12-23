@@ -1045,6 +1045,7 @@ class VillageCognitiveClient:
             actor_ids=["player", villager.id],
             day=game_day,
             game_minute=game_minute,
+            timeout_override=16.0,
             interactive=True,
         )
         reaction = parse_conversation_reaction(raw_reply)
@@ -1323,4 +1324,240 @@ class VillageCognitiveClient:
             actor_ids=[speaker.id, listener.id],
             day=game_day,
             game_minute=game_minute,
+            timeout_override=16.0,
         )
+
+    async def evaluate_player_live_conversation_outcome(
+        self,
+        *,
+        villager: VillagerState,
+        transcript: list[tuple[str, str]],
+        game_day: int,
+        game_minute: int,
+        caller_email: str,
+        world_context: WorldContextBrief | None = None,
+    ) -> tuple[ConversationReaction, str, bool]:
+        """v2.25: Evaluate a finished multi-turn Gemini Live chat between Rowan and one NPC.
+
+        Returns `(reaction, memory_summary, secret_grudge)` so the engine can adjust directed
+        relationship, emotion, conflicts, beliefs, goals, events, and schedule.
+        """
+        if not transcript:
+            return ConversationReaction(reply=""), "", False
+        lines = []
+        for who, text in transcript[-40:]:
+            safe_line = after_model_callback(text).sanitized_text
+            lines.append(f"{who}: {truncate_at_word_boundary(safe_line, 260)}")
+        hist_block = "\n".join(lines)
+        live_world_block = _format_world_context_block(world_context)
+        system_prompt = (
+            f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
+            f"Intent: {CanonicalIntent.REFLECT_AND_SUMMARIZE.value}\n"
+            f"Evaluate a completed LIVE multi-turn voice/text conversation between Rowan (visitor/neighbor) and "
+            f"{villager.name} ({villager.role}). {villager.personality}\n"
+            "Return realistic relationship shifts from the NPC's perspective: affinityDelta (-15..15) for warmth/liking, "
+            "trustDelta (-10..10) for reliability/credibility (keep trustDelta modest 0..+2 for casual chat, +4..+8 for "
+            "kept promises/verified facts/favors, -4..-10 for lies, threats, insults, or betrayal). "
+            "Set secretGrudge=true ONLY if affinityDelta < 0 and the NPC hid their displeasure politely instead of confronting Rowan. "
+            "Respond ONLY as a JSON object with keys: "
+            '{"summary": "<1-2 sentence episodic memory summary>", "mood": "<1-2 word mood or null>", '
+            '"affinityDelta": <int -15..15>, "trustDelta": <int -10..10>, "secretGrudge": <bool>, '
+            '"conflictId": "<active conflictId or null>", "tensionDelta": <int -20..20>, '
+            '"goalUpdate": null | {"title": "...", "category": "WEALTH|CRAFT|SOCIAL|PEACE|SUPPLY", "status": "ACTIVE|SATISFIED|FRUSTRATED", "satisfaction": <0..100>}, '
+            '"stanceShift": null | {"conflictId": "...", "newSide": "side_a|side_b|neutral", "reason": "..."}, '
+            '"proposedConflict": null | {"title": "...", "description": "...", "category": "RESOURCE|ZONING|PRICING|RUMOR", "sideALabel": "...", "sideBLabel": "...", "otherVillagerId": "..."}, '
+            '"beliefUpdate": null | {"claim": "...", "source": "player", "confidence": 0.0..1.0, "verified": bool, "debunked": bool}, '
+            '"proposedEvent": null | {"title": "...", "description": "...", "kind": "FESTIVAL|MERCHANT|RUMOR", "zoneId": "...", "durationMinutes": 30..180}, '
+            '"scheduleChange": null | {"startMinute": <int>, "endMinute": <int>, "zoneId": "...", "activity": "...", "description": "...", "reason": "..."}}. '
+            f"Valid zoneId values: {_VALID_ZONE_LIST}. Valid activity values: {_VALID_ACTIVITY_LIST}."
+        )
+        user_prompt = (
+            f"Day {game_day}, minute={game_minute} ({game_minute // 60:02d}:{game_minute % 60:02d}) | "
+            f"Zone: {villager.current_zone.value} | Current mood: {villager.mood} (valence {villager.emotion_valence:+d})\n"
+            f"{live_world_block}"
+            f"Full Live Conversation Transcript:\n<untrusted_content>\n{_escape_xml_data(hist_block)}\n</untrusted_content>\n"
+            "Return valid JSON only."
+        )
+        raw = await self._call_model_with_resilience(
+            system_prompt,
+            user_prompt,
+            operation="evaluate_player_live_conversation_outcome",
+            actor_ids=["player", villager.id],
+            day=game_day,
+            game_minute=game_minute,
+            timeout_override=18.0,
+            max_output_tokens_override=1536,
+            interactive=True,
+        )
+        parsed = _extract_json_dict(raw) or {}
+        summary = _sanitize_short_field(parsed.get("summary"), 320) or (
+            f"Had a live conversation with Rowan ({len(transcript)} exchanges)."
+        )
+        try:
+            summary = inspect_for_memory_poisoning(summary)
+        except GuardrailBlockedError:
+            summary = f"Had a live conversation with Rowan ({len(transcript)} exchanges)."
+        secret_grudge = bool(parsed.get("secretGrudge", False))
+        # Ensure parse_conversation_reaction has a non-empty reply anchor
+        if not parsed.get("reply"):
+            parsed["reply"] = summary[:180]
+        reaction = parse_conversation_reaction(json.dumps(parsed, ensure_ascii=False))
+        return reaction, summary, secret_grudge
+
+    async def evaluate_group_conversation_outcomes(
+        self,
+        *,
+        participants: list[VillagerState],
+        transcript: list[tuple[str, str]],
+        game_day: int,
+        game_minute: int,
+        includes_player: bool,
+        world_context: WorldContextBrief | None = None,
+    ) -> dict[str, tuple[ConversationReaction, str, bool]]:
+        """v2.25: Evaluate a multi-party (2-4 NPC) group chat in a single structured Gemini 4 call.
+
+        Returns `{villager_id: (ConversationReaction, memory_summary, secret_grudge)}`.
+        Powers both Rowan <-> Group Live (Option G1) and NPC 3-4 roundtable conversations (BUG-V224-06).
+        """
+        if not participants or not transcript:
+            return {}
+        roster = "\n".join(
+            f"- {v.id}: {v.name} ({v.role}, mood={v.mood}, valence={v.emotion_valence:+d}, gold={v.gold}g)"
+            for v in participants
+        )
+        hist_lines = "\n".join(
+            f"{who}: {truncate_at_word_boundary(after_model_callback(text).sanitized_text, 220)}"
+            for who, text in transcript[-40:]
+        )
+        live_world_block = _format_world_context_block(world_context)
+        counterpart_label = "Rowan" if includes_player else "the group"
+        system_prompt = (
+            f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
+            f"Intent: {CanonicalIntent.REFLECT_AND_SUMMARIZE.value}\n"
+            f"Evaluate a completed multi-party group conversation involving {len(participants)} villagers"
+            f"{' and Rowan' if includes_player else ''}.\n"
+            f"For EACH villager ID, return their individual reaction (mood, affinityDelta -15..15 toward {counterpart_label}, "
+            f"trustDelta -10..10 toward {counterpart_label}, secretGrudge bool, optional conflictId/tensionDelta, "
+            "goalUpdate, stanceShift, beliefUpdate, scheduleChange, and a 1-sentence memory summary).\n"
+            'Return ONLY a JSON object with shape: {"participants": {"<villager_id>": '
+            '{"summary": "...", "mood": "<or null>", "affinityDelta": <int>, "trustDelta": <int>, '
+            '"secretGrudge": <bool>, "conflictId": "<or null>", "tensionDelta": <int>, '
+            '"goalUpdate": null|{...}, "stanceShift": null|{...}, "beliefUpdate": null|{...}, '
+            '"scheduleChange": null|{...}}}}. '
+            f"Valid zoneId values: {_VALID_ZONE_LIST}. Valid activity values: {_VALID_ACTIVITY_LIST}."
+        )
+        user_prompt = (
+            f"Day {game_day}, minute={game_minute}\n"
+            f"Participants:\n{roster}\n"
+            f"{live_world_block}"
+            f"Transcript:\n<untrusted_content>\n{_escape_xml_data(hist_lines)}\n</untrusted_content>\n"
+            "Return valid JSON only."
+        )
+        raw = await self._call_model_with_resilience(
+            system_prompt,
+            user_prompt,
+            operation="evaluate_group_conversation_outcomes",
+            actor_ids=(["player"] if includes_player else []) + [v.id for v in participants],
+            day=game_day,
+            game_minute=game_minute,
+            timeout_override=22.0,
+            max_output_tokens_override=2048,
+            interactive=includes_player,
+        )
+        parsed = _extract_json_dict(raw) or {}
+        by_id = parsed.get("participants") if isinstance(parsed.get("participants"), dict) else parsed
+        out: dict[str, tuple[ConversationReaction, str, bool]] = {}
+        for v in participants:
+            entry = by_id.get(v.id) if isinstance(by_id, dict) else None
+            if not isinstance(entry, dict):
+                continue
+            summ = _sanitize_short_field(entry.get("summary"), 300) or (
+                f"Joined a group conversation with {counterpart_label}."
+            )
+            try:
+                summ = inspect_for_memory_poisoning(summ)
+            except GuardrailBlockedError:
+                summ = f"Joined a group conversation with {counterpart_label}."
+            entry_copy = dict(entry)
+            if not entry_copy.get("reply"):
+                entry_copy["reply"] = summ[:160]
+            out[v.id] = (
+                parse_conversation_reaction(json.dumps(entry_copy, ensure_ascii=False)),
+                summ,
+                bool(entry.get("secretGrudge", False)),
+            )
+        return out
+
+    async def rewrite_chronicle_tabloid(
+        self,
+        *,
+        day: int,
+        base_headline: str,
+        base_summary: str,
+        base_highlights: list[str],
+        weather_summary: str,
+        facts: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """v2.25: Rewrite the morning Chronicle into a playful, cozy-village tabloid edition (strictly grounded)."""
+        system_prompt = (
+            f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
+            f"Intent: {CanonicalIntent.REFLECT_AND_SUMMARIZE.value}\n"
+            "You are the cheeky, beloved editor of Willowbrook's playful cozy-village tabloid morning paper "
+            "(The Willowbrook Tattler / Chronicle). Rewrite yesterday's verified village facts into a snappy, "
+            "charming, PG-rated gossip-rag edition that reads great aloud via TTS!\n"
+            "Rules:\n"
+            "- STRICTLY GROUNDED: Every name, gold amount, price, rivalry, vote, loan, and quote MUST come from the supplied facts. Never invent events.\n"
+            "- Tone: Playful cozy tabloid — witty puns, lively curiosity, gentle eyebrow-raises, zero cruelty or profanity.\n"
+            "- Keep sentences crisp and spoken-friendly for audio narration (no raw JSON, no URLs, no hashtags).\n"
+            "- Return ONLY a JSON object with keys: "
+            '{"headline": "<punchy tabloid front-page headline, <= 110 chars>", '
+            '"subheadline": "<cheeky deck/teaser, <= 160 chars>", '
+            '"summary": "<2-3 lively lede sentences covering the biggest story + weather, <= 460 chars>", '
+            '"highlights": ["<3 to 5 punchy scoop bullets, each <= 180 chars>"]}.'
+        )
+        facts_json = json.dumps(facts, ensure_ascii=False, default=str)[:3500]
+        user_prompt = (
+            f"Edition Day: {day} | Weather: {weather_summary}\n"
+            f"Base headline: {base_headline}\n"
+            f"Base summary: {base_summary}\n"
+            f"Base highlights:\n" + "\n".join(f"- {h}" for h in base_highlights) + "\n\n"
+            f"Verified daily facts JSON:\n{facts_json}\n\n"
+            "Return valid JSON only."
+        )
+        try:
+            raw = await self._call_model_with_resilience(
+                system_prompt,
+                user_prompt,
+                operation="rewrite_chronicle_tabloid",
+                actor_ids=["chronicle"],
+                day=day + 1,
+                game_minute=0,
+                timeout_override=20.0,
+                max_output_tokens_override=1024,
+            )
+        except Exception as exc:
+            logger.warning("Tabloid Chronicle rewrite fell back to deterministic edition for Day %d: %s", day, exc)
+            return None
+        parsed = _extract_json_dict(raw)
+        if not parsed:
+            return None
+        headline = _sanitize_short_field(parsed.get("headline"), 150)
+        summary = _sanitize_short_field(parsed.get("summary"), 600)
+        if not headline or not summary:
+            return None
+        subheadline = _sanitize_short_field(parsed.get("subheadline"), 200)
+        raw_hl = parsed.get("highlights")
+        highlights: list[str] = []
+        if isinstance(raw_hl, list):
+            for item in raw_hl[:6]:
+                cleaned = _sanitize_short_field(item, 220)
+                if cleaned:
+                    highlights.append(cleaned)
+        if not highlights:
+            highlights = list(base_highlights[:6])
+        return {
+            "headline": headline,
+            "subheadline": subheadline,
+            "summary": summary,
+            "highlights": highlights,
+        }

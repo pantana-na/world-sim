@@ -73,6 +73,7 @@ LiveConnectorFn = Callable[[str, str, str, str, str, bool], Any]
 
 _LIVE_CLIENT_LOCK = threading.Lock()
 _LIVE_CLIENTS: dict[tuple[str, str], Any] = {}
+_AFFECTIVE_UNSUPPORTED: set[tuple[str, str]] = set()
 
 
 def _get_vertex_live_client(project: str, location: str) -> Any:
@@ -356,14 +357,15 @@ class GeminiLiveProxyService:
         if not self.project and self._connector_fn is _default_live_connector:
             raise LiveVoiceUnavailableError("GOOGLE_CLOUD_PROJECT is not configured for Vertex AI Gemini Live")
 
-        attempts: list[tuple[str, str, bool]] = [
-            (self.primary_model, self.primary_location, True),
-            (self.primary_model, self.primary_location, False),
-        ]
+        attempts: list[tuple[str, str, bool]] = []
+        if (self.primary_model, self.primary_location) not in _AFFECTIVE_UNSUPPORTED:
+            attempts.append((self.primary_model, self.primary_location, True))
+        attempts.append((self.primary_model, self.primary_location, False))
         if self.fallback_model and (
             self.fallback_model != self.primary_model or self.fallback_location != self.primary_location
         ):
-            attempts.append((self.fallback_model, self.fallback_location, True))
+            if (self.fallback_model, self.fallback_location) not in _AFFECTIVE_UNSUPPORTED:
+                attempts.append((self.fallback_model, self.fallback_location, True))
             attempts.append((self.fallback_model, self.fallback_location, False))
 
         last_err: Exception | None = None
@@ -373,13 +375,22 @@ class GeminiLiveProxyService:
                 sess = await asyncio.wait_for(cm.__aenter__(), timeout=LIVE_CONNECT_TIMEOUT_SEC)
             except Exception as exc:
                 last_err = exc
-                logger.warning(
-                    "Gemini Live connect failed (%s @ %s, affective=%s): %s",
-                    mdl,
-                    loc,
-                    affective,
-                    exc,
-                )
+                err_txt = str(exc).lower()
+                if affective and ("affective" in err_txt or "1007" in err_txt):
+                    _AFFECTIVE_UNSUPPORTED.add((mdl, loc))
+                    logger.info(
+                        "Gemini Live affective dialog not supported on %s @ %s; caching plain native-audio mode.",
+                        mdl,
+                        loc,
+                    )
+                else:
+                    logger.warning(
+                        "Gemini Live connect failed (%s @ %s, affective=%s): %s",
+                        mdl,
+                        loc,
+                        affective,
+                        exc,
+                    )
                 with contextlib.suppress(Exception):
                     await cm.__aexit__(type(exc), exc, exc.__traceback__)
                 continue
@@ -682,17 +693,20 @@ async def run_live_voice_bridge(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            err_code = getattr(exc, "code", None)
+            if stop_event.is_set() or err_code in (1000, 1001) or str(exc).startswith(("1000 ", "1001 ")):
+                logger.debug("Gemini Live reader closed cleanly for %s: %s", nid, exc)
+                return
             logger.warning("Gemini Live reader stopped for %s: %s", nid, exc)
-            if not stop_event.is_set():
-                await _safe_ws_send_json(
-                    ws,
-                    {
-                        "type": "error",
-                        "code": "LIVE_UPSTREAM_INTERRUPTED",
-                        "detail": f"Voice stream for {speaker_name} ended unexpectedly.",
-                    },
-                )
-                stop_event.set()
+            await _safe_ws_send_json(
+                ws,
+                {
+                    "type": "error",
+                    "code": "LIVE_UPSTREAM_INTERRUPTED",
+                    "detail": f"Voice stream for {speaker_name} ended unexpectedly.",
+                },
+            )
+            stop_event.set()
 
     async def _watchdog_loop() -> None:
         try:
@@ -782,6 +796,7 @@ async def run_live_voice_bridge(
                 event = recv_task.result()
                 ev_type = event.get("type")
                 if ev_type == "websocket.disconnect":
+                    stop_event.set()
                     break
                 last_activity_mono = time.monotonic()
 
@@ -821,6 +836,7 @@ async def run_live_voice_bridge(
                 if msg_type == "ping":
                     await _safe_ws_send_json(ws, {"type": "pong"})
                 elif msg_type == "end":
+                    stop_event.set()
                     break
                 elif msg_type == "audio_end":
                     target_id = preferred_target_id if preferred_target_id in handles else active_target_id
@@ -907,7 +923,7 @@ async def run_live_voice_bridge(
                                     )
                     await _send_text_to_session(handles[chosen].session, sanitized, turn_complete=True)
     except WebSocketDisconnect:
-        pass
+        stop_event.set()
     except LiveVoiceUnavailableError as exc:
         await _safe_ws_send_json(
             ws,

@@ -506,11 +506,15 @@ def test_ws_live_single_and_group_and_config_endpoint(monkeypatch: pytest.Monkey
 
         ws.send_json({"type": "end"})
         ended = None
+        close_errors: list[dict[str, Any]] = []
         for _ in range(5):
             msg = ws.receive_json()
+            if msg["type"] == "error":
+                close_errors.append(msg)
             if msg["type"] == "session_ended":
                 ended = msg
                 break
+        assert close_errors == []
         assert ended is not None
         assert len(ended["outcomes"]) == 2
 

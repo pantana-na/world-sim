@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from agents.village_agent.agent import DirectedPairDelta, GroupConversationEvaluation
 from world_sim.app import create_app
 from world_sim.audit_log import AuditLogConfig, DetailedAuditLogger, SqliteAuditStore
 from world_sim.civic_dynamics import (
@@ -84,10 +85,10 @@ class _StubCognitive:
         return rx, f"Spoke live with Rowan at the square ({villager.name}).", False
 
     async def evaluate_group_conversation_outcomes(
-        self, *, participants: list[Any], **_: Any
-    ) -> dict[str, tuple[Any, str, bool]]:
+        self, *, participants: list[Any], includes_player: bool = False, **_: Any
+    ) -> GroupConversationEvaluation:
         self.group_eval_calls += 1
-        return {
+        parts = {
             v.id: (
                 ConversationReaction(reply="Good talk!", mood="hopeful", affinityDelta=6, trustDelta=3),
                 f"Joined group chat ({v.name}).",
@@ -95,6 +96,43 @@ class _StubCognitive:
             )
             for v in participants
         }
+        p_ids = [v.id for v in participants]
+        pairs: list[DirectedPairDelta] = []
+        if includes_player and "clara-baker" in p_ids and "bram-blacksmith" in p_ids:
+            # Simulate Rowan exposing Bram's markup to Clara in {Rowan, Clara, Bram}
+            pairs.append(
+                DirectedPairDelta(
+                    from_id="clara-baker",
+                    to_id="bram-blacksmith",
+                    affinity_delta=-8,
+                    trust_delta=-5,
+                    secret=False,
+                    reason="Rowan exposed Bram's steep hinge markup",
+                )
+            )
+            # Also simulate asymmetric gossip about absent villager Darius
+            pairs.append(
+                DirectedPairDelta(
+                    from_id="clara-baker",
+                    to_id="darius-carpenter",
+                    affinity_delta=-6,
+                    trust_delta=-4,
+                    secret=True,
+                    reason="Heard negative rumor about absent Darius",
+                )
+            )
+        elif not includes_player and "mei-herbalist" in p_ids and "bram-blacksmith" in p_ids:
+            pairs.append(
+                DirectedPairDelta(
+                    from_id="mei-herbalist",
+                    to_id="bram-blacksmith",
+                    affinity_delta=-7,
+                    trust_delta=-4,
+                    secret=False,
+                    reason="Mei clashed with Bram over forge smoke",
+                )
+            )
+        return GroupConversationEvaluation(participants=parts, pair_deltas=pairs)
 
     async def rewrite_chronicle_tabloid(self, *, day: int, **_: Any) -> dict[str, Any]:
         self.tabloid_calls += 1
@@ -404,11 +442,16 @@ async def test_live_unlimited_sessions_daily_cap_and_tabloid_and_group_npc() -> 
     assert total_aff == LIVE_DAILY_AFFINITY_DELTA_CAP  # capped at +25/day despite 4 x +10 = +40
     assert stub.live_eval_calls == 4
 
-    # BUG-V224-06: 3-party NPC group conversation tags groupParticipants & evaluates 3rd participant!
+    # BUG-V224-06: 3-party NPC group conversation tags groupParticipants, evaluates 3rd participant,
+    # AND applies directed pairDeltas (Mei -> Bram -7/-4 instead of blindly cloning Clara <-> Bram +2/+1)!
+    from world_sim.living_world import lookup_directed_affinity
+
+    mei_to_bram_before = lookup_directed_affinity(sim.relationships, "mei-herbalist", "bram-blacksmith")
     turns = await sim.run_group_conversation(["clara-baker", "bram-blacksmith", "mei-herbalist"], turns=3)
     assert len(turns) == 3
     assert all(t.group_participants == ["clara-baker", "bram-blacksmith", "mei-herbalist"] for t in turns)
     assert stub.group_eval_calls == 1
+    assert lookup_directed_affinity(sim.relationships, "mei-herbalist", "bram-blacksmith") <= mei_to_bram_before - 5
 
     # Tabloid Chronicle rewrite preserves exact dialogueCount across late post-midnight turns
     sim.day = 6
@@ -519,6 +562,15 @@ def test_ws_live_single_and_group_and_config_endpoint(monkeypatch: pytest.Monkey
         assert close_errors == []
         assert ended is not None
         assert len(ended["outcomes"]) == 2
+        # Verify Rowan talking to Clara about Bram in {Rowan, Clara, Bram} shifts Clara -> Bram (and absent Darius secretly)!
+        pair_updates = ended.get("pairUpdates") or []
+        by_pair = {(p["fromId"], p["toId"]): p for p in pair_updates}
+        assert ("clara-baker", "bram-blacksmith") in by_pair
+        assert by_pair[("clara-baker", "bram-blacksmith")]["affinityDelta"] == -8
+        assert by_pair[("clara-baker", "bram-blacksmith")]["absent"] is False
+        assert ("clara-baker", "darius-carpenter") in by_pair
+        assert by_pair[("clara-baker", "darius-carpenter")]["absent"] is True
+        assert by_pair[("clara-baker", "darius-carpenter")]["secret"] is True
 
     assert sim.villagers["clara-baker"].active_conversation_id is None
     assert sim.villagers["bram-blacksmith"].active_conversation_id is None

@@ -1413,3 +1413,127 @@ body {
   border-radius: 4px;
   padding: 0 0.2rem;
 }
+
+.live-speaker-controls {
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.36rem;
+  padding: 0.45rem 0.55rem;
+}
+
+.live-speaker-header {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 0.72rem;
+  gap: 0.35rem;
+  justify-content: space-between;
+}
+
+.live-next-badge {
+  background: rgba(245, 158, 11, 0.2);
+  border: 1px solid rgba(245, 158, 11, 0.65);
+  border-radius: 999px;
+  color: #fde68a;
+  font-size: 0.67rem;
+  font-weight: 700;
+  padding: 0.08rem 0.45rem;
+}
+
+.live-next-btn {
+  background: linear-gradient(90deg, #0284c7, #0ea5e9);
+  border: 1px solid #7dd3fc;
+  border-radius: 6px;
+  color: #f8fafc;
+  cursor: pointer;
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0.22rem 0.55rem;
+}
+
+.live-next-btn:hover {
+  filter: brightness(1.1);
+}
+
+.live-target-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.32rem;
+}
+
+.live-target-btn {
+  align-items: center;
+  background: #020617;
+  border: 1.5px solid #334155;
+  border-radius: 8px;
+  color: #e2e8f0;
+  cursor: pointer;
+  display: inline-flex;
+  font-size: 0.73rem;
+  gap: 0.28rem;
+  padding: 0.26rem 0.55rem;
+  transition: border-color 0.12s ease, background 0.12s ease, box-shadow 0.12s ease;
+}
+
+.live-target-btn:hover {
+  border-color: #7dd3fc;
+}
+
+.live-target-btn.pinned {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.3);
+  color: #fef3c7;
+}
+
+.live-target-btn.up-next {
+  background: rgba(14, 116, 144, 0.22);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+
+.live-target-btn.speaking {
+  background: rgba(16, 185, 129, 0.28);
+  border-color: #34d399;
+  box-shadow: 0 0 10px rgba(52, 211, 153, 0.55);
+  color: #ecfdf5;
+}
+
+.live-target-voice {
+  color: #94a3b8;
+  font-size: 0.65rem;
+}
+
+.live-target-tag {
+  border-radius: 4px;
+  font-size: 0.6rem;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  padding: 0.04rem 0.28rem;
+  text-transform: uppercase;
+}
+
+.live-target-tag.pinned {
+  background: #f59e0b;
+  color: #020617;
+}
+
+.live-target-tag.auto {
+  background: rgba(56, 189, 248, 0.25);
+  color: #7dd3fc;
+}
+
+.live-target-tag.speaking {
+  background: #10b981;
+  color: #020617;
+}
+
+.live-pair-heading {
+  color: #fde68a;
+  font-size: 0.72rem;
+  font-weight: 700;
+  margin-top: 0.35rem;
+}

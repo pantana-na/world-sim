@@ -2349,6 +2349,7 @@ class VillageSimulation:
                 # Single dual-participant reaction call for mood, attitude, beliefs, events & schedule adaptation
                 outcome = None
                 extra_group_outcomes: dict[str, tuple[Any, str, bool]] = {}
+                npc_group_pair_deltas: list[Any] = []
                 if v1_copy and v2_copy and self.cognitive.can_attempt_background_cognition():
                     try:
                         outcome = await self.cognitive.evaluate_npc_conversation_outcome(
@@ -2361,23 +2362,31 @@ class VillageSimulation:
                         )
                     except (CognitiveDegradedError, GuardrailBlockedError) as exc:
                         logger.warning("NPC outcome evaluation skipped safely (%s <-> %s): %s", v1_id, v2_id, exc)
-                    # v2.25 BUG-V224-06: Also evaluate 3rd/4th roundtable participants so they get mood/belief/goal/plan updates!
+                    # v2.25 BUG-V224-06: Evaluate the full roundtable roster so 3rd/4th participants get
+                    # individual mood/belief/goal/plan updates AND realistic directed NPC-to-NPC pair deltas.
                     if len(active_ids) > 2:
-                        extra_copies = [
+                        all_group_copies = [
                             self.villagers[pid].model_copy(deep=True)
-                            for pid in active_ids[2:]
+                            for pid in active_ids
                             if pid in self.villagers
                         ]
-                        if extra_copies:
+                        if len(all_group_copies) > 2:
                             try:
-                                extra_group_outcomes = await self.cognitive.evaluate_group_conversation_outcomes(
-                                    participants=extra_copies,
+                                grp_eval = await self.cognitive.evaluate_group_conversation_outcomes(
+                                    participants=all_group_copies,
                                     transcript=history,
                                     game_day=cur_day,
                                     game_minute=cur_min,
                                     includes_player=False,
                                     world_context=outcome_ctx,
+                                    all_villager_ids=list(self.villagers.keys()),
                                 )
+                                extra_group_outcomes = {
+                                    pid: val
+                                    for pid, val in grp_eval.participants.items()
+                                    if pid not in (v1_id, v2_id)
+                                }
+                                npc_group_pair_deltas = list(grp_eval.pair_deltas)
                             except Exception as exc:
                                 logger.warning("Extra group participant outcome eval skipped safely: %s", exc)
 
@@ -2404,6 +2413,10 @@ class VillageSimulation:
                     dialogue_gossip_line = f"{produced[-1].speaker_name}: {produced[-1].text[:110]}"
                     outcome_t_delta = outcome.tension_delta if outcome is not None else 0
                     trading_pair = {v1_id, v2_id}
+                    npc_pd_map: dict[tuple[str, str], Any] = {
+                        (pd.from_id, pd.to_id): pd for pd in npc_group_pair_deltas
+                    }
+                    active_id_set = set(active_ids)
                     for i_idx in range(len(active_ids)):
                         for j_idx in range(i_idx + 1, len(active_ids)):
                             pid_i, pid_j = active_ids[i_idx], active_ids[j_idx]
@@ -2446,7 +2459,34 @@ class VillageSimulation:
                                     count_interaction=False,
                                 )
                                 continue
-                            if has_llm_deltas:
+                            # v2.25: For non-primary group roundtable pairs, apply explicit directed pair deltas
+                            # rather than blindly cloning (v1, v2)'s outcome!
+                            if not is_primary_pair:
+                                pd_ij = npc_pd_map.get((pid_i, pid_j))
+                                pd_ji = npc_pd_map.get((pid_j, pid_i))
+                                if pd_ij is not None or pd_ji is not None:
+                                    first_counted = False
+                                    for src_p, dst_p, pd_obj in ((pid_i, pid_j, pd_ij), (pid_j, pid_i, pd_ji)):
+                                        if pd_obj is None:
+                                            continue
+                                        da = pd_obj.affinity_delta
+                                        dt = pd_obj.trust_delta
+                                        if f_aff < 0:
+                                            da = (min(da, 0) + f_aff) if da > 0 else (da + f_aff)
+                                            dt = (min(dt, 0) + f_trust) if dt > 0 else (dt + f_trust)
+                                        adjust_directed_relationship(
+                                            self.relationships,
+                                            src_p,
+                                            dst_p,
+                                            delta_affinity=da,
+                                            delta_trust=dt,
+                                            gossip=pd_obj.reason or pair_gossip,
+                                            secret=bool(pd_obj.secret and da < 0),
+                                            count_interaction=not first_counted,
+                                        )
+                                        first_counted = True
+                                    continue
+                            if is_primary_pair and has_llm_deltas:
                                 pair_aff = aff_delta
                                 pair_trust = trust_delta
                             else:
@@ -2531,6 +2571,20 @@ class VillageSimulation:
                         self._apply_belief_update_locked(extra_v, extra_rx.belief_update, v1_id, cur_day)
                         apply_goal_update(extra_v, extra_rx.goal_update, cur_day)
                         apply_stance_shift(self.conflicts, extra_id, extra_rx.stance_shift)
+
+                    # Apply directed shifts about absent villagers mentioned during a group roundtable (secret if negative)
+                    for pd_obj in npc_group_pair_deltas:
+                        if pd_obj.from_id in active_id_set and pd_obj.to_id in self.villagers and pd_obj.to_id not in active_id_set:
+                            adjust_directed_relationship(
+                                self.relationships,
+                                pd_obj.from_id,
+                                pd_obj.to_id,
+                                delta_affinity=max(-8, min(8, pd_obj.affinity_delta)),
+                                delta_trust=max(-6, min(6, pd_obj.trust_delta)),
+                                gossip=pd_obj.reason or "Mentioned during group gathering",
+                                secret=bool(pd_obj.affinity_delta < 0),
+                                count_interaction=False,
+                            )
 
                     # v2.14/v2.16: Bounded gossip spillover (<= 1/day) — listener only absorbs venting if they TRUST venter (>= 40)!
                     if v1_id in self.villagers and v2_id in self.villagers:
@@ -2798,6 +2852,7 @@ class VillageSimulation:
             sid != "player" for sid, _, _ in cleaned_turns
         )
         outcomes_out: list[dict[str, Any]] = []
+        pair_updates_out: list[dict[str, Any]] = []
         turns_to_persist: list[DialogueTurn] = []
         memories_to_persist: list[MemoryEntry] = []
 
@@ -2812,6 +2867,7 @@ class VillageSimulation:
             )
 
         evaluated: dict[str, tuple[Any, str, bool]] = {}
+        live_pair_deltas: list[Any] = []
         if has_exchange and copies:
             plain_history = [(sname, txt) for _, sname, txt in cleaned_turns]
             try:
@@ -2826,14 +2882,17 @@ class VillageSimulation:
                     )
                     evaluated[copies[0].id] = (rx, summ, secret)
                 else:
-                    evaluated = await self.cognitive.evaluate_group_conversation_outcomes(
+                    grp_eval = await self.cognitive.evaluate_group_conversation_outcomes(
                         participants=copies,
                         transcript=plain_history,
                         game_day=cur_day,
                         game_minute=cur_min,
                         includes_player=True,
                         world_context=primary_ctx,
+                        all_villager_ids=list(self.villagers.keys()),
                     )
+                    evaluated = dict(grp_eval.participants)
+                    live_pair_deltas = list(grp_eval.pair_deltas)
             except Exception as exc:
                 logger.warning("Live conversation outcome eval skipped safely (%s): %s", conversation_id, exc)
 
@@ -2960,6 +3019,62 @@ class VillageSimulation:
                         }
                     )
 
+                # v2.25: Apply directed NPC-to-NPC pair deltas from Rowan's group Live conversation
+                # (e.g. if Rowan talks to A about B in {Rowan, A, B}, A -> B / B -> A update realistically!).
+                if has_exchange and live_pair_deltas and len(unique_ids) > 1:
+                    present_set = set(unique_ids)
+                    pa = self.player_avatar
+                    if pa.live_rel_delta_day != self.day:
+                        pa.live_rel_delta_day = self.day
+                        pa.live_aff_delta_by_villager = {}
+                        pa.live_trust_delta_by_villager = {}
+                    for pd_obj in live_pair_deltas:
+                        fid = pd_obj.from_id
+                        tid = pd_obj.to_id
+                        if fid not in present_set or tid not in self.villagers or fid == tid:
+                            continue
+                        is_absent = tid not in present_set
+                        max_a = 8 if is_absent else 15
+                        max_t = 6 if is_absent else 10
+                        raw_a = max(-max_a, min(max_a, int(pd_obj.affinity_delta)))
+                        raw_t = max(-max_t, min(max_t, int(pd_obj.trust_delta)))
+                        pkey = f"pair:{fid}->{tid}"
+                        used_a = int(pa.live_aff_delta_by_villager.get(pkey, 0))
+                        used_t = int(pa.live_trust_delta_by_villager.get(pkey, 0))
+                        new_a = max(-LIVE_DAILY_AFFINITY_DELTA_CAP, min(LIVE_DAILY_AFFINITY_DELTA_CAP, used_a + raw_a))
+                        new_t = max(-LIVE_DAILY_TRUST_DELTA_CAP, min(LIVE_DAILY_TRUST_DELTA_CAP, used_t + raw_t))
+                        eff_a = new_a - used_a
+                        eff_t = new_t - used_t
+                        if eff_a == 0 and eff_t == 0:
+                            continue
+                        pa.live_aff_delta_by_villager[pkey] = new_a
+                        pa.live_trust_delta_by_villager[pkey] = new_t
+                        is_secret = (bool(pd_obj.secret) or is_absent) and eff_a < 0
+                        adjust_directed_relationship(
+                            self.relationships,
+                            fid,
+                            tid,
+                            delta_affinity=eff_a,
+                            delta_trust=eff_t,
+                            gossip=pd_obj.reason or "Shifted during live group conversation with Rowan",
+                            secret=is_secret,
+                            count_interaction=not is_absent,
+                        )
+                        pair_updates_out.append(
+                            {
+                                "fromId": fid,
+                                "fromName": self.villagers[fid].name,
+                                "toId": tid,
+                                "toName": self.villagers[tid].name,
+                                "affinityDelta": eff_a,
+                                "trustDelta": eff_t,
+                                "secret": is_secret,
+                                "absent": is_absent,
+                                "cappedByDailyLimit": (eff_a != raw_a) or (eff_t != raw_t),
+                                "reason": pd_obj.reason,
+                            }
+                        )
+
                 snap_to_save = self.get_snapshot(for_save=True)
             else:
                 snap_to_save = self.get_snapshot()
@@ -2991,6 +3106,7 @@ class VillageSimulation:
                             {"speakerId": s, "speakerName": sn, "text": t} for s, sn, t in cleaned_turns
                         ],
                         "outcomes": outcomes_out,
+                        "pairUpdates": pair_updates_out,
                     },
                     day=cur_day,
                     game_minute=cur_min,
@@ -3000,6 +3116,7 @@ class VillageSimulation:
         return {
             "turnCount": len(cleaned_turns),
             "outcomes": outcomes_out,
+            "pairUpdates": pair_updates_out,
             "snapshot": snap_to_save.model_dump(mode="json", by_alias=True) if snap_to_save else None,
         }
 

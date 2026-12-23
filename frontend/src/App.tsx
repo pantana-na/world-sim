@@ -5,6 +5,7 @@ import {
   isLiveSessionActive,
   type LiveConnectionStatus,
   type LiveOutcomeSummary,
+  type LivePairUpdateSummary,
   type LiveReadyPayload,
 } from './game/liveVoiceClient';
 import { type AudioDebugState, type SpeechBatchItem, VillageSoundscape } from './game/soundscape';
@@ -131,6 +132,7 @@ export function App() {
   >([]);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [liveOutcomes, setLiveOutcomes] = useState<LiveOutcomeSummary[]>([]);
+  const [livePairUpdates, setLivePairUpdates] = useState<LivePairUpdateSummary[]>([]);
   const [groupPickerOpen, setGroupPickerOpen] = useState(false);
   const [groupSelectedIds, setGroupSelectedIds] = useState<string[]>([]);
 
@@ -587,6 +589,7 @@ export function App() {
     setGroupPickerOpen(false);
     setLiveError(null);
     setLiveOutcomes([]);
+    setLivePairUpdates([]);
     setLiveLines([]);
     setLiveMicOn(false);
     setLiveSpeakingId(null);
@@ -708,6 +711,7 @@ export function App() {
       onSessionEnded: (payload) => {
         if (liveClientRef.current !== client) return;
         setLiveOutcomes(payload.outcomes ?? []);
+        setLivePairUpdates(payload.pairUpdates ?? []);
         if (payload.snapshot && typeof payload.snapshot === 'object') {
           dispatch({ type: 'TICK_RECEIVED', snapshot: payload.snapshot as WorldSnapshot });
         }
@@ -1804,62 +1808,105 @@ export function App() {
                         </button>
                       </div>
 
-                      {liveInfo && (
+                      {liveInfo && liveInfo.participants.length === 1 && (
                         <div className="live-participants-bar">
-                          {liveInfo.participants.length > 1 && (
-                            <button
-                              type="button"
-                              className={livePreferredTargetId === null ? 'chip selected' : 'chip'}
-                              onClick={() => {
-                                setLivePreferredTargetId(null);
-                                liveClientRef.current?.setPreferredTarget('auto');
-                              }}
-                              title="Let the floor manager pick who responds next"
-                            >
-                              Auto
-                            </button>
-                          )}
                           {liveInfo.participants.map((p) => {
                             const speaking = liveSpeakingId === p.id;
-                            const targeted =
-                              livePreferredTargetId === p.id ||
-                              (livePreferredTargetId === null && liveActiveTargetId === p.id && liveInfo.participants.length > 1);
                             return (
-                              <button
+                              <span
                                 key={p.id}
-                                type="button"
-                                className={
-                                  speaking
-                                    ? 'chip live-speaking'
-                                    : targeted
-                                      ? 'chip selected'
-                                      : 'chip'
-                                }
-                                onClick={() => {
-                                  if (liveInfo.participants.length > 1) {
-                                    setLivePreferredTargetId(p.id);
-                                    liveClientRef.current?.setPreferredTarget(p.id);
-                                  }
-                                }}
+                                className={speaking ? 'chip live-speaking' : 'chip'}
                                 title={`${p.name} • Voice: ${p.voiceName} • Mood: ${p.mood}`}
                               >
                                 {speaking ? '🔊 ' : ''}
                                 {p.name} <span className="muted">({p.voiceName})</span>
-                              </button>
+                              </span>
                             );
                           })}
-                          {liveInfo.participants.length > 1 && liveStatus === 'ready' && (
-                            <button
-                              type="button"
-                              className="btn-xs"
-                              onClick={() => liveClientRef.current?.askNextSpeaker()}
-                              title="Invite the next neighbor in the group to chime in"
-                            >
-                              ↪ Next
-                            </button>
-                          )}
                         </div>
                       )}
+
+                      {liveInfo && liveInfo.participants.length > 1 && (() => {
+                        const effectiveNextId = livePreferredTargetId ?? liveActiveTargetId ?? liveInfo.participants[0]?.id;
+                        const effectiveNextName =
+                          liveInfo.participants.find((p) => p.id === effectiveNextId)?.name ?? 'next neighbor';
+                        return (
+                          <div className="live-speaker-controls" aria-label="Select who replies next">
+                            <div className="live-speaker-header">
+                              <span>
+                                🎯 <strong>Next reply:</strong>{' '}
+                                <span className="live-next-badge">
+                                  {livePreferredTargetId ? `📌 ${effectiveNextName} (pinned)` : `Auto → ${effectiveNextName}`}
+                                </span>
+                              </span>
+                              {liveStatus === 'ready' && (
+                                <button
+                                  type="button"
+                                  className="live-next-btn"
+                                  onClick={() =>
+                                    liveClientRef.current?.askNextSpeaker(livePreferredTargetId ?? undefined)
+                                  }
+                                  title={`Prompt ${effectiveNextName} to chime in right now`}
+                                >
+                                  ↪ Let {effectiveNextName} Speak Now
+                                </button>
+                              )}
+                            </div>
+                            <div className="live-target-row">
+                              <button
+                                type="button"
+                                className={livePreferredTargetId === null ? 'live-target-btn pinned' : 'live-target-btn'}
+                                aria-pressed={livePreferredTargetId === null}
+                                onClick={() => {
+                                  setLivePreferredTargetId(null);
+                                  liveClientRef.current?.setPreferredTarget('auto');
+                                }}
+                                title="Automatically pick who responds next (or whoever you name)"
+                              >
+                                🔄 Auto
+                              </button>
+                              {liveInfo.participants.map((p) => {
+                                const speaking = liveSpeakingId === p.id;
+                                const isPinned = livePreferredTargetId === p.id;
+                                const isAutoNext = livePreferredTargetId === null && effectiveNextId === p.id;
+                                const vObj = villagerById.get(p.id);
+                                return (
+                                  <button
+                                    key={p.id}
+                                    type="button"
+                                    className={
+                                      speaking
+                                        ? 'live-target-btn speaking'
+                                        : isPinned
+                                          ? 'live-target-btn pinned'
+                                          : isAutoNext
+                                            ? 'live-target-btn up-next'
+                                            : 'live-target-btn'
+                                    }
+                                    aria-pressed={isPinned}
+                                    onClick={() => {
+                                      setLivePreferredTargetId(p.id);
+                                      setLiveActiveTargetId(p.id);
+                                      liveClientRef.current?.setPreferredTarget(p.id);
+                                    }}
+                                    title={`Pin ${p.name} (${p.voiceName}) to answer your next turn`}
+                                  >
+                                    <span
+                                      className="person-dot"
+                                      style={{ background: vObj?.accentColor ?? '#38bdf8' }}
+                                    />
+                                    <strong>{p.name}</strong>
+                                    <span className="live-target-voice">{p.voiceName}</span>
+                                    {speaking && <span className="live-target-tag speaking">🔊 SPEAKING</span>}
+                                    {!speaking && isPinned && <span className="live-target-tag pinned">📌 NEXT</span>}
+                                    {!speaking && isAutoNext && <span className="live-target-tag auto">up next</span>}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                       <div className="live-transcript-box">
                         {liveLines.length === 0 ? (
@@ -1906,7 +1953,13 @@ export function App() {
                           value={liveDraft}
                           maxLength={MAX_CHAT_LENGTH}
                           placeholder={
-                            liveStatus === 'ready' ? 'Type a line to send live...' : 'Connecting...'
+                            liveStatus !== 'ready'
+                              ? 'Connecting...'
+                              : liveInfo && liveInfo.participants.length > 1
+                                ? livePreferredTargetId
+                                  ? `Message ${liveInfo.participants.find((p) => p.id === livePreferredTargetId)?.name ?? 'villager'} (pinned next)...`
+                                  : 'Message the group (name someone or auto-rotate)...'
+                                : 'Type a line to send live...'
                           }
                           onChange={(e) => setLiveDraft(e.target.value)}
                           disabled={liveStatus !== 'ready'}
@@ -1924,11 +1977,18 @@ export function App() {
                     </p>
                   )}
 
-                  {liveOutcomes.length > 0 && (
+                  {(liveOutcomes.length > 0 || livePairUpdates.length > 0) && (
                     <div className="live-outcome-card" role="status">
                       <div className="row-between">
                         <strong>✨ Live Conversation Outcomes</strong>
-                        <button type="button" className="btn-link" onClick={() => setLiveOutcomes([])}>
+                        <button
+                          type="button"
+                          className="btn-link"
+                          onClick={() => {
+                            setLiveOutcomes([]);
+                            setLivePairUpdates([]);
+                          }}
+                        >
                           ✕
                         </button>
                       </div>
@@ -1944,6 +2004,25 @@ export function App() {
                           </li>
                         ))}
                       </ul>
+                      {livePairUpdates.length > 0 && (
+                        <>
+                          <div className="live-pair-heading">🔗 Between Villagers:</div>
+                          <ul>
+                            {livePairUpdates.map((pu) => (
+                              <li key={`${pu.fromId}->${pu.toId}`}>
+                                <strong>
+                                  {pu.fromName} → {pu.toName}
+                                </strong>
+                                : Affinity {pu.affinityDelta >= 0 ? `+${pu.affinityDelta}` : pu.affinityDelta}, Trust{' '}
+                                {pu.trustDelta >= 0 ? `+${pu.trustDelta}` : pu.trustDelta}
+                                {pu.secret && ' 🤫'}
+                                {pu.absent && ' (absent)'}
+                                {pu.reason ? ` — ${pu.reason}` : ''}
+                              </li>
+                            ))}
+                          </ul>
+                        </>
+                      )}
                     </div>
                   )}
 

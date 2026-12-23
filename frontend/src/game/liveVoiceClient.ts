@@ -51,10 +51,24 @@ export interface LiveReadyPayload {
   participants: LiveParticipantInfo[];
 }
 
+export interface LivePairUpdateSummary {
+  fromId: string;
+  fromName: string;
+  toId: string;
+  toName: string;
+  affinityDelta: number;
+  trustDelta: number;
+  secret: boolean;
+  absent: boolean;
+  cappedByDailyLimit: boolean;
+  reason?: string;
+}
+
 export interface LiveSessionEndedPayload {
   conversationId: string;
   turnCount: number;
   outcomes: LiveOutcomeSummary[];
+  pairUpdates?: LivePairUpdateSummary[];
   snapshot?: unknown;
   error?: string;
 }

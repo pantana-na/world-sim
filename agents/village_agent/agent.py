@@ -50,6 +50,26 @@ from world_sim.village_map import ZONE_BY_ID
 
 logger = logging.getLogger("agents.village_agent")
 
+@dataclass(frozen=True)
+class DirectedPairDelta:
+    """v2.25: Directed NPC-to-NPC relationship shift emitted by group conversation outcome evaluation."""
+
+    from_id: str
+    to_id: str
+    affinity_delta: int
+    trust_delta: int
+    secret: bool = False
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class GroupConversationEvaluation:
+    """v2.25: Combined per-villager outcomes + directed NPC-to-NPC pair deltas from a group chat."""
+
+    participants: dict[str, tuple[ConversationReaction, str, bool]]
+    pair_deltas: list[DirectedPairDelta]
+
+
 MIN_OUTPUT_TOKENS = 256
 MAX_OUTPUT_TOKENS = 2048
 DEFAULT_OUTPUT_TOKENS = 1024
@@ -1413,14 +1433,17 @@ class VillageCognitiveClient:
         game_minute: int,
         includes_player: bool,
         world_context: WorldContextBrief | None = None,
-    ) -> dict[str, tuple[ConversationReaction, str, bool]]:
+        all_villager_ids: list[str] | None = None,
+    ) -> GroupConversationEvaluation:
         """v2.25: Evaluate a multi-party (2-4 NPC) group chat in a single structured Gemini 4 call.
 
-        Returns `{villager_id: (ConversationReaction, memory_summary, secret_grudge)}`.
-        Powers both Rowan <-> Group Live (Option G1) and NPC 3-4 roundtable conversations (BUG-V224-06).
+        Returns `GroupConversationEvaluation(participants, pair_deltas)`:
+        - `participants`: `{villager_id: (ConversationReaction, memory_summary, secret_grudge)}`
+        - `pair_deltas`: directed `fromId -> toId` shifts between villagers (e.g. if Rowan praises or
+          exposes B to A inside `{Rowan, A, B}`, `A -> B` and `B -> A` update realistically!).
         """
         if not participants or not transcript:
-            return {}
+            return GroupConversationEvaluation(participants={}, pair_deltas=[])
         roster = "\n".join(
             f"- {v.id}: {v.name} ({v.role}, mood={v.mood}, valence={v.emotion_valence:+d}, gold={v.gold}g)"
             for v in participants
@@ -1431,19 +1454,33 @@ class VillageCognitiveClient:
         )
         live_world_block = _format_world_context_block(world_context)
         counterpart_label = "Rowan" if includes_player else "the group"
+        valid_ids_note = (
+            f"Valid canonical villager IDs (for pairDeltas toId): {', '.join(sorted(set(all_villager_ids)))}.\n"
+            if all_villager_ids
+            else ""
+        )
         system_prompt = (
             f"{VILLAGE_LORE_SYSTEM_CONTEXT}\n"
             f"Intent: {CanonicalIntent.REFLECT_AND_SUMMARIZE.value}\n"
             f"Evaluate a completed multi-party group conversation involving {len(participants)} villagers"
             f"{' and Rowan' if includes_player else ''}.\n"
-            f"For EACH villager ID, return their individual reaction (mood, affinityDelta -15..15 toward {counterpart_label}, "
+            f"1. For EACH participating villager ID, return their individual reaction (mood, affinityDelta -15..15 toward {counterpart_label}, "
             f"trustDelta -10..10 toward {counterpart_label}, secretGrudge bool, optional conflictId/tensionDelta, "
             "goalUpdate, stanceShift, beliefUpdate, scheduleChange, and a 1-sentence memory summary).\n"
+            "2. For `pairDeltas`, emit directed NPC-to-NPC relationship shifts (`fromId -> toId`) whenever the conversation "
+            "meaningfully changes how one participating villager feels about ANOTHER villager (e.g. Rowan exposes, blames, or praises "
+            "B in front of A; A defends, sides with, or snaps at B; A & C bond over a shared complaint; or they gossip about an absent "
+            "villager). Emit separate `A -> B` and `B -> A` entries when the impact is asymmetric! Set `secret=true` if `fromId` hid "
+            "their negative reaction or `toId` is not present. Omit pairs whose feelings did not meaningfully change.\n"
             'Return ONLY a JSON object with shape: {"participants": {"<villager_id>": '
             '{"summary": "...", "mood": "<or null>", "affinityDelta": <int>, "trustDelta": <int>, '
             '"secretGrudge": <bool>, "conflictId": "<or null>", "tensionDelta": <int>, '
             '"goalUpdate": null|{...}, "stanceShift": null|{...}, "beliefUpdate": null|{...}, '
-            '"scheduleChange": null|{...}}}}. '
+            '"scheduleChange": null|{...}}}, '
+            '"pairDeltas": [{"fromId": "<participant_villager_id>", "toId": "<other_villager_id>", '
+            '"affinityDelta": <int -15..15>, "trustDelta": <int -10..10>, "secret": <bool>, '
+            '"reason": "<short grounded reason>"}]}. '
+            f"{valid_ids_note}"
             f"Valid zoneId values: {_VALID_ZONE_LIST}. Valid activity values: {_VALID_ACTIVITY_LIST}."
         )
         user_prompt = (
@@ -1460,7 +1497,7 @@ class VillageCognitiveClient:
             actor_ids=(["player"] if includes_player else []) + [v.id for v in participants],
             day=game_day,
             game_minute=game_minute,
-            timeout_override=22.0,
+            timeout_override=24.0,
             max_output_tokens_override=2048,
             interactive=includes_player,
         )
@@ -1486,7 +1523,43 @@ class VillageCognitiveClient:
                 summ,
                 bool(entry.get("secretGrudge", False)),
             )
-        return out
+
+        participant_id_set = {v.id for v in participants}
+        allowed_targets = set(all_villager_ids) if all_villager_ids else set(participant_id_set)
+        pair_deltas: list[DirectedPairDelta] = []
+        raw_pairs = parsed.get("pairDeltas")
+        if isinstance(raw_pairs, list):
+            seen_pairs: set[tuple[str, str]] = set()
+            for item in raw_pairs[:16]:
+                if not isinstance(item, dict):
+                    continue
+                fid = str(item.get("fromId") or item.get("from_id") or "").strip()
+                tid = str(item.get("toId") or item.get("to_id") or "").strip()
+                if fid not in participant_id_set or tid not in allowed_targets or fid == tid:
+                    continue
+                if (fid, tid) in seen_pairs:
+                    continue
+                is_absent = tid not in participant_id_set
+                max_aff = 8 if is_absent else 15
+                max_trust = 6 if is_absent else 10
+                d_aff = _clamp_int(item.get("affinityDelta", item.get("affinity_delta")), -max_aff, max_aff, default=0)
+                d_trust = _clamp_int(item.get("trustDelta", item.get("trust_delta")), -max_trust, max_trust, default=0)
+                if d_aff == 0 and d_trust == 0:
+                    continue
+                reason = _sanitize_short_field(item.get("reason"), 140) or "Shifted during group conversation"
+                secret = bool(item.get("secret", False)) or (is_absent and d_aff < 0)
+                seen_pairs.add((fid, tid))
+                pair_deltas.append(
+                    DirectedPairDelta(
+                        from_id=fid,
+                        to_id=tid,
+                        affinity_delta=d_aff,
+                        trust_delta=d_trust,
+                        secret=secret,
+                        reason=reason,
+                    )
+                )
+        return GroupConversationEvaluation(participants=out, pair_deltas=pair_deltas)
 
     async def rewrite_chronicle_tabloid(
         self,

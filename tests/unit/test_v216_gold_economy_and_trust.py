@@ -130,8 +130,14 @@ def test_trust_decoupling_archetypes_gates_and_directed_rumor_debunk() -> None:
     )
     assert ok_grudge is True
 
-    # Low-trust rival (affinity -20, trust 25) is STILL boycotted
-    rels_low = [RelationshipEdge(sourceId="bram-blacksmith", targetId="clara-baker", affinity=-20, trust=25)]
+    # v2.26 REAL-V225-01: Neutral-trust rival (affinity -20, trust 25) pays +20% surcharge; trust < 25 is boycotted
+    rels_mid = [RelationshipEdge(sourceId="bram-blacksmith", targetId="clara-baker", affinity=-20, trust=25)]
+    ok_mid, price_mid, reason_mid = evaluate_trade_relationship_policy(
+        buyer_id="clara-baker", seller_id="bram-blacksmith", item_id="iron_hinges", base_unit_price=20, conflicts=[], relationships=rels_mid
+    )
+    assert ok_mid is True and price_mid == 24 and reason_mid is not None
+
+    rels_low = [RelationshipEdge(sourceId="bram-blacksmith", targetId="clara-baker", affinity=-20, trust=20)]
     ok_low, _, reason = evaluate_trade_relationship_policy(
         buyer_id="clara-baker", seller_id="bram-blacksmith", item_id="iron_hinges", base_unit_price=22, conflicts=[], relationships=rels_low
     )

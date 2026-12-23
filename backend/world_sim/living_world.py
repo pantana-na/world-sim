@@ -802,13 +802,17 @@ def create_initial_bulletin() -> list[BulletinPost]:
     ]
 
 
-def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
-    """Deterministically update villager needs with realistic v2.2 circadian physiology, clamped to [0, 100].
+def tick_villager_needs(villager: VillagerState, minutes_delta: int, *, tick_index: int = 0) -> None:
+    """Deterministically update villager needs with realistic v2.2/v2.26 circadian physiology, clamped to [0, 100].
 
-    - SLEEPING restores energy cleanly to 100 while flooring hunger >= 45 so nobody wakes starving.
+    - SLEEPING restores energy cleanly to 100, floors hunger >= 45, gently refreshes inspiration toward 30,
+      and softly drifts social toward 45 so villagers don't stay permanently pinned at 100.
     - EATING restores hunger rapidly (+14/step) & gently recovers energy.
-    - WORKING drains energy & hunger naturally across an 18h day (~25-40 energy by bedtime) and drains social.
-    - SOCIALIZING restores social & inspiration; REFLECTING restores inspiration & calm energy.
+    - WORKING drains energy & hunger naturally across an 18h day; with `step == 1` (8-min ticks), uses
+      `tick_index` modulo pacing so inspiration drains -1/3 ticks and social drains -1/2 ticks (no integer
+      floor collapse).
+    - SOCIALIZING restores social (+2/step) & inspiration (+1/2 ticks at `step == 1`, fixing `1 // 2 == 0`);
+      REFLECTING restores inspiration (+2/step) & calm energy.
     """
     if minutes_delta <= 0:
         return
@@ -818,6 +822,14 @@ def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
         n.energy = clamp_need(n.energy + step * 3)
         if n.hunger > SLEEP_HUNGER_FLOOR:
             n.hunger = max(SLEEP_HUNGER_FLOOR, n.hunger - max(1, step // 4))
+        # v2.26 BUG-V225-01 / REAL-V225-01: Gently refresh inspiration toward 30 during sleep &
+        # drift social softly toward 45 so villagers don't stay pinned at I=0 or S=100 overnight.
+        if n.inspiration < 30:
+            insp_rest = 1 if (step == 1 and tick_index % 4 == 0) else (step // 4)
+            n.inspiration = min(30, n.inspiration + insp_rest)
+        if n.social > 45:
+            soc_drift = 1 if (step == 1 and tick_index % 6 == 0) else (step // 6)
+            n.social = max(45, n.social - soc_drift)
     elif villager.activity == ActivityType.EATING:
         # v2.14/v2.15: Tiered EATING recovery so wealth visibly affects nourishment (+14 full / +8 modest / +4 broke).
         has_food = any(
@@ -836,8 +848,9 @@ def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
         n.hunger = clamp_need(n.hunger + step * h_rate)
         n.energy = clamp_need(n.energy + step * e_rate)
     elif villager.activity == ActivityType.SOCIALIZING:
-        n.social = clamp_need(n.social + step * 4)
-        n.inspiration = clamp_need(n.inspiration + (step // 2))
+        n.social = clamp_need(n.social + max(1, step * 2))
+        insp_gain = (1 if tick_index % 2 == 0 else 0) if step == 1 else max(1, step // 2)
+        n.inspiration = clamp_need(n.inspiration + insp_gain)
         n.energy = clamp_need(n.energy - max(1, step // 3))
         n.hunger = clamp_need(n.hunger - (step // 4))
     elif villager.activity == ActivityType.REFLECTING:
@@ -847,8 +860,10 @@ def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
     elif villager.activity == ActivityType.WORKING:
         n.energy = clamp_need(n.energy - max(1, (step + 1) // 2))
         n.hunger = clamp_need(n.hunger - max(1, step // 3))
-        n.social = clamp_need(n.social - max(1, step // 3))
-        n.inspiration = clamp_need(n.inspiration - max(1, (step + 1) // 3))
+        soc_drain = (1 if tick_index % 2 == 0 else 0) if step == 1 else max(1, (step + 1) // 2)
+        insp_drain = (1 if tick_index % 3 == 0 else 0) if step == 1 else max(1, (step + 1) // 3)
+        n.social = clamp_need(n.social - soc_drain)
+        n.inspiration = clamp_need(n.inspiration - insp_drain)
     else:
         n.energy = clamp_need(n.energy - max(1, step // 4))
         n.hunger = clamp_need(n.hunger - (step // 4))

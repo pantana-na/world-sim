@@ -202,6 +202,17 @@ export interface VillageConflict {
   playerSide?: 'side_a' | 'side_b' | 'mediator' | null;
   winningSide?: 'side_a' | 'side_b' | 'compromise' | null;
   policyEffect?: string | null;
+  policyCode?:
+    | 'PRICE_CAP'
+    | 'PRICE_FLOOR'
+    | 'STALL_TOLL_SHARE'
+    | 'SHARED_RESOURCE_QUOTA'
+    | 'PEACE_ACCORD_TRUCE'
+    | 'RUMOR_ACCOUNTABILITY'
+    | 'COMPROMISE_MODERATE'
+    | null;
+  policyAffectedItems?: string[];
+  policyExpiresDay?: number | null;
   activeConsequences?: string[];
   voteTallies?: Record<string, number>;
   votesByVillager?: Record<string, string>;
@@ -291,6 +302,7 @@ export interface DialogueTurn {
   listenerId: string;
   groupParticipants?: string[] | null;
   text: string;
+  gameDay?: number;
   gameMinute: number;
   createdAt: string;
   degraded: boolean;
@@ -362,6 +374,8 @@ export interface HarvestFairResult {
 
 export interface WorldSnapshot {
   worldId: string;
+  runId?: string;
+  savedSeq?: number;
   day: number;
   gameMinute: number;
   speed: 0 | 1 | 2 | 4;
@@ -384,6 +398,9 @@ export interface WorldSnapshot {
   steward?: StewardTerm | null;
   communityLoans?: CommunityLoan[];
   harvestFair?: HarvestFairResult | null;
+  artisanChampionId?: string | null;
+  artisanChampionName?: string | null;
+  artisanChampionDay?: number | null;
 }
 
 export interface ZoneMetadata {

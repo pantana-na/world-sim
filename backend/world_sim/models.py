@@ -263,6 +263,17 @@ class VillageConflict(BaseModel):
     player_side: Literal["side_a", "side_b", "mediator"] | None = Field(alias="playerSide", default=None)
     winning_side: Literal["side_a", "side_b", "compromise"] | None = Field(alias="winningSide", default=None)
     policy_effect: str | None = Field(alias="policyEffect", default=None, max_length=200)
+    policy_code: Literal[
+        "PRICE_CAP",
+        "PRICE_FLOOR",
+        "STALL_TOLL_SHARE",
+        "SHARED_RESOURCE_QUOTA",
+        "PEACE_ACCORD_TRUCE",
+        "RUMOR_ACCOUNTABILITY",
+        "COMPROMISE_MODERATE",
+    ] | None = Field(alias="policyCode", default=None)
+    policy_affected_items: list[str] = Field(alias="policyAffectedItems", default_factory=list, max_length=12)
+    policy_expires_day: int | None = Field(alias="policyExpiresDay", default=None)
     active_consequences: list[str] = Field(alias="activeConsequences", default_factory=list, max_length=8)
     vote_tallies: dict[str, int] = Field(alias="voteTallies", default_factory=dict)
     votes_by_villager: dict[str, str] = Field(alias="votesByVillager", default_factory=dict)
@@ -301,6 +312,7 @@ class WorldContextBrief(BaseModel):
     alliance_summary: str | None = Field(alias="allianceSummary", default=None)
     craft_mastery_summary: str | None = Field(alias="craftMasterySummary", default=None)
     steward_summary: str | None = Field(alias="stewardSummary", default=None)
+    fair_champion_summary: str | None = Field(alias="fairChampionSummary", default=None)
     wealth_standing_summary: str | None = Field(alias="wealthStandingSummary", default=None)
 
     model_config = ConfigDict(populate_by_name=True)
@@ -321,6 +333,7 @@ class ConversationReaction(BaseModel):
     goal_update: GoalUpdate | None = Field(alias="goalUpdate", default=None)
     proposed_conflict: ConflictProposal | None = Field(alias="proposedConflict", default=None)
     stance_shift: StanceShift | None = Field(alias="stanceShift", default=None)
+    third_party_deltas: list[dict[str, Any]] = Field(alias="thirdPartyDeltas", default_factory=list, max_length=8)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -348,6 +361,8 @@ class NpcConversationOutcome(BaseModel):
     proposed_conflict: ConflictProposal | None = Field(alias="proposedConflict", default=None)
     v1_stance_shift: StanceShift | None = Field(alias="v1StanceShift", default=None)
     v2_stance_shift: StanceShift | None = Field(alias="v2StanceShift", default=None)
+    v1_secret_grudge: bool = Field(alias="v1SecretGrudge", default=False)
+    v2_secret_grudge: bool = Field(alias="v2SecretGrudge", default=False)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -741,6 +756,9 @@ class WorldSnapshot(BaseModel):
     steward: StewardTerm | None = None
     community_loans: list[CommunityLoan] = Field(alias="communityLoans", default_factory=list)
     harvest_fair: HarvestFairResult | None = Field(alias="harvestFair", default=None)
+    artisan_champion_id: str | None = Field(alias="artisanChampionId", default=None)
+    artisan_champion_name: str | None = Field(alias="artisanChampionName", default=None)
+    artisan_champion_day: int | None = Field(alias="artisanChampionDay", default=None)
     day_weather_counts: dict[str, int] = Field(alias="dayWeatherCounts", default_factory=dict)
     day_dialogue_count: int = Field(alias="dayDialogueCount", default=0, ge=0)
     last_autonomous_vote_day: int | None = Field(alias="lastAutonomousVoteDay", default=None)

@@ -105,16 +105,16 @@ def test_v223_treasury_8g_reserve_guild_cap_2_and_soft_storm_wholesale() -> None
     seed_villager_economy_and_wants(vs)
     mkt = create_initial_market(vs)
 
-    # M1 <= 1400: external sink leaves an 8g civic reserve in Treasury
-    mkt.treasury_gold = 9
+    # v2.26 REAL-V225-03: M1 <= 1400 external sink leaves an 18g civic reserve in Treasury
+    mkt.treasury_gold = 19
     res_low = apply_daily_fiscal_policy_and_sinks(market=mkt, villagers=vs, day=2, player_gold=100)
     assert res_low["externalSink"] == 1
-    assert mkt.treasury_gold == 8
+    assert mkt.treasury_gold == 18
 
-    # At 8g, sink takes 0g while M1 <= 1400
+    # At 18g, sink takes 0g while M1 <= 1400
     res_floor = apply_daily_fiscal_policy_and_sinks(market=mkt, villagers=vs, day=3, player_gold=100)
     assert res_floor["externalSink"] == 0
-    assert mkt.treasury_gold == 8
+    assert mkt.treasury_gold == 18
 
     # M1 > 1400: reserve is waived and full sink drains Treasury
     vs["darius-carpenter"].gold = 120  # no levy

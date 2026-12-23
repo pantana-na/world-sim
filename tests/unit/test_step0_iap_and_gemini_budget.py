@@ -115,7 +115,7 @@ def test_gemini_4_output_token_budget_default_and_clamping(monkeypatch) -> None:
     assert ModelRuntimeConfig.from_env().max_output_tokens == 256
 
     monkeypatch.setenv("MODEL_MAX_OUTPUT_TOKENS", "9999")
-    assert ModelRuntimeConfig.from_env().max_output_tokens == 2048
+    assert ModelRuntimeConfig.from_env().max_output_tokens == 4096
 
     monkeypatch.setenv("MODEL_MAX_OUTPUT_TOKENS", "not-an-int")
     assert ModelRuntimeConfig.from_env().max_output_tokens == 1024

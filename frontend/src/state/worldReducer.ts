@@ -23,6 +23,7 @@ export interface WorldUiState {
   selectedVillagerId: string | null;
   transcript: DialogueTurn[];
   resetGeneration: number;
+  supersededRunIds: string[];
   errorBanner: string | null;
 }
 
@@ -30,7 +31,7 @@ export type WorldAction =
   | { type: 'MAP_LOADED'; map: VillageMapPayload }
   | { type: 'SNAPSHOT_RECEIVED'; snapshot: WorldSnapshot }
   | { type: 'TICK_RECEIVED'; snapshot: WorldSnapshot }
-  | { type: 'DIALOGUE_APPENDED'; turns: DialogueTurn[] }
+  | { type: 'DIALOGUE_APPENDED'; turns: DialogueTurn[]; runId?: string }
   | { type: 'SELECT_VILLAGER'; villagerId: string | null }
   | { type: 'CONNECTION_LOST' }
   | { type: 'AUTH_ERROR'; message: string }
@@ -44,6 +45,7 @@ export const initialWorldUiState: WorldUiState = {
   selectedVillagerId: null,
   transcript: [],
   resetGeneration: 0,
+  supersededRunIds: [],
   errorBanner: null,
 };
 
@@ -130,6 +132,29 @@ function applySnapshotState(
     return state;
   }
 
+  // v2.26 BUG-V225-07: Track superseded runIds so an out-of-order tick from a prior run can never
+  // merge old conversation history back into the UI after a world reset, and clear transcript cleanly
+  // if another tab/API triggers a reset (runId switch or Day 1 06:00 rollback).
+  const prevRunId = state.snapshot?.runId;
+  const nextRunId = incoming.runId;
+  let superseded = state.supersededRunIds;
+  if (!replaceTranscript && nextRunId && superseded.includes(nextRunId)) {
+    return state;
+  }
+  const runSwitched = Boolean(prevRunId && nextRunId && prevRunId !== nextRunId);
+  const clockRolledBack = Boolean(
+    !replaceTranscript &&
+      !nextRunId &&
+      state.snapshot &&
+      incoming.day === 1 &&
+      incoming.gameMinute <= 365 &&
+      (state.snapshot.day > 1 || state.snapshot.gameMinute > 400),
+  );
+  const shouldReplace = replaceTranscript || runSwitched || clockRolledBack;
+  if (runSwitched && prevRunId && !superseded.includes(prevRunId)) {
+    superseded = [...superseded, prevRunId].slice(-8);
+  }
+
   const maxX = Math.max(1, (state.map?.width ?? MAP_COLS) - 1);
   const maxY = Math.max(1, (state.map?.height ?? MAP_ROWS) - 1);
   const cleanVillagers = dedupeVillagers(incoming.villagers, maxX, maxY);
@@ -171,10 +196,11 @@ function applySnapshotState(
     phase,
     snapshot: cleanSnapshot,
     selectedVillagerId,
-    transcript: replaceTranscript
+    transcript: shouldReplace
       ? mergeTranscript([], cleanSnapshot.recentDialogue)
       : mergeTranscript(state.transcript, cleanSnapshot.recentDialogue),
-    resetGeneration: replaceTranscript ? state.resetGeneration + 1 : state.resetGeneration,
+    resetGeneration: shouldReplace ? state.resetGeneration + 1 : state.resetGeneration,
+    supersededRunIds: superseded,
     errorBanner,
   };
 }
@@ -192,11 +218,25 @@ export function worldReducer(state: WorldUiState, action: WorldAction): WorldUiS
       // Incremental tick update: preserves accumulated transcript entries & sticky AuthError
       return applySnapshotState(state, action.snapshot, false);
 
-    case 'DIALOGUE_APPENDED':
+    case 'DIALOGUE_APPENDED': {
+      // v2.26 BUG-V225-07: Ignore stale dialogue frames from a superseded/prior run after reset
+      const activeRunId = state.snapshot?.runId;
+      if (action.runId && (state.supersededRunIds.includes(action.runId) || (activeRunId && action.runId !== activeRunId))) {
+        return state;
+      }
+      const curDay = state.snapshot?.day;
+      const freshTurns =
+        curDay !== undefined
+          ? action.turns.filter((t) => t.gameDay === undefined || t.gameDay <= curDay)
+          : action.turns;
+      if (freshTurns.length === 0) {
+        return state;
+      }
       return {
         ...state,
-        transcript: mergeTranscript(state.transcript, action.turns),
+        transcript: mergeTranscript(state.transcript, freshTurns),
       };
+    }
 
     case 'SELECT_VILLAGER':
       return { ...state, selectedVillagerId: action.villagerId };

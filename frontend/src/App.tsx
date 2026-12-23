@@ -140,6 +140,7 @@ export function App() {
   const sceneRef = useRef<VillageScene | null>(null);
   const soundRef = useRef<VillageSoundscape | null>(null);
   const liveClientRef = useRef<GeminiLiveVoiceClient | null>(null);
+  const prevResetGenRef = useRef<number>(0);
   const livePendingTextRef = useRef<string | null>(null);
   const livePrevSpeedRef = useRef<0 | 1 | 2 | 4 | null>(null);
   const livePauseRequestedSpeedRef = useRef<0 | 1 | 2 | 4 | null>(null);
@@ -325,11 +326,15 @@ export function App() {
             dispatch({ type: 'TICK_RECEIVED', snapshot: msg.snapshot });
           } else if (msg.type === 'dialogue_turn') {
             soundRef.current?.playChime();
-            if (Array.isArray(msg.turns)) {
-              dispatch({ type: 'DIALOGUE_APPENDED', turns: msg.turns });
-            }
             if (msg.snapshot) {
               dispatch({ type: 'TICK_RECEIVED', snapshot: msg.snapshot });
+            }
+            if (Array.isArray(msg.turns)) {
+              dispatch({
+                type: 'DIALOGUE_APPENDED',
+                turns: msg.turns,
+                runId: typeof msg.snapshot?.runId === 'string' ? msg.snapshot.runId : undefined,
+              });
             }
           }
         } catch {
@@ -475,6 +480,29 @@ export function App() {
       controller.abort();
     };
   }, [state.selectedVillagerId, latestRelevantTurnId, state.resetGeneration]);
+
+  // v2.26 BUG-V225-07: Clear transient conversation/live UI whenever a new run snapshot replaces the world
+  // (including resets triggered from another browser tab or the agent API).
+  useEffect(() => {
+    const prev = prevResetGenRef.current;
+    prevResetGenRef.current = state.resetGeneration;
+    if (prev > 0 && state.resetGeneration > prev) {
+      setFocusedThreadId(null);
+      setLastSeenTurnId(null);
+      setThreadReplyTargetId(null);
+      setChatSearchQuery('');
+      setParticipantFilter('all');
+      setChatFeedbackById({});
+      setLiveLines([]);
+      setLiveOutcomes([]);
+      setLivePairUpdates([]);
+      setLiveError(null);
+      setLiveDraft('');
+      setGroupPickerOpen(false);
+      setGroupSelectedIds([]);
+      soundRef.current?.stopAllSpeech();
+    }
+  }, [state.resetGeneration]);
 
   const selectedVillager = villagers.find((v) => v.id === state.selectedVillagerId) ?? null;
 
@@ -880,8 +908,40 @@ export function App() {
     void setSpeed(speed);
   }
 
+  function clearConversationUiForReset(): void {
+    const prevClient = liveClientRef.current;
+    liveClientRef.current = null;
+    prevClient?.disconnect();
+    soundRef.current?.stopAllSpeech();
+    soundRef.current?.setExternalSpeechActive(false);
+    livePrevSpeedRef.current = null;
+    livePendingTextRef.current = null;
+    setLiveStatus('idle');
+    setLiveInfo(null);
+    setLiveMicOn(false);
+    setLiveSpeakingId(null);
+    setLivePreferredTargetId(null);
+    setLiveActiveTargetId(null);
+    setLiveDraft('');
+    setLiveLines([]);
+    setLiveError(null);
+    setLiveOutcomes([]);
+    setLivePairUpdates([]);
+    setGroupPickerOpen(false);
+    setGroupSelectedIds([]);
+    setMemories([]);
+    setChatDrafts({});
+    setChatFeedbackById({});
+    setFocusedThreadId(null);
+    setLastSeenTurnId(null);
+    setThreadReplyTargetId(null);
+    setChatSearchQuery('');
+    setParticipantFilter('all');
+  }
+
   async function confirmReset(): Promise<void> {
     setConfirmResetOpen(false);
+    clearConversationUiForReset();
     try {
       const res = await fetch('/api/v1/world/reset', {
         method: 'POST',
@@ -894,10 +954,7 @@ export function App() {
       if (res.ok) {
         const snap = (await res.json()) as WorldSnapshot;
         dispatch({ type: 'SNAPSHOT_RECEIVED', snapshot: snap });
-        setMemories([]);
-        setChatDrafts({});
-        setChatFeedbackById({});
-        setFocusedThreadId(null);
+        clearConversationUiForReset();
         setActionToast(
           snap.speed === 0
             ? 'Willowbrook reset to Day 1 (06:00) — paused. Press Play to begin.'
@@ -2990,7 +3047,24 @@ export function App() {
                         </div>
                         {c.policyEffect && (
                           <p className="muted">
-                            <strong>🏛️ Policy ({c.winningSide?.toUpperCase() ?? 'COUNCIL'}):</strong> {c.policyEffect}
+                            <strong>🏛️ Policy ({c.winningSide?.toUpperCase() ?? 'COUNCIL'}):</strong>{' '}
+                            {c.policyCode && (
+                              <span
+                                className={`belief-tag ${
+                                  c.policyExpiresDay != null && (state.snapshot?.day ?? 1) > c.policyExpiresDay
+                                    ? 'unverified'
+                                    : 'verified'
+                                }`}
+                              >
+                                {c.policyCode}
+                                {c.policyExpiresDay != null
+                                  ? (state.snapshot?.day ?? 1) > c.policyExpiresDay
+                                    ? ' · expired'
+                                    : ` · until D${c.policyExpiresDay}`
+                                  : ''}
+                              </span>
+                            )}{' '}
+                            {c.policyEffect}
                           </p>
                         )}
                         {c.voteTallies && Object.keys(c.voteTallies).length > 0 && (

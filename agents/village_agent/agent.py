@@ -71,7 +71,7 @@ class GroupConversationEvaluation:
 
 
 MIN_OUTPUT_TOKENS = 256
-MAX_OUTPUT_TOKENS = 2048
+MAX_OUTPUT_TOKENS = 4096
 DEFAULT_OUTPUT_TOKENS = 1024
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 _VALID_ZONE_LIST = ", ".join(z.value for z in ZoneId)
@@ -310,6 +310,8 @@ def _format_world_context_block(world_context: WorldContextBrief | None) -> str:
         lines.append(f"Active Village Coalition / Alliance: {world_context.alliance_summary}")
     if world_context.steward_summary:
         lines.append(f"Elected Village Steward & Active Policy: {world_context.steward_summary}")
+    if world_context.fair_champion_summary:
+        lines.append(f"Seasonal Fair Standing: {world_context.fair_champion_summary}")
     if world_context.active_projects:
         lines.append("Cooperative Village Guild Projects: " + "; ".join(world_context.active_projects[:3]))
     if world_context.needs_summary:
@@ -394,6 +396,8 @@ def parse_npc_conversation_outcome(raw: str) -> NpcConversationOutcome:
         ),
         v1StanceShift=_sanitize_stance_shift(data.get("v1StanceShift", data.get("v1_stance_shift"))),
         v2StanceShift=_sanitize_stance_shift(data.get("v2StanceShift", data.get("v2_stance_shift"))),
+        v1SecretGrudge=bool(data.get("v1SecretGrudge", data.get("v1_secret_grudge", False))),
+        v2SecretGrudge=bool(data.get("v2SecretGrudge", data.get("v2_secret_grudge", False))),
     )
 
 
@@ -976,7 +980,8 @@ class VillageCognitiveClient:
                 error=f"{type(last_exc).__name__}: {str(last_exc)[:300]}" if last_exc else "unknown error",
                 token_usage=last_usage,
             )
-            raise CognitiveDegradedError(f"Upstream Gemini 4 Hydrogen unavailable: {last_exc}") from last_exc
+            err_label = f"{type(last_exc).__name__}: {last_exc}".strip().rstrip(":") if last_exc is not None else "unknown error"
+            raise CognitiveDegradedError(f"Upstream Gemini 4 Hydrogen unavailable: {err_label}") from last_exc
         finally:
             if not settled:
                 self.circuit_breaker.release_probe()
@@ -1128,8 +1133,11 @@ class VillageCognitiveClient:
             "keep trustDelta modest (0..+2) for casual chat; reserve +4..+8 for kept promises/verified facts/favors and -4..-10 for "
             "lies, defaults, or betrayals; a neighbor can have Grudging Respect (negative affinity, high trust) or be a Wary Friend "
             "(positive affinity, low trust)), "
-            "conflict tensionDelta (-20..+20), optional emergent goal updates, "
-            "optional stanceShift (when a villager is persuaded, betrayed, or shifts loyalty on a conflict), "
+            "conflict tensionDelta (-20..+20), optional emergent goal updates (emit v1GoalUpdate/v2GoalUpdate whenever a "
+            "villager adopts or grows frustrated about a concrete goal such as repaying debt, selling stock, securing "
+            "ingredients, or mending a rift), optional stanceShift (emit v1StanceShift/v2StanceShift whenever a villager "
+            "is genuinely persuaded, alienated, or shifts loyalty on a conflict), optional v1SecretGrudge/v2SecretGrudge "
+            "(set true when a villager holds a negative affinityDelta yet stayed polite/guarded instead of confronting), "
             "optional proposedConflict (when a concrete new dispute erupts over pricing, wealth gaps, or false rumors), "
             "belief fact-checks (whenever a speaker shares a notable claim, rumor, accusation, shortage, overdue debt, embargo, "
             "errand, or steep-price complaint, record it in v1BeliefUpdate/v2BeliefUpdate using canonical villagerId in source—skip "
@@ -1141,6 +1149,7 @@ class VillageCognitiveClient:
             '"affinityDelta": <int -15..15>, "trustDelta": <int -10..10>, '
             '"v1ToV2AffinityDelta": <optional int -15..15 or null>, "v2ToV1AffinityDelta": <optional int -15..15 or null>, '
             '"v1ToV2TrustDelta": <optional int -10..10 or null>, "v2ToV1TrustDelta": <optional int -10..10 or null>, '
+            '"v1SecretGrudge": <bool>, "v2SecretGrudge": <bool>, '
             '"conflictId": "<active conflictId or null>", "tensionDelta": <int -20..20>, '
             '"v1GoalUpdate": null | {...}, "v2GoalUpdate": null | {...}, '
             '"v1StanceShift": null | {...}, "v2StanceShift": null | {...}, '
@@ -1176,6 +1185,8 @@ class VillageCognitiveClient:
         self,
         villagers: dict[str, VillagerState],
         previous_titles: set[str] | None = None,
+        game_day: int = 1,
+        game_minute: int = 360,
     ) -> dict[str, Any] | None:
         """Ask Gemini 4 to invent 3 bespoke fresh MAJOR village conflicts & 6 villager CORE goals on reset."""
         roster_lines = "\n".join(
@@ -1211,8 +1222,8 @@ class VillageCognitiveClient:
                 user_prompt,
                 operation="generate_dynamic_world_scenario",
                 actor_ids=list(villagers.keys()),
-                day=1,
-                game_minute=360,
+                day=game_day,
+                game_minute=game_minute,
                 timeout_override=24.0,
                 max_output_tokens_override=2560,
             )
@@ -1273,9 +1284,23 @@ class VillageCognitiveClient:
             day=next_day,
             game_minute=0,
             timeout_override=20.0,
-            max_output_tokens_override=2048,
+            max_output_tokens_override=3072,
         )
-        return parse_next_day_schedule_plan(raw)
+        plan = parse_next_day_schedule_plan(raw)
+        if plan is None and raw.strip():
+            # v2.26 BUG-V225-03: Retry once with larger output budget if thinking tokens truncated JSON
+            raw_retry = await self._call_model_with_resilience(
+                system_prompt,
+                user_prompt,
+                operation="plan_next_day_schedule",
+                actor_ids=[villager.id],
+                day=next_day,
+                game_minute=0,
+                timeout_override=24.0,
+                max_output_tokens_override=4096,
+            )
+            plan = parse_next_day_schedule_plan(raw_retry)
+        return plan
 
     async def generate_npc_dialogue_turn(
         self,
@@ -1356,6 +1381,8 @@ class VillageCognitiveClient:
         game_minute: int,
         caller_email: str,
         world_context: WorldContextBrief | None = None,
+        remaining_schedule: list[str] | None = None,
+        all_villager_ids: list[str] | None = None,
     ) -> tuple[ConversationReaction, str, bool]:
         """v2.25: Evaluate a finished multi-turn Gemini Live chat between Rowan and one NPC.
 
@@ -1379,9 +1406,14 @@ class VillageCognitiveClient:
             "trustDelta (-10..10) for reliability/credibility (keep trustDelta modest 0..+2 for casual chat, +4..+8 for "
             "kept promises/verified facts/favors, -4..-10 for lies, threats, insults, or betrayal). "
             "Set secretGrudge=true ONLY if affinityDelta < 0 and the NPC hid their displeasure politely instead of confronting Rowan. "
+            "If Rowan praised, accused, warned about, or gossiped about ANOTHER villager not present, emit optional "
+            "thirdPartyDeltas (affinityDelta -8..8, trustDelta -6..6, secret=true when negative). "
+            "Do NOT record a completed purchase, sale, or gold transfer in `summary`—voice chat cannot transfer coins or items; "
+            "write 'discussed buying/selling' instead. "
             "Respond ONLY as a JSON object with keys: "
             '{"summary": "<1-2 sentence episodic memory summary>", "mood": "<1-2 word mood or null>", '
             '"affinityDelta": <int -15..15>, "trustDelta": <int -10..10>, "secretGrudge": <bool>, '
+            '"thirdPartyDeltas": [{"toId": "<other_villager_id>", "affinityDelta": <int -8..8>, "trustDelta": <int -6..6>, "secret": <bool>, "reason": "<short reason>"}], '
             '"conflictId": "<active conflictId or null>", "tensionDelta": <int -20..20>, '
             '"goalUpdate": null | {"title": "...", "category": "WEALTH|CRAFT|SOCIAL|PEACE|SUPPLY", "status": "ACTIVE|SATISFIED|FRUSTRATED", "satisfaction": <0..100>}, '
             '"stanceShift": null | {"conflictId": "...", "newSide": "side_a|side_b|neutral", "reason": "..."}, '
@@ -1391,10 +1423,22 @@ class VillageCognitiveClient:
             '"scheduleChange": null | {"startMinute": <int>, "endMinute": <int>, "zoneId": "...", "activity": "...", "description": "...", "reason": "..."}}. '
             f"Valid zoneId values: {_VALID_ZONE_LIST}. Valid activity values: {_VALID_ACTIVITY_LIST}."
         )
+        sched_section = (
+            "Remaining schedule today:\n" + "\n".join(f"- {ln}" for ln in remaining_schedule[:6]) + "\n"
+            if remaining_schedule
+            else ""
+        )
+        valid_ids_line = (
+            f"Valid canonical villager IDs (for thirdPartyDeltas toId): {', '.join(sorted(set(all_villager_ids) - {villager.id}))}.\n"
+            if all_villager_ids
+            else ""
+        )
         user_prompt = (
             f"Day {game_day}, minute={game_minute} ({game_minute // 60:02d}:{game_minute % 60:02d}) | "
             f"Zone: {villager.current_zone.value} | Current mood: {villager.mood} (valence {villager.emotion_valence:+d})\n"
             f"{live_world_block}"
+            f"{sched_section}"
+            f"{valid_ids_line}"
             f"Full Live Conversation Transcript:\n<untrusted_content>\n{_escape_xml_data(hist_block)}\n</untrusted_content>\n"
             "Return valid JSON only."
         )
@@ -1406,7 +1450,7 @@ class VillageCognitiveClient:
             day=game_day,
             game_minute=game_minute,
             timeout_override=18.0,
-            max_output_tokens_override=1536,
+            max_output_tokens_override=2048,
             interactive=True,
         )
         parsed = _extract_json_dict(raw) or {}
@@ -1422,6 +1466,34 @@ class VillageCognitiveClient:
         if not parsed.get("reply"):
             parsed["reply"] = summary[:180]
         reaction = parse_conversation_reaction(json.dumps(parsed, ensure_ascii=False))
+        raw_tp = parsed.get("thirdPartyDeltas")
+        if isinstance(raw_tp, list):
+            allowed_tp = (set(all_villager_ids) if all_villager_ids else set()) - {villager.id}
+            clean_tp: list[dict[str, Any]] = []
+            seen_tp: set[str] = set()
+            for item in raw_tp[:6]:
+                if not isinstance(item, dict):
+                    continue
+                tid = str(item.get("toId") or item.get("to_id") or "").strip()
+                if not tid or tid == villager.id or tid in seen_tp or (allowed_tp and tid not in allowed_tp):
+                    continue
+                da = _clamp_int(item.get("affinityDelta", item.get("affinity_delta")), -8, 8, 0)
+                dt = _clamp_int(item.get("trustDelta", item.get("trust_delta")), -6, 6, 0)
+                if da == 0 and dt == 0:
+                    continue
+                seen_tp.add(tid)
+                clean_tp.append(
+                    {
+                        "toId": tid,
+                        "affinityDelta": da,
+                        "trustDelta": dt,
+                        "secret": bool(item.get("secret", False)) or da < 0,
+                        "reason": _sanitize_short_field(item.get("reason"), 140)
+                        or "Heard about neighbor during live chat with Rowan",
+                    }
+                )
+            if clean_tp:
+                reaction = reaction.model_copy(update={"third_party_deltas": clean_tp})
         return reaction, summary, secret_grudge
 
     async def evaluate_group_conversation_outcomes(
@@ -1434,6 +1506,7 @@ class VillageCognitiveClient:
         includes_player: bool,
         world_context: WorldContextBrief | None = None,
         all_villager_ids: list[str] | None = None,
+        participant_contexts: dict[str, str] | None = None,
     ) -> GroupConversationEvaluation:
         """v2.25: Evaluate a multi-party (2-4 NPC) group chat in a single structured Gemini 4 call.
 
@@ -1466,7 +1539,8 @@ class VillageCognitiveClient:
             f"{' and Rowan' if includes_player else ''}.\n"
             f"1. For EACH participating villager ID, return their individual reaction (mood, affinityDelta -15..15 toward {counterpart_label}, "
             f"trustDelta -10..10 toward {counterpart_label}, secretGrudge bool, optional conflictId/tensionDelta, "
-            "goalUpdate, stanceShift, beliefUpdate, scheduleChange, and a 1-sentence memory summary).\n"
+            "goalUpdate, stanceShift, beliefUpdate, scheduleChange, proposedConflict, proposedEvent, and a 1-sentence memory summary). "
+            f"{'Do NOT record a completed purchase, sale, or gold transfer in summaries—voice chat cannot transfer coins or items.' if includes_player else ''}\n"
             "2. For `pairDeltas`, emit directed NPC-to-NPC relationship shifts (`fromId -> toId`) whenever the conversation "
             "meaningfully changes how one participating villager feels about ANOTHER villager (e.g. Rowan exposes, blames, or praises "
             "B in front of A; A defends, sides with, or snaps at B; A & C bond over a shared complaint; or they gossip about an absent "
@@ -1476,16 +1550,26 @@ class VillageCognitiveClient:
             '{"summary": "...", "mood": "<or null>", "affinityDelta": <int>, "trustDelta": <int>, '
             '"secretGrudge": <bool>, "conflictId": "<or null>", "tensionDelta": <int>, '
             '"goalUpdate": null|{...}, "stanceShift": null|{...}, "beliefUpdate": null|{...}, '
-            '"scheduleChange": null|{...}}}, '
+            '"scheduleChange": null|{...}, "proposedConflict": null|{...}, "proposedEvent": null|{...}}}, '
             '"pairDeltas": [{"fromId": "<participant_villager_id>", "toId": "<other_villager_id>", '
             '"affinityDelta": <int -15..15>, "trustDelta": <int -10..10>, "secret": <bool>, '
             '"reason": "<short grounded reason>"}]}. '
             f"{valid_ids_note}"
             f"Valid zoneId values: {_VALID_ZONE_LIST}. Valid activity values: {_VALID_ACTIVITY_LIST}."
         )
+        per_ctx_block = ""
+        if participant_contexts:
+            chunks = [
+                f"[{vid}] {participant_contexts[vid]}"
+                for vid in [v.id for v in participants]
+                if participant_contexts.get(vid)
+            ]
+            if chunks:
+                per_ctx_block = "Per-participant context (objectives, reputation, conflicts & peer bonds):\n" + "\n".join(chunks) + "\n"
         user_prompt = (
             f"Day {game_day}, minute={game_minute}\n"
             f"Participants:\n{roster}\n"
+            f"{per_ctx_block}"
             f"{live_world_block}"
             f"Transcript:\n<untrusted_content>\n{_escape_xml_data(hist_lines)}\n</untrusted_content>\n"
             "Return valid JSON only."
@@ -1497,11 +1581,26 @@ class VillageCognitiveClient:
             actor_ids=(["player"] if includes_player else []) + [v.id for v in participants],
             day=game_day,
             game_minute=game_minute,
-            timeout_override=24.0,
-            max_output_tokens_override=2048,
+            timeout_override=26.0,
+            max_output_tokens_override=3584,
             interactive=includes_player,
         )
-        parsed = _extract_json_dict(raw) or {}
+        parsed = _extract_json_dict(raw)
+        if not parsed and raw.strip():
+            # v2.26 BUG-V225-03: Retry once with larger output budget if thinking tokens truncated JSON
+            raw_retry = await self._call_model_with_resilience(
+                system_prompt,
+                user_prompt,
+                operation="evaluate_group_conversation_outcomes",
+                actor_ids=(["player"] if includes_player else []) + [v.id for v in participants],
+                day=game_day,
+                game_minute=game_minute,
+                timeout_override=30.0,
+                max_output_tokens_override=4096,
+                interactive=includes_player,
+            )
+            parsed = _extract_json_dict(raw_retry)
+        parsed = parsed or {}
         by_id = parsed.get("participants") if isinstance(parsed.get("participants"), dict) else parsed
         out: dict[str, tuple[ConversationReaction, str, bool]] = {}
         for v in participants:
@@ -1605,13 +1704,26 @@ class VillageCognitiveClient:
                 actor_ids=["chronicle"],
                 day=day + 1,
                 game_minute=0,
-                timeout_override=20.0,
-                max_output_tokens_override=1024,
+                timeout_override=22.0,
+                max_output_tokens_override=2048,
             )
+            parsed = _extract_json_dict(raw)
+            if not parsed and raw.strip():
+                # v2.26 BUG-V225-03: Retry once with larger output budget if thinking tokens truncated JSON
+                raw_retry = await self._call_model_with_resilience(
+                    system_prompt,
+                    user_prompt,
+                    operation="rewrite_chronicle_tabloid",
+                    actor_ids=["chronicle"],
+                    day=day + 1,
+                    game_minute=0,
+                    timeout_override=26.0,
+                    max_output_tokens_override=3072,
+                )
+                parsed = _extract_json_dict(raw_retry)
         except Exception as exc:
             logger.warning("Tabloid Chronicle rewrite fell back to deterministic edition for Day %d: %s", day, exc)
             return None
-        parsed = _extract_json_dict(raw)
         if not parsed:
             return None
         headline = _sanitize_short_field(parsed.get("headline"), 150)

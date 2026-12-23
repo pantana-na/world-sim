@@ -203,6 +203,9 @@ def create_app(
         await ws_hub.broadcast_json(payload)
 
     async def _broadcast_async_snapshot(snap: Any) -> None:
+        # v2.26 BUG-V225-07: Never broadcast a stale snapshot from a superseded run after reset
+        if getattr(snap, "run_id", None) and snap.run_id != sim.run_id:
+            return
         payload = {
             "type": "world_tick",
             "snapshot": snap.model_dump(mode="json", by_alias=True),
@@ -262,7 +265,7 @@ def create_app(
                             logger.warning("Slow simulation tick: %.2fs (day=%d speed=%d)", elapsed, snap.day, snap.speed)
                         for a_id, b_id in pairs:
                             sim.schedule_npc_conversation(a_id, b_id)
-                        if ws_hub.client_count > 0 or sse_hub.subscriber_count > 0:
+                        if (ws_hub.client_count > 0 or sse_hub.subscriber_count > 0) and snap.run_id == sim.run_id:
                             await _broadcast_event(
                                 {
                                     "type": "world_tick",
@@ -1077,6 +1080,10 @@ def create_app(
                 if not rreq.confirm:
                     raise ValueError("Explicit confirm=true required to reset village")
                 snap = await target.reset_world_async()
+                await _broadcast_event(
+                    {"type": "world_snapshot", "snapshot": snap.model_dump(mode="json", by_alias=True)},
+                    target_sim=target,
+                )
                 data = {"day": snap.day, "gameMinute": snap.game_minute}
                 summary = "Reset Willowbrook to Day 1 06:00"
             else:

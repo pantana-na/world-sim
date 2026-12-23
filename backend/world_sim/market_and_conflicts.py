@@ -604,6 +604,7 @@ def maybe_npc_market_trade(
     game_minute: int,
     alliances: list[AlliancePact] | None = None,
     steward_policy_code: str | None = None,
+    champion_ids: set[str] | None = None,
 ) -> tuple[str | None, bool]:
     """Attempt a real money-based NPC-to-NPC purchase; returns (narrative_note, had_price_friction).
 
@@ -612,8 +613,10 @@ def maybe_npc_market_trade(
     - Buyers cap secondary (non-signature) goods at `MAX_SECONDARY_STOCK` (3) and keep a 35g discretionary
       cash-reserve floor (waived for food when hungry `<= 45`), preventing cash-drain hoarding spirals.
     """
-    for seller, buyer in ((v1, v2), (v2, v1)):
-        from world_sim.civic_dynamics import evaluate_trade_relationship_policy
+    champs = champion_ids or set()
+    pair_order = sorted(((v1, v2), (v2, v1)), key=lambda pair: 0 if pair[0].id in champs else 1)
+    for seller, buyer in pair_order:
+        from world_sim.civic_dynamics import evaluate_trade_relationship_policy, has_active_policy
 
         sig_item = VILLAGER_SIGNATURE_ITEM.get(seller.id)
         offered_items = sorted(
@@ -654,6 +657,7 @@ def maybe_npc_market_trade(
                 relationships=relationships,
                 is_player_trade=False,
                 alliances=alliances,
+                day=day,
             )
             if not allowed:
                 # v2.21: Overt trade boycott/embargo reveals seller's hostility and stings buyer -> seller!
@@ -679,6 +683,9 @@ def maybe_npc_market_trade(
             elif seller.craft_mastery_tier == "GRANDMASTER":
                 unit_price = min(unit_price + 2, int(round(base_price * 2.5)))
             elif seller.craft_mastery_tier == "MASTER":
+                unit_price = min(unit_price + 1, int(round(base_price * 2.5)))
+            # v2.26 (1A): Active Harvest Fair / Artisan Champion gets +1g seasonal prestige on signature non-ally sales
+            if not is_coalition_ally and item_id == sig_item and seller.id in champs:
                 unit_price = min(unit_price + 1, int(round(base_price * 2.5)))
 
             # Cash-reserve discipline: protect 35g floor on discretionary goods unless hungry & buying food
@@ -725,10 +732,16 @@ def maybe_npc_market_trade(
             )
             buyer.gold = new_b_gold
             seller.gold = new_s_gold
+            # v2.26 (5A): Active STALL_TOLL_SHARE collects 1g stall fee to Village Treasury (exact M1 conservation)
+            if unit_price >= 14 and seller.gold >= 1 and has_active_policy(conflicts, "STALL_TOLL_SHARE", day):
+                seller.gold -= 1
+                market.treasury_gold += 1
             award_craft_xp(seller, 2 if steward_policy_code == "ARTISAN_APPRENTICE_GRANT" else 1)
 
-            # v2.14: Scarce-item purchase escalates matching dynamic PRICING/RESOURCE conflict (fixes stale ID)
+            # v2.14/v2.26: Scarce-item purchase escalates matching dynamic PRICING/RESOURCE conflict
+            # (dampened to +2 on RESOURCE conflicts when SHARED_RESOURCE_QUOTA is active)
             if seller.inventory.get(item_id, 0) <= 2:
+                quota_active = has_active_policy(conflicts, "SHARED_RESOURCE_QUOTA", day)
                 for c in conflicts:
                     if c.status not in ("ACTIVE", "ESCALATING"):
                         continue
@@ -741,7 +754,8 @@ def maybe_npc_market_trade(
                             or seller.id in c.side_b_ids
                         )
                         if relevant:
-                            apply_conflict_tension_delta(c, delta=4, day=day)
+                            scarce_delta = 2 if (quota_active and c.category == "RESOURCE") else 4
+                            apply_conflict_tension_delta(c, delta=scarce_delta, day=day)
                             break
             return f"{buyer.name} paid {seller.name} {unit_price}g for {spec.name}.", False
     return None, False
@@ -1173,12 +1187,13 @@ def apply_conflict_tension_delta(conflict: VillageConflict, *, delta: int, day: 
     # v2.16 BUG-V215-03: Resolved/compromised conflicts ignore minor drift unless a major flare-up (delta >= 12) hits.
     if prev_status == "RESOLVED" and clamped_delta < 12:
         return
+    truce_days = 6 if conflict.policy_code in ("PEACE_ACCORD_TRUCE", "COMPROMISE_MODERATE") else 4
     if (
         prev_status == "COMPROMISED"
         and clamped_delta > 0
         and clamped_delta < 12
         and conflict.resolved_day is not None
-        and (day - conflict.resolved_day) < 4
+        and (day - conflict.resolved_day) < truce_days
     ):
         return
     conflict.tension = max(0, min(100, conflict.tension + clamped_delta))
@@ -1647,9 +1662,12 @@ def run_eatery_wholesale_orders(
     weather_condition: WeatherType | None = None,
     steward_policy_code: str | None = None,
     alliances: list[AlliancePact] | None = None,
+    champion_ids: set[str] | None = None,
 ) -> list[str]:
     """v2.8: Recycle surplus Bakery/Inn meal revenue (>= 130g) into all 8 artisan shops + Storm Rush priority!"""
     from world_sim.civic_dynamics import evaluate_trade_relationship_policy
+
+    champs = champion_ids or set()
 
     is_storm = weather_condition in (WeatherType.RAIN, WeatherType.THUNDERSTORM)
     notes: list[str] = []
@@ -1688,6 +1706,7 @@ def run_eatery_wholesale_orders(
                 market.prices[VILLAGER_SIGNATURE_ITEM[s.id]].current_price
                 if VILLAGER_SIGNATURE_ITEM.get(s.id, "") in market.prices
                 else BASE_ITEM_PRICES.get(VILLAGER_SIGNATURE_ITEM.get(s.id, ""), 12),
+                0 if s.id in champs else 1,
                 -s.craft_xp,
                 s.id,
             )
@@ -1710,6 +1729,7 @@ def run_eatery_wholesale_orders(
                 relationships=relationships,
                 is_player_trade=False,
                 alliances=alliances,
+                day=day,
             )
             if not allowed or buyer.gold < unit_price:
                 continue
@@ -1860,6 +1880,23 @@ def maybe_spawn_reconciliation_quest_and_thaw(
                 )
                 thawed += 1
 
+    # v2.26 REAL-V225-04: Rotate stale OPEN Broker Peace quests (>= 8 days old or pair no longer hostile)
+    hostile_pairs: set[frozenset[str]] = {
+        frozenset((e.source_id, e.target_id)) for e in relationships if e.affinity <= -35
+    }
+    quests[:] = [
+        q
+        for q in quests
+        if not (
+            q.quest_id.startswith("quest-peace-")
+            and q.status == "OPEN"
+            and (
+                (day - q.created_day) >= 8
+                or frozenset((q.giver_id, q.target_villager_id)) not in hostile_pairs
+            )
+        )
+    ]
+
     active_recon = [
         q for q in quests if q.status in ("OPEN", "ACTIVE") and q.quest_id.startswith("quest-peace-")
     ]
@@ -1905,6 +1942,7 @@ def maybe_award_seasonal_craft_champion(
     bulletin_board: list[BulletinPost],
     day: int,
     game_minute: int,
+    winner_out: dict[str, str] | None = None,
 ) -> str | None:
     """v2.8/v2.13: On Day 5 & Day 10 of every 10-day season, celebrate Willowbrook's Artisan of the Season."""
     season_day = ((day - 1) % 10) + 1
@@ -1957,6 +1995,9 @@ def maybe_award_seasonal_craft_champion(
         ),
     )
     winner.reputation = clamp_need(winner.reputation + 15)
+    if winner_out is not None:
+        winner_out["id"] = winner.id
+        winner_out["name"] = winner.name
     apply_valence_boost(winner, 25, floor=45)
     if winner.needs.hunger > 18 and winner.needs.energy > 18 and winner.emotion_valence >= 10:
         winner.mood = "proud"
@@ -2393,9 +2434,22 @@ def execute_caravan_exports(
     gross_total = 0
     duty_total = 0
     notes: list[str] = []
+    # v2.26 REAL-V225-01: Prioritize villagers with zero recent non-meal sales (and lowest seasonal XP)
+    # so embargoed artisans stuck with unsold stock can still clear goods to the outside caravan.
+    recent_sellers = {
+        tx.seller_id
+        for tx in market.trade_ledger
+        if tx.kind != "MEAL" and tx.day >= max(1, day - 6)
+    }
     sellers = sorted(
         villagers.values(),
-        key=lambda v: (-v.inventory.get(VILLAGER_SIGNATURE_ITEM.get(v.id, ""), 0), (day * 17 + len(v.id)) % 13, v.id),
+        key=lambda v: (
+            1 if v.id in recent_sellers else 0,
+            v.season_craft_xp,
+            -v.inventory.get(VILLAGER_SIGNATURE_ITEM.get(v.id, ""), 0),
+            (day * 17 + len(v.id)) % 13,
+            v.id,
+        ),
     )
     for seller in sellers:
         if budget <= 0:
@@ -2502,7 +2556,7 @@ def maybe_spawn_traveling_caravan(
     bulletin_board.append(
         BulletinPost(
             postId=f"post-caravan-d{day}",
-            author="Caravan Master Tariq's Guild",
+            author="Caravan Master Zahra's Guild",
             title=truncate_clean(f"🐪 Day {day} Traveling Caravan Arrives!", 80),
             body=truncate_clean(
                 "Out-of-town merchants are bidding for Willowbrook lanterns, cloaks, planks & ironwork in Town Square!"
@@ -3011,9 +3065,9 @@ def apply_daily_fiscal_policy_and_sinks(
         else:
             target_sink = 35
         target_sink = min(target_sink, max(0, m1 - GOLD_SUPPLY_SOFT_FLOOR))
-        # v2.23: Preserve an 8g civic award reserve in the Treasury while M1 <= 1,400g so Harvest Fair
-        # and Artisan of the Season prizes can still pay out; above 1,400g drain the full target sink.
-        available_treasury = market.treasury_gold if m1 > 1400 else max(0, market.treasury_gold - 8)
+        # v2.23/v2.26 REAL-V225-03: Preserve an 18g civic award reserve in the Treasury while M1 <= 1,400g so
+        # Harvest Fair (16g), Steward stipends (12g), and Artisan of the Season (10g) prizes don't starve.
+        available_treasury = market.treasury_gold if m1 > 1400 else max(0, market.treasury_gold - 18)
         from_treasury = min(available_treasury, target_sink)
         market.treasury_gold -= from_treasury
         external_sink += from_treasury

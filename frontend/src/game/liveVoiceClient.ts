@@ -71,18 +71,13 @@ export interface LiveVoiceCallbacks {
 }
 
 const TARGET_INPUT_RATE = 16000;
-const WORKLET_CODE = `
-class PcmCaptureProcessor extends AudioWorkletProcessor {
-  process(inputs) {
-    const input = inputs[0];
-    if (input && input[0] && input[0].length > 0) {
-      this.port.postMessage(new Float32Array(input[0]));
-    }
-    return true;
-  }
+/** Same-origin AudioWorkletProcessor script (satisfies strict CSP `script-src 'self'` without `blob:`). */
+export const PCM_CAPTURE_WORKLET_URL = '/pcm-capture-processor.js';
+
+/** Return true while a Gemini Live session is connecting, active, or settling its transcript. */
+export function isLiveSessionActive(status: LiveConnectionStatus): boolean {
+  return status === 'connecting' || status === 'ready' || status === 'settling';
 }
-registerProcessor('world-sim-pcm-capture', PcmCaptureProcessor);
-`;
 
 /** Downsample Float32 audio from `srcRate` to `dstRate` and encode as little-endian PCM16. */
 export function float32ToPcm16(input: Float32Array, srcRate: number, dstRate = TARGET_INPUT_RATE): Int16Array {
@@ -357,8 +352,15 @@ export class GeminiLiveVoiceClient {
       });
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
       const source = ctx.createMediaStreamSource(stream);
       const srcRate = ctx.sampleRate;
+      // Assign before async addModule so catch -> stopMic(false) always releases mic hardware on failure.
+      this.micStream = stream;
+      this.micCtx = ctx;
+      this.micSource = source;
 
       const sendFloatChunk = (chunk: Float32Array) => {
         if (!this.micActive || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
@@ -369,12 +371,7 @@ export class GeminiLiveVoiceClient {
       };
 
       if (ctx.audioWorklet) {
-        const blobUrl = URL.createObjectURL(new Blob([WORKLET_CODE], { type: 'application/javascript' }));
-        try {
-          await ctx.audioWorklet.addModule(blobUrl);
-        } finally {
-          URL.revokeObjectURL(blobUrl);
-        }
+        await ctx.audioWorklet.addModule(PCM_CAPTURE_WORKLET_URL);
         const node = new AudioWorkletNode(ctx, 'world-sim-pcm-capture');
         node.port.onmessage = (ev: MessageEvent<Float32Array>) => {
           if (ev.data) sendFloatChunk(ev.data);
@@ -396,9 +393,6 @@ export class GeminiLiveVoiceClient {
         this.micScript = proc;
       }
 
-      this.micStream = stream;
-      this.micCtx = ctx;
-      this.micSource = source;
       this.micActive = true;
       this.ensurePlayContext();
       return true;

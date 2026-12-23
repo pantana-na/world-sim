@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { base64Pcm16ToFloat32, float32ToPcm16 } from '../game/liveVoiceClient';
+import {
+  base64Pcm16ToFloat32,
+  float32ToPcm16,
+  isLiveSessionActive,
+  PCM_CAPTURE_WORKLET_URL,
+} from '../game/liveVoiceClient';
 import { VillageSoundscape } from '../game/soundscape';
 import type { DialogueTurn } from '../types/world';
 import { buildConversationThreads, groupTurnsByConversation } from './conversationThreads';
@@ -40,6 +45,14 @@ describe('v2.25 group threads, PCM helpers & parallel batch TTS', () => {
   });
 
   it('downsamples float32 audio to PCM16 and round-trips base64 safely', () => {
+    expect(PCM_CAPTURE_WORKLET_URL).toBe('/pcm-capture-processor.js');
+    expect(PCM_CAPTURE_WORKLET_URL.startsWith('blob:')).toBe(false);
+    expect(isLiveSessionActive('connecting')).toBe(true);
+    expect(isLiveSessionActive('ready')).toBe(true);
+    expect(isLiveSessionActive('settling')).toBe(true);
+    expect(isLiveSessionActive('idle')).toBe(false);
+    expect(isLiveSessionActive('closed')).toBe(false);
+    expect(isLiveSessionActive('error')).toBe(false);
     const src = new Float32Array(480); // 10ms at 48 kHz
     for (let i = 0; i < src.length; i++) src[i] = Math.sin((i / src.length) * Math.PI * 2) * 0.5;
     const pcm = float32ToPcm16(src, 48000, 16000);

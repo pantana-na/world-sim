@@ -472,7 +472,9 @@ def test_ws_live_single_and_group_and_config_endpoint(monkeypatch: pytest.Monkey
     assert body["unlimitedConversations"] is True
     assert body["dailyAffinityDeltaCap"] == 25
     assert len(body["voices"]) == 12
-    assert "worker-src 'self' blob:;" in cfg.headers.get("Content-Security-Policy", "")
+    csp = cfg.headers.get("Content-Security-Policy", "")
+    assert "script-src 'self';" in csp
+    assert "worker-src 'self';" in csp
 
     # Option G1 group WebSocket with 2 NPCs (Clara=Aoede, Bram=Charon)
     with client.websocket_connect("/ws/live/group?ids=clara-baker,bram-blacksmith") as ws:

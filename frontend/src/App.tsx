@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import Phaser from 'phaser';
 import {
   GeminiLiveVoiceClient,
+  isLiveSessionActive,
   type LiveConnectionStatus,
   type LiveOutcomeSummary,
   type LiveReadyPayload,
@@ -114,7 +115,13 @@ export function App() {
   const [liveStatus, setLiveStatus] = useState<LiveConnectionStatus>('idle');
   const [liveInfo, setLiveInfo] = useState<LiveReadyPayload | null>(null);
   const [liveMicOn, setLiveMicOn] = useState(false);
-  const [livePauseWorld, setLivePauseWorld] = useState(false);
+  const [livePauseWorld, setLivePauseWorld] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage?.getItem('willowbrook_live_pause_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [liveSpeakingId, setLiveSpeakingId] = useState<string | null>(null);
   const [livePreferredTargetId, setLivePreferredTargetId] = useState<string | null>(null);
   const [liveActiveTargetId, setLiveActiveTargetId] = useState<string | null>(null);
@@ -133,6 +140,9 @@ export function App() {
   const liveClientRef = useRef<GeminiLiveVoiceClient | null>(null);
   const livePendingTextRef = useRef<string | null>(null);
   const livePrevSpeedRef = useRef<0 | 1 | 2 | 4 | null>(null);
+  const livePauseRequestedSpeedRef = useRef<0 | 1 | 2 | 4 | null>(null);
+  const speedChainRef = useRef<Promise<void>>(Promise.resolve());
+  const speedReqSeqRef = useRef<number>(0);
   const threadBottomRef = useRef<HTMLDivElement | null>(null);
   const lastNonZeroSpeedRef = useRef<1 | 2 | 4>(1);
 
@@ -523,23 +533,56 @@ export function App() {
     setFollowMode('conversation');
   }
 
-  function restoreSpeedAfterLive(): void {
-    const prev = livePrevSpeedRef.current;
-    livePrevSpeedRef.current = null;
-    if (prev !== null && prev !== 0) {
-      void setSpeed(prev);
+  useEffect(() => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem('willowbrook_live_pause_v1', livePauseWorld ? '1' : '0');
+      }
+    } catch {
+      // Ignore storage quota errors
     }
-  }
+  }, [livePauseWorld]);
+
+  const shouldPauseForLive = isLiveSessionActive(liveStatus) && livePauseWorld;
+  useEffect(() => {
+    if (shouldPauseForLive) {
+      if (currentSpeed !== 0) {
+        if (livePrevSpeedRef.current === null) {
+          livePrevSpeedRef.current = currentSpeed;
+        }
+        if (livePauseRequestedSpeedRef.current !== 0) {
+          livePauseRequestedSpeedRef.current = 0;
+          void setSpeed(0).finally(() => {
+            if (livePauseRequestedSpeedRef.current === 0) {
+              livePauseRequestedSpeedRef.current = null;
+            }
+          });
+        }
+      }
+    } else if (livePrevSpeedRef.current !== null) {
+      const prev = livePrevSpeedRef.current;
+      livePrevSpeedRef.current = null;
+      if (prev !== 0) {
+        livePauseRequestedSpeedRef.current = prev;
+        void setSpeed(prev).finally(() => {
+          if (livePauseRequestedSpeedRef.current === prev) {
+            livePauseRequestedSpeedRef.current = null;
+          }
+        });
+      }
+    }
+  }, [shouldPauseForLive, currentSpeed]);
 
   function startLiveConversation(rawNpcIds: string[], initialText?: string): void {
     const npcIds = Array.from(new Set(rawNpcIds.filter((id) => id && id !== 'player'))).slice(0, 3);
     if (npcIds.length === 0) return;
 
-    // Close any previous live session cleanly
-    if (liveClientRef.current) {
-      liveClientRef.current.disconnect();
-      liveClientRef.current = null;
-    }
+    // Detach any previous live session BEFORE disconnecting so its stale `onclose`/`closed` callbacks
+    // cannot overwrite the new session's status or prematurely unpause the simulation clock.
+    const prevClient = liveClientRef.current;
+    liveClientRef.current = null;
+    prevClient?.disconnect();
+
     soundRef.current?.stopAllSpeech();
     setGroupPickerOpen(false);
     setLiveError(null);
@@ -569,23 +612,38 @@ export function App() {
       void moveAvatar({ zoneId: firstV.currentZone });
     }
 
-    if (livePauseWorld && currentSpeed !== 0) {
-      livePrevSpeedRef.current = currentSpeed;
-      void setSpeed(0);
+    // If a previous live call's async speed restore is still in flight while reopening with pause checked,
+    // preserve that target speed and immediately supersede it with `setSpeed(0)`.
+    if (livePauseWorld) {
+      if (
+        livePrevSpeedRef.current === null &&
+        currentSpeed === 0 &&
+        livePauseRequestedSpeedRef.current !== null &&
+        livePauseRequestedSpeedRef.current !== 0
+      ) {
+        livePrevSpeedRef.current = livePauseRequestedSpeedRef.current;
+        livePauseRequestedSpeedRef.current = 0;
+        void setSpeed(0).finally(() => {
+          if (livePauseRequestedSpeedRef.current === 0) {
+            livePauseRequestedSpeedRef.current = null;
+          }
+        });
+      }
     } else {
       livePrevSpeedRef.current = null;
     }
 
     const client = new GeminiLiveVoiceClient({
       onStatus: (st) => {
+        if (liveClientRef.current !== client) return;
         setLiveStatus(st);
         if (st === 'closed' || st === 'error') {
           setLiveMicOn(false);
           soundRef.current?.setExternalSpeechActive(false);
-          restoreSpeedAfterLive();
         }
       },
       onReady: (info) => {
+        if (liveClientRef.current !== client) return;
         setLiveInfo(info);
         setLiveActiveTargetId(info.activeTargetId);
         const queued = livePendingTextRef.current;
@@ -595,6 +653,7 @@ export function App() {
         }
       },
       onTranscript: (ev) => {
+        if (liveClientRef.current !== client) return;
         setLiveLines((prev) => {
           if (ev.final) {
             const withoutInterim = prev.filter((l) => !(l.speakerId === ev.speakerId && !l.final));
@@ -630,19 +689,24 @@ export function App() {
         });
       },
       onSpeakerChange: (sid) => {
+        if (liveClientRef.current !== client) return;
         setLiveSpeakingId(sid);
       },
       onTargetUpdated: (pref, active) => {
+        if (liveClientRef.current !== client) return;
         if (pref !== undefined) setLivePreferredTargetId(pref);
         if (active) setLiveActiveTargetId(active);
       },
       onAudioPlaybackChange: (playing) => {
+        if (liveClientRef.current !== client) return;
         soundRef.current?.setExternalSpeechActive(playing);
       },
       onError: (_code, detail) => {
+        if (liveClientRef.current !== client) return;
         setLiveError(detail);
       },
       onSessionEnded: (payload) => {
+        if (liveClientRef.current !== client) return;
         setLiveOutcomes(payload.outcomes ?? []);
         if (payload.snapshot && typeof payload.snapshot === 'object') {
           dispatch({ type: 'TICK_RECEIVED', snapshot: payload.snapshot as WorldSnapshot });
@@ -777,23 +841,39 @@ export function App() {
     }));
   }
 
-  async function setSpeed(speed: 0 | 1 | 2 | 4): Promise<void> {
-    try {
-      const res = await fetch('/api/v1/world/control', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Idempotency-Key': randomKey('speed'),
-        },
-        body: JSON.stringify({ speed }),
-      });
-      if (res.ok) {
-        const snap = (await res.json()) as WorldSnapshot;
-        dispatch({ type: 'TICK_RECEIVED', snapshot: snap });
+  function setSpeed(speed: 0 | 1 | 2 | 4): Promise<void> {
+    const seq = ++speedReqSeqRef.current;
+    const run = async (): Promise<void> => {
+      if (seq !== speedReqSeqRef.current) return;
+      try {
+        const res = await fetch('/api/v1/world/control', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': randomKey('speed'),
+          },
+          body: JSON.stringify({ speed }),
+        });
+        if (res.ok) {
+          const snap = (await res.json()) as WorldSnapshot;
+          if (seq === speedReqSeqRef.current) {
+            dispatch({ type: 'TICK_RECEIVED', snapshot: snap });
+          }
+        }
+      } catch (err) {
+        setActionToast(`Network error changing speed: ${String(err)}`);
       }
-    } catch (err) {
-      setActionToast(`Network error changing speed: ${String(err)}`);
+    };
+    speedChainRef.current = speedChainRef.current.then(run, run);
+    return speedChainRef.current;
+  }
+
+  function handleManualSpeedClick(speed: 0 | 1 | 2 | 4): void {
+    if (speed !== 0 && isLiveSessionActive(liveStatus) && livePauseWorld) {
+      setLivePauseWorld(false);
+      livePrevSpeedRef.current = null;
     }
+    void setSpeed(speed);
   }
 
   async function confirmReset(): Promise<void> {
@@ -1215,7 +1295,7 @@ export function App() {
           <button
             className={isPaused ? 'btn active' : 'btn'}
             aria-pressed={isPaused}
-            onClick={() => void setSpeed(resolvePauseToggleSpeed(currentSpeed, lastNonZeroSpeedRef.current))}
+            onClick={() => handleManualSpeedClick(resolvePauseToggleSpeed(currentSpeed, lastNonZeroSpeedRef.current))}
           >
             {isPaused ? '▶ Resume' : '⏸ Pause'}
           </button>
@@ -1224,7 +1304,7 @@ export function App() {
               key={spd}
               className={currentSpeed === spd ? 'btn active' : 'btn'}
               aria-pressed={currentSpeed === spd}
-              onClick={() => void setSpeed(spd)}
+              onClick={() => handleManualSpeedClick(spd)}
             >
               {spd}×
             </button>
@@ -1814,16 +1894,7 @@ export function App() {
                           <input
                             type="checkbox"
                             checked={livePauseWorld}
-                            onChange={(e) => {
-                              const checked = e.target.checked;
-                              setLivePauseWorld(checked);
-                              if (checked && currentSpeed !== 0) {
-                                livePrevSpeedRef.current = currentSpeed;
-                                void setSpeed(0);
-                              } else if (!checked) {
-                                restoreSpeedAfterLive();
-                              }
-                            }}
+                            onChange={(e) => setLivePauseWorld(e.target.checked)}
                           />
                           <span>Pause village clock</span>
                         </label>

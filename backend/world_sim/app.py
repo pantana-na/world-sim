@@ -314,7 +314,7 @@ def create_app(
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: blob:; media-src 'self' blob: data:; worker-src 'self' blob:; connect-src 'self' ws: wss:; frame-ancestors 'none';",
+            "img-src 'self' data: blob:; media-src 'self' blob: data:; worker-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none';",
         )
         return response
 

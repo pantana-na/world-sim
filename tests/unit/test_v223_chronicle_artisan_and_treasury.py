@@ -116,12 +116,14 @@ def test_v223_treasury_8g_reserve_guild_cap_2_and_soft_storm_wholesale() -> None
     assert res_floor["externalSink"] == 0
     assert mkt.treasury_gold == 18
 
-    # M1 > 1400: reserve is waived and full sink drains Treasury
+    # v2.27 BUG-V226-04: Even when M1 > 1400, the 18g Treasury reserve stays intact and excess spills to wealthy (>=250g)
     vs["darius-carpenter"].gold = 120  # no levy
+    vs["priya-potter"].gold = 400
     mkt.treasury_gold = 10
     res_high = apply_daily_fiscal_policy_and_sinks(market=mkt, villagers=vs, day=4, player_gold=600)
     assert res_high["externalSink"] >= 6
-    assert mkt.treasury_gold < 8
+    assert mkt.treasury_gold >= 10
+    assert vs["priya-potter"].gold < 400
 
     # Guild completion bonus caps at 2 lowest-gold contributors (8g max, not 12g)
     mkt.treasury_gold = 20

@@ -3,6 +3,7 @@ Conflict<->Relationship Coupling, OPEN_CONFLICT Crises, Trade Boycotts/Discounts
 
 from __future__ import annotations
 
+import re
 import secrets
 import uuid
 from typing import Any, Literal
@@ -73,18 +74,97 @@ _ITEM_SHORT_KEYWORDS: dict[str, tuple[str, ...]] = {
 }
 
 
+_PLACE_NAMES_TO_STRIP: tuple[str, ...] = (
+    "starlight library",
+    "starlight square",
+    "lantern inn",
+    "lantern canopy",
+    "lantern hearth",
+    "ember forge",
+    "loom house",
+    "whispering park",
+    "willow creek",
+    "town square",
+    "harvest granary",
+    "kiln-cart",
+)
+
+_PRICE_RELIEF_KEYWORDS: tuple[str, ...] = (
+    "cap",
+    "discount",
+    "toll-free",
+    "relief",
+    "lower",
+    "fair",
+    "shopkeeper",
+    "consumer",
+    "parity",
+    "grace",
+    "barter",
+    "affordable",
+)
+_PRICE_FLOOR_KEYWORDS: tuple[str, ...] = (
+    "floor",
+    "premium",
+    "markup",
+    "margin",
+    "raise",
+    "protect",
+    "fee",
+    "market-rate",
+    "open market",
+    "enforce",
+    "prompt",
+    "toll",
+)
+
+
 def extract_mentioned_item_ids(text: str) -> list[str]:
-    """Return canonical item IDs referenced in a conflict title/description/label (order-preserving)."""
-    low = text.lower()
+    """Return canonical item IDs referenced in a conflict title/description/label (order-preserving).
+
+    v2.27 BUG-V226-05: Strips Willowbrook landmark/place names (e.g. 'Starlight Library', 'Lantern Inn')
+    and matches short keywords on word boundaries so place names never trigger false item tags.
+    """
+    low_orig = text.lower()
+    stripped = low_orig
+    for place in _PLACE_NAMES_TO_STRIP:
+        stripped = stripped.replace(place, " ")
     matched: list[str] = []
     for spec in ITEM_CATALOG:
         iid = spec.item_id
-        if spec.name.lower() in low or iid.replace("_", " ") in low:
+        if spec.name.lower() in low_orig or iid.replace("_", " ") in low_orig:
             matched.append(iid)
             continue
-        if any(kw in low for kw in _ITEM_SHORT_KEYWORDS.get(iid, ())):
+        if any(re.search(rf"\b{re.escape(kw)}\b", stripped) for kw in _ITEM_SHORT_KEYWORDS.get(iid, ())):
             matched.append(iid)
     return matched
+
+
+def _label_relief_score(label: str) -> int:
+    low = label.lower()
+    score = 0
+    if "toll-free" in low:
+        score += 3
+    elif "toll" in low:
+        score -= 3
+    for kw in _PRICE_RELIEF_KEYWORDS:
+        if kw != "toll-free" and kw in low:
+            score += 2
+    for kw in _PRICE_FLOOR_KEYWORDS:
+        if kw != "toll" and kw in low:
+            score -= 2
+    return score
+
+
+def infer_price_relief_side(conflict: VillageConflict) -> Literal["side_a", "side_b"]:
+    """v2.27 BUG-V226-01: Infer which side favors lower prices / consumer relief from side labels."""
+    sa = _label_relief_score(conflict.side_a_label)
+    sb = _label_relief_score(conflict.side_b_label)
+    if sa > sb:
+        return "side_a"
+    if sb > sa:
+        return "side_b"
+    return "side_b"
 
 
 def classify_conflict_binding_policy(
@@ -1418,7 +1498,8 @@ def execute_conflict_lobbying_or_town_vote(
             elif avg_b - avg_a >= 15 and conflict.tension >= 60:
                 choice, reason = "side_b", f"aligned with friends on {conflict.side_b_label}"
             elif conflict.category == "PRICING" and v.gold < 45 and conflict.tension >= 60:
-                choice, reason = "side_b", f"strained purse ({v.gold}g) favors price relief"
+                choice = infer_price_relief_side(conflict)
+                reason = f"strained purse ({v.gold}g) favors price relief"
             else:
                 choice, reason = "compromise", "wants village harmony and balanced trade"
         tallies[choice] += 1
@@ -1602,6 +1683,9 @@ def apply_daily_reputation_equilibrium(
             v.reputation = max(65, v.reputation - 2)
         if hostile_counts.get(vid, 0) >= 1:
             v.reputation = max(20, v.reputation - min(6, hostile_counts[vid] * 3))
+        elif v.reputation < 35:
+            # v2.27 REAL-V226-02: Gentle floor recovery (+1/day toward 35) when a villager has zero hostile edges
+            v.reputation = min(35, v.reputation + 1)
 
 
 _COALITION_NAMES: tuple[str, ...] = (
@@ -1837,7 +1921,9 @@ def run_village_steward_election(
         winner_id,
         ("ARTISAN_APPRENTICE_GRANT", "Willowbrook Guild Grant", "+1 bonus craft XP on artisan sales"),
     )
-    winner.reputation = clamp_need(winner.reputation + 8)
+    # v2.27 REAL-V226-02: Cap civic award reputation bonus at 85 so repeat winners don't lock out the ballot forever
+    if winner.reputation < 85:
+        winner.reputation = min(85, winner.reputation + 8)
     apply_valence_boost(winner, 24)
     if winner.needs.hunger > 20 and winner.needs.energy > 20 and winner.emotion_valence >= 10:
         winner.mood = "proud"

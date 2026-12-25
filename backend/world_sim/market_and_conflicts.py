@@ -15,6 +15,7 @@ from world_sim.living_world import (
     apply_valence_boost,
     clamp_need,
     friendly_entity_name,
+    get_directed_affinity,
     lookup_directed_affinity,
     lookup_directed_trust,
     reveal_directed_grudge,
@@ -705,11 +706,12 @@ def maybe_npc_market_trade(
                     delta_trust=-3,
                     gossip=f"Felt {seller.name}'s {spec.name} price ({unit_price}g) was too steep",
                 )
+                peace_active = has_active_policy(conflicts, "PEACE_ACCORD_TRUCE", day)
                 for c in conflicts:
                     if c.category in ("PRICING", "RESOURCE") and (
                         buyer.id in c.side_a_ids or buyer.id in c.side_b_ids
                     ):
-                        apply_conflict_tension_delta(c, delta=6, day=day)
+                        apply_conflict_tension_delta(c, delta=6, day=day, peace_truce_active=peace_active)
                 note = f"{buyer.name} balked at {seller.name}'s steep {unit_price}g price for {spec.name}."
                 return note, True
 
@@ -742,6 +744,7 @@ def maybe_npc_market_trade(
             # (dampened to +2 on RESOURCE conflicts when SHARED_RESOURCE_QUOTA is active)
             if seller.inventory.get(item_id, 0) <= 2:
                 quota_active = has_active_policy(conflicts, "SHARED_RESOURCE_QUOTA", day)
+                peace_active = has_active_policy(conflicts, "PEACE_ACCORD_TRUCE", day)
                 for c in conflicts:
                     if c.status not in ("ACTIVE", "ESCALATING"):
                         continue
@@ -755,7 +758,7 @@ def maybe_npc_market_trade(
                         )
                         if relevant:
                             scarce_delta = 2 if (quota_active and c.category == "RESOURCE") else 4
-                            apply_conflict_tension_delta(c, delta=scarce_delta, day=day)
+                            apply_conflict_tension_delta(c, delta=scarce_delta, day=day, peace_truce_active=peace_active)
                             break
             return f"{buyer.name} paid {seller.name} {unit_price}g for {spec.name}.", False
     return None, False
@@ -1180,9 +1183,19 @@ def create_initial_conflicts() -> list[VillageConflict]:
     ]
 
 
-def apply_conflict_tension_delta(conflict: VillageConflict, *, delta: int, day: int, note: str | None = None) -> None:
+def apply_conflict_tension_delta(
+    conflict: VillageConflict,
+    *,
+    delta: int,
+    day: int,
+    note: str | None = None,
+    peace_truce_active: bool = False,
+) -> None:
     """Update conflict tension (0..100) and transition lifecycle state deterministically with v2.16 truce hysteresis."""
     clamped_delta = max(-20, min(20, int(delta)))
+    # v2.27 BUG-V226-05: Active PEACE_ACCORD_TRUCE dampens village-wide tension growth (-1 when delta > 2)
+    if peace_truce_active and clamped_delta > 2:
+        clamped_delta -= 1
     prev_status = conflict.status
     # v2.16 BUG-V215-03: Resolved/compromised conflicts ignore minor drift unless a major flare-up (delta >= 12) hits.
     if prev_status == "RESOLVED" and clamped_delta < 12:
@@ -1589,16 +1602,21 @@ def maybe_evaluate_organic_stance_shift(
             avg_a = sum(_aff(x) for x in c.side_a_ids) / max(1, len(c.side_a_ids))
             avg_b = sum(_aff(x) for x in c.side_b_ids) / max(1, len(c.side_b_ids))
             # Join a side when clearly aligned by friendship (>= 20pt affinity spread) or low-cash pricing squeeze
-            if c.category == "PRICING" and villager.gold < 45 and len(c.side_b_ids) < 3:
-                return apply_stance_shift(
-                    conflicts,
-                    villager.id,
-                    StanceShift(
-                        conflictId=c.conflict_id,
-                        newSide="side_b",
-                        reason=f"Feeling squeezed at {villager.gold}g and backing fairer prices",
-                    ),
-                )
+            if c.category == "PRICING" and villager.gold < 45:
+                from world_sim.civic_dynamics import infer_price_relief_side
+
+                relief_side = infer_price_relief_side(c)
+                relief_roster = c.side_a_ids if relief_side == "side_a" else c.side_b_ids
+                if len(relief_roster) < 3:
+                    return apply_stance_shift(
+                        conflicts,
+                        villager.id,
+                        StanceShift(
+                            conflictId=c.conflict_id,
+                            newSide=relief_side,
+                            reason=f"Feeling squeezed at {villager.gold}g and backing fairer prices",
+                        ),
+                    )
             if avg_a - avg_b >= 20 and avg_a >= 50 and len(c.side_a_ids) < 3:
                 return apply_stance_shift(
                     conflicts,
@@ -1699,8 +1717,20 @@ def run_eatery_wholesale_orders(
             storm_bonus = 15 if (is_storm and VILLAGER_SIGNATURE_ITEM.get(sid, "") in _STORM_RUSH_ITEMS) else 0
             return base_score + storm_bonus - min(100, rec.get(sid, 0) * 25)
 
-        eligible.sort(
-            key=lambda s: (
+        # v2.27 REAL-V226-01: Enforce max 1 wholesale order per (buyer, supplier) per day AND a hard
+        # 2-day skip when other eligible suppliers exist so one friend (e.g. Priya) cannot hoard >50% of wholesale.
+        ordered_today = {
+            tx.seller_id
+            for tx in market.trade_ledger
+            if tx.kind == "WHOLESALE" and tx.buyer_id == buyer.id and tx.day == day
+        }
+        ordered_recent_2d = {
+            tx.seller_id
+            for tx in market.trade_ledger
+            if tx.kind == "WHOLESALE" and tx.buyer_id == buyer.id and (day - 2) <= tx.day < day
+        }
+        def _supplier_sort_key(s: VillagerState) -> tuple[int, int, int, int, int, str]:
+            return (
                 -_sup_rel_score(s.id),
                 -s.inventory.get(VILLAGER_SIGNATURE_ITEM.get(s.id, ""), 0),
                 market.prices[VILLAGER_SIGNATURE_ITEM[s.id]].current_price
@@ -1710,12 +1740,23 @@ def run_eatery_wholesale_orders(
                 -s.craft_xp,
                 s.id,
             )
+
+        fresh_eligible = sorted(
+            (s for s in eligible if s.id not in ordered_today and s.id not in ordered_recent_2d),
+            key=_supplier_sort_key,
         )
+        recent_eligible = sorted(
+            (s for s in eligible if s.id not in ordered_today and s.id in ordered_recent_2d),
+            key=_supplier_sort_key,
+        )
+        candidate_queue = [*fresh_eligible, *recent_eligible]
 
         orders_placed = 0
-        for sup in eligible:
+        for sup in candidate_queue:
             if buyer.gold < 110 or orders_placed >= 2:
                 break
+            if sup.id in ordered_today:
+                continue
             sig = VILLAGER_SIGNATURE_ITEM[sup.id]
             spec = ITEM_BY_ID[sig]
             price_entry = market.prices.get(sig)
@@ -1757,6 +1798,7 @@ def run_eatery_wholesale_orders(
             buyer.reputation = clamp_need(buyer.reputation + 1)
             sup.reputation = clamp_need(sup.reputation + 1)
             award_craft_xp(sup, 2 if steward_policy_code == "ARTISAN_APPRENTICE_GRANT" else 1)
+            ordered_today.add(sup.id)
             orders_placed += 1
             notes.append(f"{buyer.name} ordered {spec.name} from {sup.name} ({unit_price}g).")
     return notes
@@ -1868,17 +1910,36 @@ def maybe_spawn_reconciliation_quest_and_thaw(
 
     thawed = 0
     if has_active_festival:
+        # v2.27 REAL-V226-03: Directed festival thaw — soften each hostile direction (<= -35) independently
+        # so asymmetric grudges (e.g. tariq->bram -80 while avg=-34) still thaw during festivals.
         for edge in relationships:
-            if edge.affinity <= -35 and frozenset((edge.source_id, edge.target_id)) not in active_opposing:
-                adjust_relationship(
+            if frozenset((edge.source_id, edge.target_id)) in active_opposing:
+                continue
+            fwd_hostile = get_directed_affinity(edge, edge.source_id, edge.target_id) <= -35
+            rev_hostile = get_directed_affinity(edge, edge.target_id, edge.source_id) <= -35
+            if not fwd_hostile and not rev_hostile:
+                continue
+            if fwd_hostile:
+                adjust_directed_relationship(
                     relationships,
                     edge.source_id,
                     edge.target_id,
                     delta_affinity=8,
                     delta_trust=2,
                     gossip="Shared festival fellowship softened old grudges",
+                    count_interaction=False,
                 )
-                thawed += 1
+            if rev_hostile:
+                adjust_directed_relationship(
+                    relationships,
+                    edge.target_id,
+                    edge.source_id,
+                    delta_affinity=8,
+                    delta_trust=2,
+                    gossip="Shared festival fellowship softened old grudges",
+                    count_interaction=False,
+                )
+            thawed += 1
 
     # v2.26 REAL-V225-04: Rotate stale OPEN Broker Peace quests (>= 8 days old or pair no longer hostile)
     hostile_pairs: set[frozenset[str]] = {
@@ -1943,6 +2004,7 @@ def maybe_award_seasonal_craft_champion(
     day: int,
     game_minute: int,
     winner_out: dict[str, str] | None = None,
+    recent_winners: list[str] | None = None,
 ) -> str | None:
     """v2.8/v2.13: On Day 5 & Day 10 of every 10-day season, celebrate Willowbrook's Artisan of the Season."""
     season_day = ((day - 1) % 10) + 1
@@ -1959,28 +2021,42 @@ def maybe_award_seasonal_craft_champion(
         if tx.seller_id in villagers and tx.kind != "MEAL":
             craft_sales_by_seller[tx.seller_id] = craft_sales_by_seller.get(tx.seller_id, 0) + 1
 
-    prev_champ_posts = sorted(
-        (p for p in bulletin_board if p.post_id.startswith("post-champion-d") and p.day < day),
-        key=lambda p: p.day,
-        reverse=True,
-    )
+    # v2.27 BUG-V226-02: Compute consecutive streak from persisted `recent_winners` (bulletin_board[-20:]
+    # scrolls off every ~3 days, which previously wiped streak penalties to 0!). Fall back to bulletin scan if omitted.
+    streak_by_id: dict[str, int] = {}
     streak_by_name: dict[str, int] = {}
-    if prev_champ_posts:
-        prefix = "Artisan of the Season: "
-        prev_name = ""
-        for idx, p in enumerate(prev_champ_posts):
-            if prefix not in p.title:
-                break
-            nm = p.title.split(prefix, 1)[1].rstrip("!").strip()
-            if idx == 0:
-                prev_name = nm
-                streak_by_name[nm] = 1
-            elif nm == prev_name:
-                streak_by_name[nm] = streak_by_name.get(nm, 0) + 1
+    if recent_winners:
+        last_id = recent_winners[-1]
+        streak = 0
+        for wid in reversed(recent_winners):
+            if wid == last_id:
+                streak += 1
             else:
                 break
+        if streak > 0:
+            streak_by_id[last_id] = streak
+    else:
+        prev_champ_posts = sorted(
+            (p for p in bulletin_board if p.post_id.startswith("post-champion-d") and p.day < day),
+            key=lambda p: p.day,
+            reverse=True,
+        )
+        if prev_champ_posts:
+            prefix = "Artisan of the Season: "
+            prev_name = ""
+            for idx, p in enumerate(prev_champ_posts):
+                if prefix not in p.title:
+                    break
+                nm = p.title.split(prefix, 1)[1].rstrip("!").strip()
+                if idx == 0:
+                    prev_name = nm
+                    streak_by_name[nm] = 1
+                elif nm == prev_name:
+                    streak_by_name[nm] = streak_by_name.get(nm, 0) + 1
+                else:
+                    break
 
-    # v2.25 BUG-V224-05: Score per-season craft XP (when tracked) instead of lifetime cumulative XP,
+    # v2.25/v2.27: Score per-season craft XP (when tracked) instead of lifetime cumulative XP,
     # and apply stacking repeat-winner penalty (-40 * consecutive streak) so one artisan can't sweep forever.
     use_season_xp = any(v.season_craft_xp > 0 for v in villagers.values())
     winner = max(
@@ -1990,11 +2066,13 @@ def maybe_award_seasonal_craft_champion(
             + (v.season_craft_xp if use_season_xp else v.craft_xp) * 3
             + v.reputation
             + v.gold // 10
-            - (40 * streak_by_name.get(v.name, 0)),
+            - (40 * streak_by_id.get(v.id, streak_by_name.get(v.name, 0))),
             v.id,
         ),
     )
-    winner.reputation = clamp_need(winner.reputation + 15)
+    # v2.27 REAL-V226-02: Cap civic award reputation bonus at 85
+    if winner.reputation < 85:
+        winner.reputation = min(85, winner.reputation + 15)
     if winner_out is not None:
         winner_out["id"] = winner.id
         winner_out["name"] = winner.name
@@ -2594,8 +2672,10 @@ def run_seasonal_harvest_fair(
     day: int,
     game_minute: int,
     market: MarketState | None = None,
+    recent_culinary: list[str] | None = None,
+    recent_artisan: list[str] | None = None,
 ) -> HarvestFairResult:
-    """v2.12 FEAT-V212-1 / v2.25: Crown Day 7 Harvest Fair Culinary & Artisan Champions with seasonal XP & repeat penalty."""
+    """v2.12/v2.25/v2.27: Crown Day 7 Harvest Fair Culinary & Artisan Champions with persisted repeat penalties."""
     use_season_xp = any(v.season_craft_xp > 0 for v in villagers.values())
     prev_fair_posts = sorted(
         (p for p in bulletin_board if p.post_id.startswith("post-harvest-fair-d") and p.day < day),
@@ -2604,15 +2684,32 @@ def run_seasonal_harvest_fair(
     )
     prev_fair_title = prev_fair_posts[0].title if prev_fair_posts else ""
 
-    def _score(v: VillagerState) -> tuple[int, int, str]:
+    def _trailing_streak(history: list[str] | None, vid: str) -> int:
+        if not history or history[-1] != vid:
+            return 0
+        cnt = 0
+        for h in reversed(history):
+            if h == vid:
+                cnt += 1
+            else:
+                break
+        return cnt
+
+    def _score(v: VillagerState, history: list[str] | None) -> tuple[int, int, str]:
         xp_val = v.season_craft_xp if use_season_xp else v.craft_xp
-        repeat_pen = 30 if (prev_fair_title and v.name in prev_fair_title) else 0
+        streak = _trailing_streak(history, v.id)
+        if streak > 0:
+            repeat_pen = 30 * streak
+        elif not history and prev_fair_title and v.name in prev_fair_title:
+            repeat_pen = 30
+        else:
+            repeat_pen = 0
         return (xp_val * 2 + v.reputation + sum(v.inventory.values()) * 3 - repeat_pen, v.gold, v.id)
 
     culinary_pool = [v for v in villagers.values() if v.id in _CULINARY_ROSTER] or list(villagers.values())
     artisan_pool = [v for v in villagers.values() if v.id in _ARTISAN_ROSTER] or list(villagers.values())
-    cul_champ = max(culinary_pool, key=_score)
-    art_champ = max(artisan_pool, key=_score)
+    cul_champ = max(culinary_pool, key=lambda v: _score(v, recent_culinary))
+    art_champ = max(artisan_pool, key=lambda v: _score(v, recent_artisan))
 
     prize_each = 0
     if market is not None:
@@ -2621,7 +2718,9 @@ def run_seasonal_harvest_fair(
         elif market.treasury_gold >= 8:
             prize_each = 4
     for champ in (cul_champ, art_champ):
-        champ.reputation = clamp_need(champ.reputation + 6)
+        # v2.27 REAL-V226-02: Cap civic award reputation bonus at 85
+        if champ.reputation < 85:
+            champ.reputation = min(85, champ.reputation + 6)
         apply_valence_boost(champ, 18)
         if champ.needs.hunger > 20 and champ.needs.energy > 20 and champ.emotion_valence >= 10:
             champ.mood = "proud"
@@ -2773,7 +2872,9 @@ def maybe_issue_or_repay_community_loan(
         if age_days >= 3 and loan.interest_gold == 0:
             loan.interest_gold = 3
         repay_total = loan.amount_gold + loan.interest_gold
-        if borrower and lender and borrower.gold >= max(85, repay_total) and borrower.gold >= repay_total:
+        # v2.27 BUG-V226-03: Lower repayment threshold from 85g -> max(50, repay_total + 25) so recovered
+        # borrowers actually repay instead of sitting on 60-80g and defaulting on Day 10.
+        if borrower and lender and borrower.gold >= max(50, repay_total + 25) and borrower.gold >= repay_total:
             borrower.gold -= repay_total
             lender.gold += repay_total
             loan.status = "REPAID"
@@ -2870,6 +2971,16 @@ def maybe_issue_or_repay_community_loan(
         key=lambda x: -x.gold,
     )
     for lender in lenders:
+        # v2.27 BUG-V226-03: 15-day lender cooldown after a borrower defaults (no same-day re-lending!)
+        recently_defaulted = any(
+            ln.status == "DEFAULTED"
+            and ln.lender_id == lender.id
+            and ln.borrower_id == borrower.id
+            and (day - (ln.repaid_day or ln.issued_day)) < 15
+            for ln in loans
+        )
+        if recently_defaulted:
+            continue
         aff = lookup_directed_affinity(relationships, lender.id, borrower.id)
         trust = lookup_directed_trust(relationships, lender.id, borrower.id)
         if aff >= 20 and trust >= 40:
@@ -3009,7 +3120,12 @@ def apply_daily_fiscal_policy_and_sinks(
     stipend_recipients: list[str] = []
     for vid in sorted(villagers.keys()):
         v = villagers[vid]
-        if v.gold >= 220:
+        # v2.27 REAL-V226-01: Steeper progressive wealth levy brackets so runaway monopolies contribute fairly
+        if v.gold >= 600:
+            tax = 10
+        elif v.gold >= 350:
+            tax = 6
+        elif v.gold >= 220:
             tax = 4
         elif v.gold >= 130:
             tax = 2
@@ -3065,23 +3181,36 @@ def apply_daily_fiscal_policy_and_sinks(
         else:
             target_sink = 35
         target_sink = min(target_sink, max(0, m1 - GOLD_SUPPLY_SOFT_FLOOR))
-        # v2.23/v2.26 REAL-V225-03: Preserve an 18g civic award reserve in the Treasury while M1 <= 1,400g so
-        # Harvest Fair (16g), Steward stipends (12g), and Artisan of the Season (10g) prizes don't starve.
-        available_treasury = market.treasury_gold if m1 > 1400 else max(0, market.treasury_gold - 18)
+        # v2.27 BUG-V226-04: ALWAYS preserve an 18g civic award reserve in the Treasury (even when M1 > 1,400g)
+        # so Harvest Fair (16g), Steward stipends (12g), and Artisan (10g) prizes don't starve; spill excess onto
+        # wealthy villagers (>= 250g first, then >= 180g) when M1 > 1,400g.
+        available_treasury = max(0, market.treasury_gold - 18)
         from_treasury = min(available_treasury, target_sink)
         market.treasury_gold -= from_treasury
         external_sink += from_treasury
         shortfall = target_sink - from_treasury
         if shortfall > 0 and m1 > 1400:
-            wealthy = sorted((v for v in villagers.values() if v.gold >= 180), key=lambda x: (-x.gold, x.id))
-            for wv in wealthy:
+            ultra_wealthy = sorted((v for v in villagers.values() if v.gold >= 250), key=lambda x: (-x.gold, x.id))
+            for wv in ultra_wealthy:
                 if shortfall <= 0:
                     break
-                take = min(6, shortfall, wv.gold - 150)
+                take = min(12, shortfall, wv.gold - 200)
                 if take > 0:
                     wv.gold -= take
                     external_sink += take
                     shortfall -= take
+            if shortfall > 0:
+                wealthy = sorted(
+                    (v for v in villagers.values() if 180 <= v.gold < 250), key=lambda x: (-x.gold, x.id)
+                )
+                for wv in wealthy:
+                    if shortfall <= 0:
+                        break
+                    take = min(6, shortfall, wv.gold - 150)
+                    if take > 0:
+                        wv.gold -= take
+                        external_sink += take
+                        shortfall -= take
         market.total_external_sinks_gold += external_sink
 
     new_m1 = compute_total_money_supply(villagers, player_gold, market)

@@ -452,7 +452,7 @@ def test_bug_v225_01_02_03_04_05_and_real_fixes() -> None:
     v.activity = ActivityType.SOCIALIZING
     for i in range(6):
         tick_villager_needs(v, 1, tick_index=i)
-    assert v.needs.inspiration == 13  # +1 on even ticks (0,2,4)
+    assert v.needs.inspiration == 12  # +1 on ticks 0, 3 (v2.27 softened pacing)
 
     v.needs.inspiration = 20
     v.needs.social = 90

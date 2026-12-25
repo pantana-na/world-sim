@@ -341,6 +341,11 @@ class SqliteAuditStore:
             ).fetchone()
             return int(row["max_seq"]) if row else 0
 
+    def reserve_resume_seq(self, run_id: str, buffer: int = 64) -> int:
+        """v2.27 BUG-V226-06: Advance resume sequence seed by a small buffer to avoid handoff collisions."""
+        base = self.get_last_seq(run_id)
+        return base + max(0, int(buffer)) if base > 0 else 0
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -425,6 +430,37 @@ class FirestoreAuditStore:
         except Exception as exc:
             logger.debug("Audit get_last_seq run doc read skipped for %s: %s", run_id, exc)
         return best
+
+    def reserve_resume_seq(self, run_id: str, buffer: int = 64) -> int:
+        """v2.27 BUG-V226-06: Atomically reserve a sequence offset on resume so overlapping Cloud Run containers
+        during deploy handoff never emit duplicate seq numbers while the old instance flushes shutdown events."""
+        from google.cloud import firestore
+
+        buf = max(0, int(buffer))
+        doc_ref = self._run_doc(run_id)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> int:
+            snap = doc_ref.get(transaction=transaction, timeout=AUDIT_FIRESTORE_TIMEOUT_SEC)
+            cur = 0
+            if snap.exists:
+                data = snap.to_dict() or {}
+                cur = max(int(data.get("lastSeq") or 0), int(data.get("eventCount") or 0))
+            if cur <= 0:
+                return 0
+            reserved = cur + buf
+            transaction.set(doc_ref, {"lastSeq": reserved}, merge=True)
+            return reserved
+
+        try:
+            txn = self._client.transaction()
+            reserved = int(_txn(txn))
+            if reserved > 0:
+                return reserved
+        except Exception as exc:
+            logger.debug("Audit reserve_resume_seq txn skipped for %s: %s", run_id, exc)
+        base = self.get_last_seq(run_id)
+        return base + buf if base > 0 else 0
 
     def write_events_batch(self, events: list[AuditEventRecord]) -> None:
         from google.cloud import firestore
@@ -1008,14 +1044,16 @@ class DetailedAuditLogger:
         if not self.enabled:
             return
         if resumed and self._store is not None:
+            reserver = getattr(self._store, "reserve_resume_seq", None)
             getter = getattr(self._store, "get_last_seq", None)
-            if callable(getter):
+            if callable(reserver) or callable(getter):
                 with self._seq_lock:
                     if snap.run_id not in self._seq_by_run:
                         try:
-                            self._seq_by_run[snap.run_id] = max(0, int(getter(snap.run_id)))
+                            seed = reserver(snap.run_id) if callable(reserver) else getter(snap.run_id)  # type: ignore[misc]
+                            self._seq_by_run[snap.run_id] = max(0, int(seed))
                         except Exception as exc:
-                            self._warn_throttled("Audit resume get_last_seq failed safely: %s", exc)
+                            self._warn_throttled("Audit resume seq reservation failed safely: %s", exc)
         self.update_clock(
             run_id=snap.run_id,
             world_id=snap.world_id,

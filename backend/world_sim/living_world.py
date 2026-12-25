@@ -849,19 +849,19 @@ def tick_villager_needs(villager: VillagerState, minutes_delta: int, *, tick_ind
         n.energy = clamp_need(n.energy + step * e_rate)
     elif villager.activity == ActivityType.SOCIALIZING:
         n.social = clamp_need(n.social + max(1, step * 2))
-        insp_gain = (1 if tick_index % 2 == 0 else 0) if step == 1 else max(1, step // 2)
+        insp_gain = (1 if tick_index % 3 == 0 else 0) if step == 1 else max(1, step // 3)
         n.inspiration = clamp_need(n.inspiration + insp_gain)
         n.energy = clamp_need(n.energy - max(1, step // 3))
         n.hunger = clamp_need(n.hunger - (step // 4))
     elif villager.activity == ActivityType.REFLECTING:
-        n.inspiration = clamp_need(n.inspiration + step * 2)
+        n.inspiration = clamp_need(n.inspiration + max(1, step))
         n.energy = clamp_need(n.energy + max(1, step // 2))
         n.hunger = clamp_need(n.hunger - (step // 4))
     elif villager.activity == ActivityType.WORKING:
         n.energy = clamp_need(n.energy - max(1, (step + 1) // 2))
         n.hunger = clamp_need(n.hunger - max(1, step // 3))
         soc_drain = (1 if tick_index % 2 == 0 else 0) if step == 1 else max(1, (step + 1) // 2)
-        insp_drain = (1 if tick_index % 3 == 0 else 0) if step == 1 else max(1, (step + 1) // 3)
+        insp_drain = (1 if tick_index % 2 == 0 else 0) if step == 1 else max(1, (step + 1) // 2)
         n.social = clamp_need(n.social - soc_drain)
         n.inspiration = clamp_need(n.inspiration - insp_drain)
     else:

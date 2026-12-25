@@ -72,7 +72,7 @@ class GroupConversationEvaluation:
 
 MIN_OUTPUT_TOKENS = 256
 MAX_OUTPUT_TOKENS = 4096
-DEFAULT_OUTPUT_TOKENS = 1024
+DEFAULT_OUTPUT_TOKENS = 1536
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 _VALID_ZONE_LIST = ", ".join(z.value for z in ZoneId)
 _VALID_ACTIVITY_LIST = ", ".join(a.value for a in ActivityType if a != ActivityType.WALKING)
@@ -1347,7 +1347,8 @@ class VillageCognitiveClient:
             "if 'Wary Friend' (high affinity, low trust), stay chatty yet skeptical of promises, rumors, or lending coin. "
             "Stay consistent with the live weather (never contradict it), but do NOT mention rain, breeze, gale, storm, sunshine, "
             "fog, or weather at all unless a thunderstorm is actively disrupting you or the other person just brought it up—open "
-            "directly with the concrete topic (craft, coin, debt, price, rumor, conflict, or errand). Keep each line fresh and avoid repeating recent phrases."
+            "directly with the concrete topic (craft, coin, debt, price, rumor, conflict, or errand). Keep each line fresh and avoid repeating recent phrases. "
+            "Vary your opening line naturally—never open with stock clichés like 'Must be nice sitting on...', 'I earned every coin at...', 'I'm not here for your...', or 'If you're here to lecture...'."
         )
         group_line = (
             f"Group gathering participants: {', '.join(group_names)} (addressing {listener.name}).\n"

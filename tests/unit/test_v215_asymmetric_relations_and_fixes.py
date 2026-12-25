@@ -147,6 +147,7 @@ def test_unilateral_embargo_trade_meal_and_bulletin_authorship() -> None:
 
 def test_asymmetric_overdue_loan_and_autonomous_vote_resentment_and_prompt() -> None:
     vs = {v.id: v for v in create_initial_villagers()}
+    vs["owen-librarian"].gold = 40  # Below v2.27 auto-repay threshold max(50, repay + 25)
     rels: list[RelationshipEdge] = []
     adjust_relationship(rels, "mei-herbalist", "owen-librarian", delta_affinity=15, delta_trust=20)
     base_aff = lookup_directed_affinity(rels, "mei-herbalist", "owen-librarian")

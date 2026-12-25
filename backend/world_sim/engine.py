@@ -306,6 +306,9 @@ class VillageSimulation:
             self.artisan_champion_id: str | None = loaded.artisan_champion_id
             self.artisan_champion_name: str | None = loaded.artisan_champion_name
             self.artisan_champion_day: int | None = loaded.artisan_champion_day
+            self.artisan_champion_history: list[str] = list(loaded.artisan_champion_history[-6:])
+            self.fair_culinary_history: list[str] = list(loaded.fair_culinary_history[-6:])
+            self.fair_artisan_history: list[str] = list(loaded.fair_artisan_history[-6:])
             self._day_dialogue_count = max(0, int(getattr(loaded, "day_dialogue_count", 0) or 0))
             self._last_autonomous_vote_day = getattr(loaded, "last_autonomous_vote_day", None)
             for k, v_cnt in (loaded.day_weather_counts or {}).items():
@@ -364,6 +367,9 @@ class VillageSimulation:
             self.artisan_champion_id = None
             self.artisan_champion_name = None
             self.artisan_champion_day = None
+            self.artisan_champion_history = []
+            self.fair_culinary_history = []
+            self.fair_artisan_history = []
             align_relationships_with_conflicts(self.relationships, self.conflicts)
             self._save_snapshot_sync(self.get_snapshot(for_save=True), observe=False)
         try:
@@ -664,7 +670,8 @@ class VillageSimulation:
         if conflict_id and tension_delta != 0:
             target = next((c for c in self.conflicts if c.conflict_id == conflict_id), None)
             if target is not None:
-                apply_conflict_tension_delta(target, delta=tension_delta, day=cur_day)
+                peace_active = has_active_policy(self.conflicts, "PEACE_ACCORD_TRUCE", cur_day)
+                apply_conflict_tension_delta(target, delta=tension_delta, day=cur_day, peace_truce_active=peace_active)
         if proposed_conflict is not None:
             resolved_other = self._resolve_entity_id_locked(proposed_conflict.other_villager_id)
             if resolved_other in self.villagers and resolved_other != proposed_conflict.other_villager_id:
@@ -883,6 +890,9 @@ class VillageSimulation:
             artisanChampionId=self.artisan_champion_id,
             artisanChampionName=self.artisan_champion_name,
             artisanChampionDay=self.artisan_champion_day,
+            artisanChampionHistory=list(self.artisan_champion_history[-6:]),
+            fairCulinaryHistory=list(self.fair_culinary_history[-6:]),
+            fairArtisanHistory=list(self.fair_artisan_history[-6:]),
             dayWeatherCounts={k.value: v for k, v in self._day_weather_counts.items()},
             dayDialogueCount=self._day_dialogue_count,
             lastAutonomousVoteDay=self._last_autonomous_vote_day,
@@ -1144,6 +1154,9 @@ class VillageSimulation:
         self.artisan_champion_id = None
         self.artisan_champion_name = None
         self.artisan_champion_day = None
+        self.artisan_champion_history = []
+        self.fair_culinary_history = []
+        self.fair_artisan_history = []
         self._day_weather_counts = {self.weather.condition: 1}
         self._villager_events_by_day = {}
         self._emergent_conflicts_by_day = {}
@@ -1263,6 +1276,9 @@ class VillageSimulation:
                 self.artisan_champion_id = None
                 self.artisan_champion_name = None
                 self.artisan_champion_day = None
+                self.artisan_champion_history = []
+                self.fair_culinary_history = []
+                self.fair_artisan_history = []
                 align_relationships_with_conflicts(self.relationships, self.conflicts)
                 sync_conflict_crisis_and_consequences(
                     conflicts=self.conflicts,
@@ -1891,7 +1907,11 @@ class VillageSimulation:
                         day=self.day,
                         game_minute=self.game_minute,
                         market=self.market,
+                        recent_culinary=self.fair_culinary_history,
+                        recent_artisan=self.fair_artisan_history,
                     )
+                    self.fair_culinary_history = [*self.fair_culinary_history, self.harvest_fair.culinary_champion_id][-6:]
+                    self.fair_artisan_history = [*self.fair_artisan_history, self.harvest_fair.artisan_champion_id][-6:]
                 if season_day in (5, 10) and self.game_minute >= 1080:
                     artisan_winner: dict[str, str] = {}
                     awarded_msg = maybe_award_seasonal_craft_champion(
@@ -1901,11 +1921,13 @@ class VillageSimulation:
                         day=self.day,
                         game_minute=self.game_minute,
                         winner_out=artisan_winner,
+                        recent_winners=self.artisan_champion_history,
                     )
                     if awarded_msg and artisan_winner.get("id"):
                         self.artisan_champion_id = artisan_winner["id"]
                         self.artisan_champion_name = artisan_winner.get("name")
                         self.artisan_champion_day = self.day
+                        self.artisan_champion_history = [*self.artisan_champion_history, artisan_winner["id"]][-6:]
 
             # v2.4: Overnight sleep guard — block initiating NPC small talk during quiet night hours (23:15-05:30)!
             is_quiet_night = self.game_minute >= 1395 or self.game_minute < 330
@@ -2371,10 +2393,11 @@ class VillageSimulation:
                                     weather_condition=self.weather.condition.value,
                                     villager_median_gold=med_g,
                                 )
+                            peace_active = has_active_policy(self.conflicts, "PEACE_ACCORD_TRUCE", cur_day)
                             for c in self.conflicts:
                                 if c.status in ("ACTIVE", "ESCALATING") and c.category in ("PRICING", "RESOURCE"):
                                     if v1_cur.id in c.side_a_ids or v1_cur.id in c.side_b_ids or v2_cur.id in c.side_a_ids or v2_cur.id in c.side_b_ids:
-                                        apply_conflict_tension_delta(c, delta=3, day=cur_day)
+                                        apply_conflict_tension_delta(c, delta=3, day=cur_day, peace_truce_active=peace_active)
                                         break
                         if trade_msg is not None:
                             trade_note = trade_msg

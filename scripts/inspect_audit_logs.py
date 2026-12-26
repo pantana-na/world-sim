@@ -433,9 +433,11 @@ def _cmd_summary(reader: _AuditReader, args: argparse.Namespace) -> None:
         player_gold = int((latest_state.get("playerAvatar") or {}).get("gold") or 0)
         treasury_gold = int(mkt.get("treasuryGold") or 0)
         exports_gold = int(mkt.get("totalExternalExportsGold") or 0)
+        imports_gold = int(mkt.get("totalExternalImportsGold") or 0)
         sinks_gold = int(mkt.get("totalExternalSinksGold") or 0)
+        tax_gold = int(mkt.get("totalTaxCollectedGold") or 0)
         m1_actual = sum(wallets) + player_gold + treasury_gold
-        # Derive initial world gold from snapshot_run_started when present so 1,025g legacy runs and 1,045g+ runs both reconcile cleanly.
+        # Derive initial world gold from snapshot_run_started when present so 1,025g legacy runs, 1,045g runs, and v2.29 import runs all reconcile cleanly.
         start_state = next(
             ((e.get("payload") or {}).get("state") for e in snaps if e.get("eventType") == "snapshot_run_started"),
             None,
@@ -446,11 +448,13 @@ def _cmd_summary(reader: _AuditReader, args: argparse.Namespace) -> None:
             s_mkt = start_state.get("market") or {}
             s_treas = int(s_mkt.get("treasuryGold") or 0)
             s_exp = int(s_mkt.get("totalExternalExportsGold") or 0)
+            s_imp = int(s_mkt.get("totalExternalImportsGold") or 0)
             s_sink = int(s_mkt.get("totalExternalSinksGold") or 0)
-            initial_world_gold = s_vill + s_player + s_treas - s_exp + s_sink
+            initial_world_gold = s_vill + s_player + s_treas - s_exp + s_imp + s_sink
         else:
             initial_world_gold = 1045
-        m1_expected = initial_world_gold + exports_gold - sinks_gold
+        m1_expected = initial_world_gold + exports_gold - imports_gold - sinks_gold
+        mastery_tiers = Counter(str(v.get("craftMasteryTier", "APPRENTICE")) for v in villagers)
         report["latestSnapshot"] = {
             "day": latest_state.get("day"),
             "gameMinute": latest_state.get("gameMinute"),
@@ -459,10 +463,13 @@ def _cmd_summary(reader: _AuditReader, args: argparse.Namespace) -> None:
             "inflationIndex": mkt.get("inflationIndex"),
             "treasuryGold": treasury_gold,
             "totalExternalExportsGold": exports_gold,
+            "totalExternalImportsGold": imports_gold,
             "totalExternalSinksGold": sinks_gold,
+            "totalTaxCollectedGold": tax_gold,
             "moneySupplyGold": m1_actual,
             "ledgerExpected": m1_expected,
             "ledgerDiff": m1_actual - m1_expected,
+            "masteryTiers": dict(mastery_tiers),
             "wallets": {
                 "min": wallets[0] if wallets else 0,
                 "median": median(wallets) if wallets else 0,

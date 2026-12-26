@@ -339,10 +339,15 @@ def test_bug_v224_04_alliance_dissolves_when_members_turn_hostile() -> None:
 def test_bug_v224_05_durable_consumption_loan_default_and_seasonal_xp() -> None:
     vs = {v.id: v for v in create_initial_villagers()}
     nora = vs["nora-innkeeper"]
-    nora.inventory = {"oak_planks": 2, "glazed_lanterns": 2, "linen_cloaks": 2}
-    msgs = [consume_villager_daily_items(nora) for _ in range(3)]
-    assert all(m is not None for m in msgs)
-    assert nora.inventory == {"oak_planks": 1, "glazed_lanterns": 1, "linen_cloaks": 1}
+    # v2.29: Durable goods are consumed for real shopCondition repair & clothingWear replacement (not arbitrary discard)
+    nora.shop_condition = 30
+    nora.clothing_wear = 25
+    nora.inventory = {"oak_planks": 2, "linen_cloaks": 2}
+    msg_rep = consume_villager_daily_items(nora)
+    msg_wear = consume_villager_daily_items(nora)
+    assert msg_rep is not None and "repaired" in msg_rep and nora.shop_condition == 100
+    assert msg_wear is not None and "Cloak" in msg_wear and nora.clothing_wear == 100
+    assert nora.inventory == {"oak_planks": 1, "linen_cloaks": 1}
 
     # Chronically overdue loan (>= 10 days) defaults cleanly with exact gold conservation & 15g reserve
     darius = vs["darius-carpenter"]

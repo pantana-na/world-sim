@@ -16,6 +16,7 @@ describe('sceneLayout deterministic unit tests', () => {
     expect(new Set(icons).size).toBe(roles.length);
     expect(getActivityIcon('SLEEPING', 'Baker')).toBe('💤');
     expect(getActivityIcon('SOCIALIZING', 'Farmer')).toBe('💬');
+    expect(getActivityIcon('SHOPPING', 'Librarian')).toBe('🛒');
   });
 
   it('truncates speech bubbles cleanly on word boundaries (BUG-05)', () => {

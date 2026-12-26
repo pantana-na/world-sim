@@ -106,7 +106,7 @@ def test_v218_exhaustion_blocks_chat_and_stipend_recipients_recorded() -> None:
     vs = {v.id: v for v in create_initial_villagers()}
     seed_villager_economy_and_wants(vs)
     mkt = create_initial_market(vs)
-    mkt.treasury_gold = 15
+    mkt.treasury_gold = 22
     vs["owen-librarian"].gold = 20
     res = apply_daily_fiscal_policy_and_sinks(
         market=mkt, villagers=vs, day=6, steward_policy_code="FAIR_TRADE_REBATE", player_gold=100

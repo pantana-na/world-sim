@@ -39,6 +39,7 @@ from world_sim.civic_dynamics import (
 )
 from world_sim.config_loader import load_reset_default_speed
 from world_sim.living_world import (
+    CRAFT_INPUT_RECIPES,
     ITEM_BY_ID,
     ITEM_CATALOG,
     WEATHER_DESCRIPTIONS,
@@ -75,12 +76,17 @@ from world_sim.living_world import (
     upsert_villager_belief,
 )
 from world_sim.market_and_conflicts import (
+    BASE_ITEM_PRICES,
     apply_conflict_tension_delta,
+    apply_daily_craft_xp_decay,
     apply_daily_fiscal_policy_and_sinks,
     apply_daily_upkeep_and_shocks,
     apply_goal_update,
     apply_stance_shift,
     archive_stale_emergent_conflicts,
+    award_craft_xp,
+    collect_sales_tax,
+    compute_item_demand_urgency,
     compute_opposing_faction_friction,
     consume_villager_daily_items,
     contribute_to_project,
@@ -88,24 +94,29 @@ from world_sim.market_and_conflicts import (
     create_initial_conflicts,
     create_initial_market,
     create_initial_projects,
+    current_sales_tax_rate,
     decay_market_demand,
     evaluate_villager_wants,
     execute_coin_trade,
+    execute_shopping_errand,
     maybe_award_seasonal_craft_champion,
     maybe_celebrate_villager_birthday,
     maybe_evaluate_organic_stance_shift,
     maybe_issue_or_repay_community_loan,
     maybe_npc_market_trade,
     maybe_post_villager_town_notice,
+    maybe_schedule_shopping_errand,
     maybe_spawn_emergent_world_conflict,
     maybe_spawn_followup_guild_project,
     maybe_spawn_reconciliation_quest_and_thaw,
     maybe_spawn_traveling_caravan,
     maybe_villager_contribute_to_project,
+    prune_wholesale_history,
     recompute_market_prices,
     run_eatery_wholesale_orders,
     run_seasonal_harvest_fair,
     seed_villager_economy_and_wants,
+    settle_trade_credits,
     settle_villager_meal,
     summarize_conflicts_for_villager,
     summarize_market_for_prompt,
@@ -139,6 +150,7 @@ from world_sim.models import (
     ScheduleMutation,
     StewardTerm,
     TileCoord,
+    TradeCredit,
     VillageConflict,
     VillageQuest,
     VillagerState,
@@ -245,6 +257,7 @@ class VillageSimulation:
         self._saved_seq: int = 0
         self._shutting_down: bool = False
         self._resetting: bool = False
+        self._pending_econ_memories: list[tuple[str, str, int, str]] = []
         self._season_refresh_keep_active: bool = False
         self.vmap = build_village_map()
 
@@ -309,6 +322,8 @@ class VillageSimulation:
                 loaded.steward.endorsed_candidate_id if loaded.steward else None
             )
             self.community_loans: list[CommunityLoan] = list(loaded.community_loans) if loaded.community_loans else []
+            self.trade_credits: list[TradeCredit] = list(loaded.trade_credits) if loaded.trade_credits else []
+            self.wholesale_history: dict[str, int] = dict(loaded.wholesale_history) if loaded.wholesale_history else {}
             self.harvest_fair: HarvestFairResult | None = loaded.harvest_fair
             self.artisan_champion_id: str | None = loaded.artisan_champion_id
             self.artisan_champion_name: str | None = loaded.artisan_champion_name
@@ -371,6 +386,8 @@ class VillageSimulation:
             self.steward = None
             self._endorsed_steward_id = None
             self.community_loans = []
+            self.trade_credits = []
+            self.wholesale_history = {}
             self.harvest_fair = None
             self.artisan_champion_id = None
             self.artisan_champion_name = None
@@ -514,7 +531,7 @@ class VillageSimulation:
             for iid, qty in villager.inventory.items()
             if qty > 0
         ]
-        inv_summary = ", ".join(inv_parts[:4]) if inv_parts else None
+        inv_summary = ", ".join(inv_parts[:8]) if inv_parts else None
         # Only inject fresh beliefs (<= 2 days old, or debunked rumors within 3 days) to eliminate stale temporal drift
         fresh_beliefs = [
             b
@@ -581,9 +598,16 @@ class VillageSimulation:
             allies_str = ", ".join(
                 self.villagers[m].name for m in pact.member_ids if m != villager.id and m in self.villagers
             )
-            alliance_summary = f"{pact.name} with {allies_str} ({pact.shared_cause}; -10% ally craft trade)"
+            alliance_summary = f"{pact.name} with {allies_str} ({pact.shared_cause}; -10% ally craft trade, +25% solidarity tariff on OPEN_CONFLICT foes)"
+        tier_perk = {
+            "GRANDMASTER": "top-2 Guild seat, 1.20x price, +25% potency, 25% input-save",
+            "MASTER": "top-3 Master seat, 1.12x price, +10% potency",
+            "JOURNEYMAN": "1.05x price",
+            "APPRENTICE": "1.00x base price",
+        }.get(villager.craft_mastery_tier, "")
+        xp_today = villager.daily_xp_earned if villager.daily_xp_day == self.day else 0
         craft_mastery_summary = (
-            f"{villager.craft_mastery_tier.title()} Artisan (XP {villager.craft_xp})"
+            f"{villager.craft_mastery_tier.title()} Artisan (XP {villager.craft_xp}, {xp_today}/3 XP today; {tier_perk})"
         )
         steward_summary: str | None = None
         if self.steward:
@@ -633,6 +657,47 @@ class VillageSimulation:
                 note = f"Extended {ln.amount_gold}g zero-interest community loan to {b_name} (issued Day {ln.issued_day})"
                 if note not in pinned_gossip:
                     pinned_gossip = [*pinned_gossip[-3:], note]
+        # v2.29: Pin active 2-day TradeCredit tabs + build compact economy status line (shared by Gemini 4 & Live)
+        tab_notes: list[str] = []
+        for tc in self.trade_credits:
+            if tc.status != "ACTIVE":
+                continue
+            if villager.id == tc.buyer_id:
+                s_name = self.villagers[tc.seller_id].name if tc.seller_id in self.villagers else tc.seller_id
+                note = f"Owe {s_name} {tc.amount_gold}g on trade tab (due Day {tc.due_day})"
+                tab_notes.append(note)
+                if note not in pinned_gossip:
+                    pinned_gossip = [*pinned_gossip[-3:], note]
+            elif villager.id == tc.seller_id:
+                b_name = self.villagers[tc.buyer_id].name if tc.buyer_id in self.villagers else tc.buyer_id
+                note = f"{b_name} owes you {tc.amount_gold}g on trade tab (due Day {tc.due_day})"
+                tab_notes.append(note)
+                if note not in pinned_gossip:
+                    pinned_gossip = [*pinned_gossip[-3:], note]
+        econ_parts: list[str] = [f"shop={villager.shop_condition}%"]
+        if villager.shop_condition < 50:
+            econ_parts.append("DEGRADED (output capped at 1 until repaired with planks/hinges/lantern)")
+        if villager.clothing_wear < 60:
+            econ_parts.append(f"gear={villager.clothing_wear}%" + (" (needs Linen Cloak)" if villager.clothing_wear < 45 else ""))
+        missing_inps = [
+            ITEM_BY_ID[i].name for i in CRAFT_INPUT_RECIPES.get(villager.id, ()) if i in ITEM_BY_ID and villager.inventory.get(i, 0) < 1
+        ]
+        if missing_inps:
+            econ_parts.append(f"missing 2x-batch input: {', '.join(missing_inps[:2])}")
+        top_urg = max(
+            ((compute_item_demand_urgency(villager, s.item_id, projects=self.projects, quests=self.quests), s.name) for s in ITEM_CATALOG),
+            default=(0, ""),
+        )
+        if top_urg[0] >= 60:
+            econ_parts.append(f"top need={top_urg[1]} (urg {top_urg[0]})")
+        if self.market.caravan_boom_items:
+            bnames = ", ".join(ITEM_BY_ID[i].name for i in self.market.caravan_boom_items if i in ITEM_BY_ID)
+            econ_parts.append(f"Caravan boom={bnames}")
+        if tab_notes:
+            econ_parts.append("; ".join(tab_notes[:2]))
+        tax_pct = int(round(current_sales_tax_rate(self.conflicts, self.day) * 100))
+        econ_parts.append(f"sales tax {tax_pct}%")
+        economy_status_summary = "; ".join(econ_parts)
         return WorldContextBrief(
             weatherCondition=self.weather.condition.value,
             weatherDescription=self.weather.description,
@@ -649,7 +714,7 @@ class VillageSimulation:
             coreInterests=list(villager.core_interests[:2]),
             wants=want_lines,
             activeConflicts=conflict_lines,
-            marketSummary=summarize_market_for_prompt(self.market),
+            marketSummary=summarize_market_for_prompt(self.market, conflicts=self.conflicts, day=self.day),
             emotionSummary=emotion_summary,
             activeConsequences=consequences[:4],
             reputationSummary="; ".join(rep_parts),
@@ -660,6 +725,7 @@ class VillageSimulation:
             fairChampionSummary=fair_champion_summary,
             wealthStandingSummary=wealth_standing,
             recentMealSummary=villager.last_meal_note,
+            economyStatusSummary=economy_status_summary,
         )
 
     def _resolve_entity_id_locked(self, raw: str | None) -> str:
@@ -911,6 +977,8 @@ class VillageSimulation:
             alliances=list(self.alliances),
             steward=self.steward,
             communityLoans=list(self.community_loans),
+            tradeCredits=list(self.trade_credits[-20:]),
+            wholesaleHistory=dict(self.wholesale_history),
             harvestFair=self.harvest_fair,
             artisanChampionId=self.artisan_champion_id,
             artisanChampionName=self.artisan_champion_name,
@@ -1228,6 +1296,10 @@ class VillageSimulation:
         self.chronicle = []
         self.market = create_initial_market(self.villagers)
         self.conflicts = create_initial_conflicts()
+        self.community_loans = []
+        self.trade_credits = []
+        self.wholesale_history = {}
+        self._pending_econ_memories = []
         self.harvest_fair = None
         self.artisan_champion_id = None
         self.artisan_champion_name = None
@@ -1293,6 +1365,7 @@ class VillageSimulation:
             self._last_pair_conversation_minute.clear()
             self._pending_replan_day = None
             self._pending_tabloid_job = None
+            self._pending_econ_memories.clear()
             self._pending_season_refresh_day = None
             self._season_refresh_keep_active = False
             self._live_session_prev_state.clear()
@@ -1360,6 +1433,8 @@ class VillageSimulation:
                     self.steward = None
                     self._endorsed_steward_id = None
                     self.community_loans = []
+                    self.trade_credits = []
+                    self.wholesale_history = {}
                     self.harvest_fair = None
                     self.artisan_champion_id = None
                     self.artisan_champion_name = None
@@ -1525,6 +1600,13 @@ class VillageSimulation:
                 "hotConflicts": [f"{c.title} (tension {c.tension}/100, {c.status})" for c in hot_conflicts[:2]],
                 "dissolvedAlliances": [p.name for p in dissolved_pacts],
                 "overdueLoans": overdue_loans,
+                "overdueCredits": [
+                    f"{villager_names.get(cr.buyer_id, cr.buyer_id)} owes {villager_names.get(cr.seller_id, cr.seller_id)} {cr.amount_gold}g tab (due D{cr.due_day})"
+                    for cr in self.trade_credits
+                    if cr.status == "ACTIVE" and cr.due_day <= self.day
+                ][:3],
+                "caravanBoom": [ITEM_BY_ID[i].name for i in self.market.caravan_boom_items if i in ITEM_BY_ID],
+                "totalTaxGold": self.market.total_tax_collected_gold,
                 "topRivalries": hostile_edges,
                 "recentBulletins": [p.title for p in self.bulletin_board if p.day >= prev_day][-4:],
                 "overheardQuotes": recent_quotes,
@@ -1595,8 +1677,33 @@ class VillageSimulation:
         self._emergent_conflicts_by_day = {
             d: cnt for d, cnt in self._emergent_conflicts_by_day.items() if d >= self.day - 2
         }
-        # v2.13/v2.22: Repeating 10-day seasons — clear endorsement for next term & rotate/top-up MAJOR conflicts.
         season_day = ((self.day - 1) % 10) + 1
+        _cr_notes, cr_defaults = settle_trade_credits(
+            villagers=self.villagers,
+            relationships=self.relationships,
+            trade_credits=self.trade_credits,
+            market=self.market,
+            conflicts=self.conflicts,
+            day=self.day,
+        )
+        for bid, sid, amt in cr_defaults:
+            bn = villager_names.get(bid, bid)
+            sn = villager_names.get(sid, sid)
+            self._pending_econ_memories.append((bid, f"Day {self.day}: Defaulted on a {amt}g trade tab with {sn}.", self.day, "credit_default"))
+            self._pending_econ_memories.append((sid, f"Day {self.day}: {bn} defaulted on a {amt}g trade tab owed to me.", self.day, "credit_default"))
+        tier_changes = apply_daily_craft_xp_decay(
+            self.villagers,
+            prev_day=prev_day,
+            is_season_start=(self.day > 1 and season_day == 1),
+        )
+        for vid, old_t, new_t in tier_changes:
+            if "GRANDMASTER" in (old_t, new_t) or "MASTER" in (old_t, new_t):
+                vname = villager_names.get(vid, vid)
+                self._pending_econ_memories.append(
+                    (vid, f"Day {self.day}: Guild Craft Mastery rank changed from {old_t} to {new_t} for {vname}.", self.day, "mastery_rank")
+                )
+        prune_wholesale_history(self.wholesale_history, self.day)
+        # v2.13/v2.22: Repeating 10-day seasons — clear endorsement for next term & rotate/top-up MAJOR conflicts.
         if self.day > 1 and season_day == 1:
             self._endorsed_steward_id = None
             for v in self.villagers.values():
@@ -1761,6 +1868,7 @@ class VillageSimulation:
                         game_minute=self.game_minute,
                         steward_policy_code=self.steward.policy_code if self.steward else None,
                         relationships=self.relationships,
+                        conflicts=self.conflicts,
                     )
                     if meal_note:
                         villager.last_meal_note = (
@@ -1769,7 +1877,23 @@ class VillageSimulation:
                     self._record_villager_action_locked(villager, "meal")
                     self._last_meal_minute[villager.id] = now_total_step
                 if prod_due:
-                    produce_villager_work_item(villager, weather_condition=self.weather.condition)
+                    prod_meta: dict[str, Any] = {}
+                    produce_villager_work_item(
+                        villager,
+                        weather_condition=self.weather.condition,
+                        day=self.day,
+                        meta_out=prod_meta,
+                    )
+                    if prod_meta.get("usedInput"):
+                        award_craft_xp(
+                            villager,
+                            1,
+                            day=self.day,
+                            is_apprentice_grant=(
+                                self.steward is not None and self.steward.policy_code == "ARTISAN_APPRENTICE_GRANT"
+                            ),
+                            all_villagers=self.villagers,
+                        )
                     evaluate_villager_wants(villager, self.conflicts, self.day)
                     same_zone_others = [o for o in by_zone.get(villager.current_zone, []) if o.id != villager.id]
                     compute_holistic_emotion(
@@ -1783,13 +1907,30 @@ class VillageSimulation:
                     )
                 if civic_due:
                     if villager.activity in (ActivityType.WORKING, ActivityType.REFLECTING):
-                        consume_villager_daily_items(villager)
+                        consume_villager_daily_items(villager, villagers=self.villagers)
                         if self._can_villager_act_locked(villager, "stance_shift") and maybe_evaluate_organic_stance_shift(
                             villager=villager,
                             conflicts=self.conflicts,
                             relationships=self.relationships,
                         ):
                             self._record_villager_action_locked(villager, "stance_shift")
+                    maybe_schedule_shopping_errand(
+                        buyer=villager,
+                        villagers=self.villagers,
+                        market=self.market,
+                        conflicts=self.conflicts,
+                        relationships=self.relationships,
+                        alliances=self.alliances,
+                        projects=self.projects,
+                        quests=self.quests,
+                        trade_credits=self.trade_credits,
+                        day=self.day,
+                        cur_min=self.game_minute,
+                        total_minute=now_total_step,
+                        champion_ids=active_champion_ids(
+                            self.harvest_fair, self.artisan_champion_id, self.artisan_champion_day, self.day
+                        ),
+                    )
                     compute_emotion_objective_behavior_detour(
                         villager=villager,
                         conflicts=self.conflicts,
@@ -1845,6 +1986,26 @@ class VillageSimulation:
                 else:
                     villager.activity = block.activity
                     villager.activity_label = block.description
+                # v2.29: Settle pending SHOPPING errand as soon as the villager reaches the seller's shop
+                if villager.activity == ActivityType.SHOPPING and villager.shopping_target_seller_id:
+                    shop_msg = execute_shopping_errand(
+                        buyer=villager,
+                        villagers=self.villagers,
+                        market=self.market,
+                        conflicts=self.conflicts,
+                        relationships=self.relationships,
+                        alliances=self.alliances,
+                        trade_credits=self.trade_credits,
+                        day=self.day,
+                        game_minute=self.game_minute,
+                        steward_policy_code=self.steward.policy_code if self.steward else None,
+                        champion_ids=active_champion_ids(
+                            self.harvest_fair, self.artisan_champion_id, self.artisan_champion_day, self.day
+                        ),
+                    )
+                    if shop_msg:
+                        villager.speech_bubble = shop_msg[:180]
+                        self._bubble_ttl[villager.id] = 8
 
             if prod_due:
                 recompute_market_prices(
@@ -1903,7 +2064,7 @@ class VillageSimulation:
                     self._emergent_conflicts_by_day[self.day] = (
                         self._emergent_conflicts_by_day.get(self.day, 0) + 1
                     )
-                # v2.7: Recycle surplus Bakery/Inn meal coins to artisan shops & let villagers post organic notices!
+                # v2.29: Any-producer need-driven bulk wholesale (backed by durable wholesale_history & credit tabs)
                 run_eatery_wholesale_orders(
                     villagers=self.villagers,
                     market=self.market,
@@ -1917,6 +2078,8 @@ class VillageSimulation:
                     champion_ids=active_champion_ids(
                         self.harvest_fair, self.artisan_champion_id, self.artisan_champion_day, self.day
                     ),
+                    wholesale_history=self.wholesale_history,
+                    trade_credits=self.trade_credits,
                 )
                 maybe_post_villager_town_notice(
                     villagers=self.villagers,
@@ -1960,6 +2123,7 @@ class VillageSimulation:
                     day=self.day,
                     game_minute=self.game_minute,
                 )
+                embargo_imports: list[tuple[str, str, int]] = []
                 maybe_spawn_traveling_caravan(
                     market=self.market,
                     active_events=self.active_events,
@@ -1968,7 +2132,25 @@ class VillageSimulation:
                     game_minute=self.game_minute,
                     villagers=self.villagers,
                     player_gold=self.player_avatar.gold,
+                    conflicts=self.conflicts,
+                    relationships=self.relationships,
+                    alliances=self.alliances,
+                    projects=self.projects,
+                    steward_policy_code=self.steward.policy_code if self.steward else None,
+                    trade_credits=self.trade_credits,
+                    community_loans=self.community_loans,
+                    embargo_imports_out=embargo_imports,
                 )
+                for imp_bid, imp_iid, imp_price in embargo_imports:
+                    iname = ITEM_BY_ID[imp_iid].name if imp_iid in ITEM_BY_ID else imp_iid
+                    self._pending_econ_memories.append(
+                        (
+                            imp_bid,
+                            f"Day {self.day}: Had to import 1x {iname} from the Traveling Caravan for {imp_price}g after a local embargo.",
+                            self.day,
+                            "embargo_import",
+                        )
+                    )
                 season_day = ((self.day - 1) % 10) + 1
                 season_num = ((self.day - 1) // 10) + 1
                 steward_due = self.steward is None or (((self.steward.elected_day - 1) // 10) + 1 < season_num)
@@ -2017,6 +2199,19 @@ class VillageSimulation:
                     loans=self.community_loans,
                     day=self.day,
                 )
+                _, civic_cr_defaults = settle_trade_credits(
+                    villagers=self.villagers,
+                    relationships=self.relationships,
+                    trade_credits=self.trade_credits,
+                    market=self.market,
+                    conflicts=self.conflicts,
+                    day=self.day,
+                )
+                for bid, sid, amt in civic_cr_defaults:
+                    bn = self.villagers[bid].name if bid in self.villagers else bid
+                    sn = self.villagers[sid].name if sid in self.villagers else sid
+                    self._pending_econ_memories.append((bid, f"Day {self.day}: Defaulted on a {amt}g trade tab with {sn}.", self.day, "credit_default"))
+                    self._pending_econ_memories.append((sid, f"Day {self.day}: {bn} defaulted on a {amt}g trade tab owed to me.", self.day, "credit_default"))
                 if season_day == 7 and self.game_minute >= 840 and (
                     self.harvest_fair is None or self.harvest_fair.day < self.day
                 ):
@@ -2124,6 +2319,30 @@ class VillageSimulation:
             if self._pending_season_refresh_day is not None:
                 season_refresh_day = self._pending_season_refresh_day
                 self._pending_season_refresh_day = None
+            econ_mems = list(self._pending_econ_memories)
+            self._pending_econ_memories.clear()
+        if econ_mems:
+            for vid, text, m_day, src in econ_mems:
+                try:
+                    await self.append_memory_cached(
+                        MemoryEntry(
+                            memoryId=new_id("mem"),
+                            villagerId=vid,
+                            summary=text[:280],
+                            importance=8,
+                            gameDay=m_day,
+                            gameMinute=snap.game_minute,
+                        )
+                    )
+                    self._schedule_memory_bank_ingest(
+                        villager_id=vid,
+                        text=text[:400],
+                        day=m_day,
+                        game_minute=snap.game_minute,
+                        source=src,
+                    )
+                except Exception:
+                    logger.warning("Failed to record economic memory for %s", vid)
         if replan_day is not None:
             self.schedule_next_day_replanning(replan_day)
         if tabloid_job is not None:
@@ -2354,6 +2573,7 @@ class VillageSimulation:
                             and other.active_conversation_id is None
                             and other.activity != ActivityType.SLEEPING
                             and other.needs.energy > 18
+                            and self._can_villager_act_locked(other, "npc_chat")
                             and (now_total - other.last_conversation_minute) >= NPC_CONVERSATION_COOLDOWN_MINS
                             and all(
                                 (now_total - self._last_pair_conversation_minute.get(canonical_pair(pid, other.id), -10000))
@@ -2365,6 +2585,7 @@ class VillageSimulation:
                                 self._last_pair_conversation_minute[canonical_pair(pid, other.id)] = now_total
                             participants.append(other.id)
                             other.last_conversation_minute = now_total
+                            self._record_villager_action_locked(other, "npc_chat")
                     if len(participants) >= 3:
                         effective_turns = min(MAX_DIALOGUE_TURNS, max(turns, len(participants) * 2))
         return await self._run_multi_npc_conversation(participants, turns=effective_turns)
@@ -2511,14 +2732,42 @@ class VillageSimulation:
                         if pcur:
                             pcur.last_active_day = max(pcur.last_active_day, cur_day)
 
-                    # Propagate gossip & execute real coin-settled NPC-to-NPC market purchase (daily quota guarded)
-                    if v1_cur and v2_cur and (
-                        self._can_villager_act_locked(v1_cur, "npc_trade")
-                        or self._can_villager_act_locked(v2_cur, "npc_trade")
-                    ):
+                    # v2.29: All-pair gathering trades + strict `and` on `npc_trade` quota (ranked by highest urgency)
+                    champs_now = active_champion_ids(
+                        self.harvest_fair, self.artisan_champion_id, self.artisan_champion_day, cur_day
+                    )
+                    candidate_pairs: list[tuple[int, str, str]] = []
+                    for i_p in range(len(active_ids)):
+                        for j_p in range(i_p + 1, len(active_ids)):
+                            pa, pb = active_ids[i_p], active_ids[j_p]
+                            va, vb = self.villagers.get(pa), self.villagers.get(pb)
+                            if va is None or vb is None:
+                                continue
+                            best_u = max(
+                                (
+                                    compute_item_demand_urgency(xb, iid, projects=self.projects, quests=self.quests)
+                                    for xs, xb in ((va, vb), (vb, va))
+                                    for iid, q in xs.inventory.items()
+                                    if q >= 2
+                                ),
+                                default=0,
+                            )
+                            candidate_pairs.append((-best_u, pa, pb))
+                    candidate_pairs.sort()
+                    trade_notes_all: list[str] = []
+                    any_trade_event = False
+                    for _neg_u, pa, pb in candidate_pairs:
+                        va, vb = self.villagers.get(pa), self.villagers.get(pb)
+                        if va is None or vb is None:
+                            continue
+                        if not (
+                            self._can_villager_act_locked(va, "npc_trade")
+                            and self._can_villager_act_locked(vb, "npc_trade")
+                        ):
+                            continue
                         trade_msg, had_friction = maybe_npc_market_trade(
-                            v1=v1_cur,
-                            v2=v2_cur,
+                            v1=va,
+                            v2=vb,
                             market=self.market,
                             conflicts=self.conflicts,
                             relationships=self.relationships,
@@ -2526,14 +2775,15 @@ class VillageSimulation:
                             game_minute=cur_min,
                             alliances=self.alliances,
                             steward_policy_code=self.steward.policy_code if self.steward else None,
-                            champion_ids=active_champion_ids(
-                                self.harvest_fair, self.artisan_champion_id, self.artisan_champion_day, cur_day
-                            ),
+                            champion_ids=champs_now,
+                            projects=self.projects,
+                            quests=self.quests,
+                            trade_credits=self.trade_credits,
+                            all_villagers=self.villagers,
                         )
                         if had_friction:
-                            # v2.14 Req 6: Wire trade/price friction directly into mood/valence & conflict tension!
                             med_g = self._median_villager_gold_locked()
-                            for pv in (v1_cur, v2_cur):
+                            for pv in (va, vb):
                                 compute_holistic_emotion(
                                     villager=pv,
                                     conflicts=self.conflicts,
@@ -2545,25 +2795,29 @@ class VillageSimulation:
                             peace_active = has_active_policy(self.conflicts, "PEACE_ACCORD_TRUCE", cur_day)
                             for c in self.conflicts:
                                 if c.status in ("ACTIVE", "ESCALATING") and c.category in ("PRICING", "RESOURCE"):
-                                    if v1_cur.id in c.side_a_ids or v1_cur.id in c.side_b_ids or v2_cur.id in c.side_a_ids or v2_cur.id in c.side_b_ids:
+                                    if va.id in c.side_a_ids or va.id in c.side_b_ids or vb.id in c.side_a_ids or vb.id in c.side_b_ids:
                                         apply_conflict_tension_delta(c, delta=3, day=cur_day, peace_truce_active=peace_active)
                                         break
                         if trade_msg is not None:
-                            trade_note = trade_msg
+                            trade_notes_all.append(trade_msg)
+                            any_trade_event = True
                             if not had_friction:
-                                self._record_villager_action_locked(v1_cur, "npc_trade")
-                                self._record_villager_action_locked(v2_cur, "npc_trade")
-                            recompute_market_prices(
-            self.market,
-            self.villagers,
-            self.weather,
-            self.active_events,
-            conflicts=self.conflicts,
-            steward_policy_code=self.steward.policy_code if self.steward else None,
-            player_gold=self.player_avatar.gold,
-        )
-                            evaluate_villager_wants(v1_cur, self.conflicts, cur_day)
-                            evaluate_villager_wants(v2_cur, self.conflicts, cur_day)
+                                self._record_villager_action_locked(va, "npc_trade")
+                                self._record_villager_action_locked(vb, "npc_trade")
+                            evaluate_villager_wants(va, self.conflicts, cur_day)
+                            evaluate_villager_wants(vb, self.conflicts, cur_day)
+                    if trade_notes_all:
+                        trade_note = " ".join(trade_notes_all[:2])
+                    if any_trade_event:
+                        recompute_market_prices(
+                            self.market,
+                            self.villagers,
+                            self.weather,
+                            self.active_events,
+                            conflicts=self.conflicts,
+                            steward_policy_code=self.steward.policy_code if self.steward else None,
+                            player_gold=self.player_avatar.gold,
+                        )
                         for pid_a in active_ids:
                             for pid_b in active_ids:
                                 if pid_a == pid_b:
@@ -3064,7 +3318,9 @@ class VillageSimulation:
             ) or "none"
             peers_str = "; ".join(self._build_peer_relationship_lines_locked(pid, participant_ids))
             out[pid] = (
-                f"rep={v.reputation}/100, wants=[{wants_str}], conflicts=[{conf_str}]"
+                f"rep={v.reputation}/100, tier={v.craft_mastery_tier}"
+                + (f", shop={v.shop_condition}%" if v.shop_condition < 60 else "")
+                + f", wants=[{wants_str}], conflicts=[{conf_str}]"
                 + (f", peers=[{peers_str}]" if peers_str else "")
             )
         return out
@@ -4275,6 +4531,7 @@ class VillageSimulation:
                 alliances=self.alliances,
                 player_reputation=self.player_avatar.reputation,
                 day=self.day,
+                base_item_price=BASE_ITEM_PRICES.get(item_id, raw_unit_price),
             )
             if not allowed:
                 raise ValueError(policy_reason or f"{seller.name} refuses to trade with you right now.")
@@ -4299,6 +4556,8 @@ class VillageSimulation:
             )
             self.player_avatar.gold = new_p_gold
             seller.gold = new_v_gold
+            collect_sales_tax(self.market, seller, tx.total_gold, self.conflicts, self.day)
+            award_craft_xp(seller, quantity, day=self.day, all_villagers=self.villagers)
             seller.speech_bubble = (
                 f"Deal ({tx.total_gold}g — {policy_reason})" if policy_reason else f"Thank you for your business! ({tx.total_gold}g)"
             )[:200]

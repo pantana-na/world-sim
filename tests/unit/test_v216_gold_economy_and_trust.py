@@ -17,7 +17,6 @@ from world_sim.living_world import (
     relationship_archetype,
 )
 from world_sim.market_and_conflicts import (
-    GOLD_SUPPLY_SOFT_CAP,
     INITIAL_TREASURY_GOLD,
     INITIAL_WORLD_GOLD,
     apply_conflict_tension_delta,
@@ -66,12 +65,11 @@ def test_caravan_exports_treasury_duty_fiscal_sinks_and_exact_ledger() -> None:
     ok, actual, expected = verify_gold_ledger_invariant(vs, player_gold, mkt)
     assert ok and actual == INITIAL_WORLD_GOLD + gross
 
-    # Progressive levy + Steward stipend + external sink preserve exact ledger invariant
-    vs["bram-blacksmith"].gold += 140
-    mkt.total_external_exports_gold += 140
+    # v2.29: Lighter progressive wealth tax (1g >= 200, 3g >= 400) + Steward stipend + ZERO artificial sink
+    vs["bram-blacksmith"].gold = 450  # 3g levy
+    vs["clara-baker"].gold = 220      # 1g levy
     vs["owen-librarian"].gold = 20
-    mkt.treasury_gold += 30
-    mkt.total_external_exports_gold += 30
+    mkt.treasury_gold = 30
     initial_check = compute_total_money_supply(vs, player_gold, mkt)
     res = apply_daily_fiscal_policy_and_sinks(
         market=mkt,
@@ -80,13 +78,14 @@ def test_caravan_exports_treasury_duty_fiscal_sinks_and_exact_ledger() -> None:
         steward_policy_code="FAIR_TRADE_REBATE",
         player_gold=player_gold,
     )
-    assert res["levyCollected"] >= 4
+    assert res["levyCollected"] == 4
     assert res["stipendsPaid"] == 4
-    assert res["externalSink"] >= 6
-    assert compute_total_money_supply(vs, player_gold, mkt) == initial_check - res["externalSink"]
+    assert res["externalSink"] == 0
+    assert compute_total_money_supply(vs, player_gold, mkt) == initial_check
 
-    # Hard cap prevents exporting past GOLD_SUPPLY_SOFT_CAP
-    vs["clara-baker"].gold = GOLD_SUPPLY_SOFT_CAP
+    # Price-specie flow: when local prices rise above Caravan export price, Caravan stops exporting (no M1 cap!)
+    for entry in mkt.prices.values():
+        entry.current_price = entry.base_price * 3
     gross2, _, _ = execute_caravan_exports(market=mkt, villagers=vs, day=8, game_minute=720, player_gold=player_gold)
     assert gross2 == 0
 

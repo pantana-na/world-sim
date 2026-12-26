@@ -223,20 +223,23 @@ def test_b1_b2_b3_balanced_upkeep_wholesale_rotation_and_starting_treasury() -> 
     ok, actual, expected = verify_gold_ledger_invariant(vs, 100, mkt)
     assert ok and actual == expected == 1045
 
-    vs["darius-carpenter"].gold = 135  # 130..219 -> 2g levy
-    mkt.total_external_exports_gold += 135 - before["darius-carpenter"]
+    vs["darius-carpenter"].gold = 205  # v2.29: 200..399 -> 1g wealth tax
+    mkt.total_external_exports_gold += 205 - before["darius-carpenter"]
     res = apply_daily_fiscal_policy_and_sinks(market=mkt, villagers=vs, day=3, player_gold=100)
-    assert res["levyCollected"] == 2
-    assert vs["darius-carpenter"].gold == 133
+    assert res["levyCollected"] == 1
+    assert vs["darius-carpenter"].gold == 204
 
-    # B2: Wholesale supplier rotation penalizes recently ordered supplier
+    # B2 (v2.29): Any-producer wholesale orders Nora's craft inputs (river_trout, wild_berries) and skips recently ordered supplier first
     nora = vs["nora-innkeeper"]
     nora.gold = 260
-    for vid in ("priya-potter", "mei-herbalist", "elena-tailor", "bram-blacksmith", "owen-librarian", "mateo-fisher", "tariq-farmer"):
-        vs[vid].inventory = {}
+    nora.inventory = {}
+    for vid, v in vs.items():
+        if vid != "nora-innkeeper":
+            v.gold = 20
+            v.inventory = {}
     vs["priya-potter"].inventory["glazed_lanterns"] = 5
-    vs["mei-herbalist"].inventory["chamomile_tea"] = 5
-    vs["elena-tailor"].inventory["linen_cloaks"] = 5
+    vs["mateo-fisher"].inventory["river_trout"] = 5
+    vs["tariq-farmer"].inventory["wild_berries"] = 5
     rels = [
         RelationshipEdge(sourceId="nora-innkeeper", targetId="priya-potter", affinity=50, trust=60),  # 110
         RelationshipEdge(sourceId="mei-herbalist", targetId="nora-innkeeper", affinity=45, trust=55),  # 100

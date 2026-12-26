@@ -34,6 +34,7 @@ class ActivityType(StrEnum):
     WALKING = "WALKING"
     WORKING = "WORKING"
     EATING = "EATING"
+    SHOPPING = "SHOPPING"
     SOCIALIZING = "SOCIALIZING"
     REFLECTING = "REFLECTING"
     IDLE = "IDLE"
@@ -203,6 +204,8 @@ class MarketPriceEntry(BaseModel):
     max_price: int = Field(alias="maxPrice", ge=1)
     village_supply: int = Field(alias="villageSupply", ge=0, default=0)
     recent_demand: int = Field(alias="recentDemand", ge=0, default=0)
+    unmet_demand: int = Field(alias="unmetDemand", ge=0, default=0)
+    caravan_demand_tag: Literal["BOOM", "GLUT", "NORMAL"] = Field(alias="caravanDemandTag", default="NORMAL")
     trend: Literal["RISING", "FALLING", "STABLE"] = "STABLE"
 
     model_config = ConfigDict(populate_by_name=True)
@@ -220,7 +223,9 @@ class TradeTransaction(BaseModel):
     quantity: int = Field(ge=1, default=1)
     unit_price: int = Field(alias="unitPrice", ge=0)
     total_gold: int = Field(alias="totalGold", ge=0)
-    kind: Literal["NPC_TRADE", "MEAL", "PLAYER_BUY", "PLAYER_SELL", "WHOLESALE", "BARTER", "EXPORT"] = "NPC_TRADE"
+    kind: Literal[
+        "NPC_TRADE", "MEAL", "PLAYER_BUY", "PLAYER_SELL", "WHOLESALE", "BARTER", "EXPORT", "IMPORT", "CREDIT"
+    ] = "NPC_TRADE"
     note: str | None = Field(default=None, max_length=180)
 
     model_config = ConfigDict(populate_by_name=True)
@@ -232,11 +237,16 @@ class MarketState(BaseModel):
     prices: dict[str, MarketPriceEntry] = Field(default_factory=dict)
     trade_ledger: list[TradeTransaction] = Field(alias="tradeLedger", default_factory=list, max_length=40)
     total_volume_gold: int = Field(alias="totalVolumeGold", ge=0, default=0)
-    inflation_index: float = Field(alias="inflationIndex", ge=0.5, le=2.5, default=1.0)
+    inflation_index: float = Field(alias="inflationIndex", ge=0.25, le=4.0, default=1.0)
     treasury_gold: int = Field(alias="treasuryGold", ge=0, default=0)
     total_external_exports_gold: int = Field(alias="totalExternalExportsGold", ge=0, default=0)
+    total_external_imports_gold: int = Field(alias="totalExternalImportsGold", ge=0, default=0)
     total_external_sinks_gold: int = Field(alias="totalExternalSinksGold", ge=0, default=0)
+    total_tax_collected_gold: int = Field(alias="totalTaxCollectedGold", ge=0, default=0)
     total_money_supply_gold: int = Field(alias="totalMoneySupplyGold", ge=0, default=1045)
+    caravan_boom_items: list[str] = Field(alias="caravanBoomItems", default_factory=list, max_length=4)
+    caravan_glut_items: list[str] = Field(alias="caravanGlutItems", default_factory=list, max_length=4)
+    caravan_season_day: int = Field(alias="caravanSeasonDay", default=0, ge=0)
     active_modifiers: list[str] = Field(alias="activeModifiers", default_factory=list, max_length=12)
 
     model_config = ConfigDict(populate_by_name=True)
@@ -315,6 +325,7 @@ class WorldContextBrief(BaseModel):
     fair_champion_summary: str | None = Field(alias="fairChampionSummary", default=None)
     wealth_standing_summary: str | None = Field(alias="wealthStandingSummary", default=None)
     recent_meal_summary: str | None = Field(alias="recentMealSummary", default=None)
+    economy_status_summary: str | None = Field(alias="economyStatusSummary", default=None)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -589,6 +600,15 @@ class VillagerState(BaseModel):
     craft_mastery_tier: Literal["APPRENTICE", "JOURNEYMAN", "MASTER", "GRANDMASTER"] = Field(
         alias="craftMasteryTier", default="APPRENTICE"
     )
+    shop_condition: int = Field(alias="shopCondition", default=100, ge=0, le=100)
+    clothing_wear: int = Field(alias="clothingWear", default=100, ge=0, le=100)
+    last_crafted_day: int = Field(alias="lastCraftedDay", default=0, ge=0)
+    daily_xp_day: int = Field(alias="dailyXpDay", default=1, ge=1)
+    daily_xp_earned: int = Field(alias="dailyXpEarned", default=0, ge=0)
+    daily_meal_xp_earned: int = Field(alias="dailyMealXpEarned", default=0, ge=0)
+    last_shopping_detour_minute: int = Field(alias="lastShoppingDetourMinute", default=-1000)
+    shopping_target_seller_id: str | None = Field(alias="shoppingTargetSellerId", default=None, max_length=64)
+    shopping_target_item_id: str | None = Field(alias="shoppingTargetItemId", default=None, max_length=48)
     inventory: dict[str, int] = Field(default_factory=dict)
     known_gossip: list[str] = Field(alias="knownGossip", default_factory=list, max_length=8)
     beliefs: list[VillagerBelief] = Field(default_factory=list, max_length=12)
@@ -708,6 +728,23 @@ class CommunityLoan(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+class TradeCredit(BaseModel):
+    """v2.29 Short-term (2-day) supplier trade credit ('on tab') between high-trust villagers."""
+
+    credit_id: str = Field(alias="creditId", min_length=1, max_length=64)
+    seller_id: str = Field(alias="sellerId", min_length=1, max_length=64)
+    buyer_id: str = Field(alias="buyerId", min_length=1, max_length=64)
+    item_id: str = Field(alias="itemId", min_length=1, max_length=48)
+    quantity: int = Field(ge=1, default=1)
+    amount_gold: int = Field(alias="amountGold", ge=1)
+    issued_day: int = Field(alias="issuedDay", ge=1, default=1)
+    due_day: int = Field(alias="dueDay", ge=1, default=3)
+    repaid_day: int | None = Field(alias="repaidDay", default=None)
+    status: Literal["ACTIVE", "REPAID", "DEFAULTED"] = "ACTIVE"
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
 class HarvestFairResult(BaseModel):
     """v2.12 Day 7 Seasonal Harvest Fair & Artisan Contest winners."""
 
@@ -757,6 +794,8 @@ class WorldSnapshot(BaseModel):
     alliances: list[AlliancePact] = Field(default_factory=list)
     steward: StewardTerm | None = None
     community_loans: list[CommunityLoan] = Field(alias="communityLoans", default_factory=list)
+    trade_credits: list[TradeCredit] = Field(alias="tradeCredits", default_factory=list)
+    wholesale_history: dict[str, int] = Field(alias="wholesaleHistory", default_factory=dict)
     harvest_fair: HarvestFairResult | None = Field(alias="harvestFair", default=None)
     artisan_champion_id: str | None = Field(alias="artisanChampionId", default=None)
     artisan_champion_name: str | None = Field(alias="artisanChampionName", default=None)

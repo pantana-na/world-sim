@@ -326,7 +326,8 @@ def test_5a_typed_binding_policies_expiry_and_stall_toll_conservation() -> None:
         day=8,
         game_minute=600,
     )
-    assert mkt.treasury_gold == before_tr + 1
+    # v2.29: STALL_TOLL_SHARE raises local sales tax from 5% to 10% (20g * 10% = 2g)
+    assert mkt.treasury_gold == before_tr + 2
     assert vs["elena-tailor"].gold + vs[buyer_id].gold + mkt.treasury_gold == before_sum
 
     # PEACE_ACCORD_TRUCE extends truce shield from 4 to 6 days
@@ -553,13 +554,13 @@ def test_bug_v225_01_02_03_04_05_and_real_fixes() -> None:
     out = parse_npc_conversation_outcome(json.dumps({"affinityDelta": -5, "v1SecretGrudge": True}))
     assert out.v1_secret_grudge is True and out.v2_secret_grudge is False
 
-    # REAL-V225-03: Treasury sink preserves 18g reserve while M1 <= 1400
+    # v2.29: Zero artificial M1 road-levy sink (Treasury stays at 20g when no wealth tax / stipend triggers)
     vs_f, _, mkt_f = _setup_world()
     for vv in vs_f.values():
         vv.gold = 100
     mkt_f.treasury_gold = 20
     apply_daily_fiscal_policy_and_sinks(villagers=vs_f, player_gold=100, market=mkt_f, day=5, steward_policy_code=None)
-    assert mkt_f.treasury_gold == 18
+    assert mkt_f.treasury_gold == 20
 
     # REAL-V225-04: rotate stale OPEN Broker Peace quest >= 8 days old
     quests = [

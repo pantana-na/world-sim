@@ -22,6 +22,7 @@ const ACTIVITY_ICONS: Record<string, string> = {
   WALKING: '👣',
   WORKING: '✨',
   EATING: '🍲',
+  SHOPPING: '🛒',
   SOCIALIZING: '💬',
   REFLECTING: '📖',
   IDLE: '🌿',

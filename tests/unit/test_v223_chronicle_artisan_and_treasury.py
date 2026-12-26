@@ -105,25 +105,27 @@ def test_v223_treasury_8g_reserve_guild_cap_2_and_soft_storm_wholesale() -> None
     seed_villager_economy_and_wants(vs)
     mkt = create_initial_market(vs)
 
-    # v2.26 REAL-V225-03: M1 <= 1400 external sink leaves an 18g civic reserve in Treasury
+    # v2.29: Zero artificial external sink — Treasury is never burned by M1 road levy
     mkt.treasury_gold = 19
     res_low = apply_daily_fiscal_policy_and_sinks(market=mkt, villagers=vs, day=2, player_gold=100)
-    assert res_low["externalSink"] == 1
-    assert mkt.treasury_gold == 18
+    assert res_low["externalSink"] == 0
+    assert mkt.treasury_gold == 19
 
-    # At 18g, sink takes 0g while M1 <= 1400
+    # At 18g, Treasury stays 18g
+    mkt.treasury_gold = 18
     res_floor = apply_daily_fiscal_policy_and_sinks(market=mkt, villagers=vs, day=3, player_gold=100)
     assert res_floor["externalSink"] == 0
     assert mkt.treasury_gold == 18
 
-    # v2.27 BUG-V226-04: Even when M1 > 1400, the 18g Treasury reserve stays intact and excess spills to wealthy (>=250g)
-    vs["darius-carpenter"].gold = 120  # no levy
-    vs["priya-potter"].gold = 400
+    # High wealth villager (>= 400g) pays 3g wealth tax into Treasury (0 external sink!)
+    vs["darius-carpenter"].gold = 120  # no levy (< 200g)
+    vs["priya-potter"].gold = 400      # 3g wealth tax
     mkt.treasury_gold = 10
     res_high = apply_daily_fiscal_policy_and_sinks(market=mkt, villagers=vs, day=4, player_gold=600)
-    assert res_high["externalSink"] >= 6
-    assert mkt.treasury_gold >= 10
-    assert vs["priya-potter"].gold < 400
+    assert res_high["externalSink"] == 0
+    assert res_high["levyCollected"] == 3
+    assert mkt.treasury_gold == 13
+    assert vs["priya-potter"].gold == 397
 
     # Guild completion bonus caps at 2 lowest-gold contributors (8g max, preserving 18g floor in v2.28)
     mkt.treasury_gold = 38
@@ -176,5 +178,6 @@ def test_v223_treasury_8g_reserve_guild_cap_2_and_soft_storm_wholesale() -> None
         villagers=vs, market=mkt, conflicts=[], relationships=rels,
         day=5, game_minute=720, weather_condition=WeatherType.THUNDERSTORM,
     )
-    assert len(notes) == 2
+    nora_notes = [n for n in notes if n.startswith("Nora ")]
+    assert len(nora_notes) == 2
     assert all("Priya" not in n for n in notes)

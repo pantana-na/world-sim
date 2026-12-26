@@ -2480,6 +2480,16 @@ export function App() {
                           🔨 {selectedVillager.craftMasteryTier}
                         </span>
                       )}
+                      {selectedVillager.shopCondition !== undefined && selectedVillager.shopCondition < 80 && (
+                        <span className="gold-pill-sm" title="Workshop Condition (0–100; <50 reduces output to 1)">
+                          🏪 {selectedVillager.shopCondition}%
+                        </span>
+                      )}
+                      {selectedVillager.clothingWear !== undefined && selectedVillager.clothingWear < 60 && (
+                        <span className="gold-pill-sm" title="Clothing/Gear Condition (0–100; repaired with Linen Cloak)">
+                          🧣 {selectedVillager.clothingWear}%
+                        </span>
+                      )}
                       <span className="mood">{selectedVillager.mood}</span>
                       <button
                         type="button"
@@ -2833,7 +2843,7 @@ export function App() {
                     <h3>Live Village Market</h3>
                     <span
                       className="muted"
-                      title={`Exports: +${market?.totalExternalExportsGold ?? 0}g | Sinks: -${market?.totalExternalSinksGold ?? 0}g`}
+                      title={`Exports: +${market?.totalExternalExportsGold ?? 0}g | Imports: -${market?.totalExternalImportsGold ?? 0}g | Tax: ${market?.totalTaxCollectedGold ?? 0}g${(market?.totalExternalSinksGold ?? 0) > 0 ? ` | Legacy Sinks: -${market?.totalExternalSinksGold}g` : ''}`}
                     >
                       Vol: {market?.totalVolumeGold ?? 0}g • Idx:{' '}
                       {(market?.inflationIndex ?? 1).toFixed(2)}× • Treasury:{' '}

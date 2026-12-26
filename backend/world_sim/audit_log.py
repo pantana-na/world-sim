@@ -525,6 +525,7 @@ class StateDiffTracker:
         self._seen_chronicle_days: set[int] = set()
         self._seen_alliance_ids: set[str] = set()
         self._loan_status: dict[str, str] = {}
+        self._credit_status: dict[str, str] = {}
         self._project_status: dict[str, tuple[str, int]] = {}
         self._conflict_state: dict[str, tuple[Any, ...]] = {}
         self._rel_state: dict[str, tuple[int, int, str, str, int | None, int | None, int | None, int | None, bool, bool]] = {}
@@ -545,6 +546,7 @@ class StateDiffTracker:
         self._seen_chronicle_days = {c.day for c in snap.chronicle}
         self._seen_alliance_ids = {a.alliance_id for a in snap.alliances}
         self._loan_status = {ln.loan_id: ln.status for ln in snap.community_loans}
+        self._credit_status = {cr.credit_id: cr.status for cr in snap.trade_credits}
         self._project_status = {p.project_id: (p.status, p.progress_points) for p in snap.projects}
         for c in snap.conflicts:
             self._conflict_state[c.conflict_id] = (
@@ -810,6 +812,21 @@ class StateDiffTracker:
                     )
                 )
 
+        # Trade Credits ("on tab", v2.29)
+        for cr in snap.trade_credits:
+            prev_cs = self._credit_status.get(cr.credit_id)
+            if prev_cs != cr.status:
+                self._credit_status[cr.credit_id] = cr.status
+                events.append(
+                    (
+                        "trade",
+                        "credit_issued" if prev_cs is None else f"credit_{cr.status.lower()}",
+                        [cr.seller_id, cr.buyer_id],
+                        f"Credit {cr.credit_id}: {cr.buyer_id} owes {cr.seller_id} {cr.amount_gold}g ({cr.status})",
+                        cr.model_dump(mode="json", by_alias=True),
+                    )
+                )
+
         # Projects
         for pr in snap.projects:
             cur_ps = (pr.status, pr.progress_points)
@@ -879,8 +896,12 @@ def build_compact_state_payload(snap: WorldSnapshot) -> dict[str, Any]:
             "inflationIndex": snap.market.inflation_index,
             "treasuryGold": snap.market.treasury_gold,
             "totalExternalExportsGold": snap.market.total_external_exports_gold,
+            "totalExternalImportsGold": snap.market.total_external_imports_gold,
             "totalExternalSinksGold": snap.market.total_external_sinks_gold,
+            "totalTaxCollectedGold": snap.market.total_tax_collected_gold,
             "totalMoneySupplyGold": snap.market.total_money_supply_gold,
+            "caravanBoomItems": list(snap.market.caravan_boom_items),
+            "caravanGlutItems": list(snap.market.caravan_glut_items),
             "activeModifiers": list(snap.market.active_modifiers),
             "prices": {
                 k: {
@@ -888,6 +909,8 @@ def build_compact_state_payload(snap: WorldSnapshot) -> dict[str, Any]:
                     "current": v.current_price,
                     "supply": v.village_supply,
                     "demand": v.recent_demand,
+                    "unmet": v.unmet_demand,
+                    "caravan": v.caravan_demand_tag,
                     "trend": v.trend,
                 }
                 for k, v in snap.market.prices.items()
@@ -908,6 +931,8 @@ def build_compact_state_payload(snap: WorldSnapshot) -> dict[str, Any]:
                 "reputation": v.reputation,
                 "craftXp": v.craft_xp,
                 "craftMasteryTier": v.craft_mastery_tier,
+                "shopCondition": v.shop_condition,
+                "clothingWear": v.clothing_wear,
                 "needs": v.needs.model_dump(mode="json", by_alias=True),
                 "inventory": dict(v.inventory),
                 "wants": [w.model_dump(mode="json", by_alias=True) for w in v.wants],
@@ -938,6 +963,7 @@ def build_compact_state_payload(snap: WorldSnapshot) -> dict[str, Any]:
         "alliances": [a.model_dump(mode="json", by_alias=True) for a in snap.alliances],
         "steward": snap.steward.model_dump(mode="json", by_alias=True) if snap.steward else None,
         "communityLoans": [ln.model_dump(mode="json", by_alias=True) for ln in snap.community_loans],
+        "tradeCredits": [cr.model_dump(mode="json", by_alias=True) for cr in snap.trade_credits],
         "projects": [
             {
                 "id": p.project_id,
@@ -1123,7 +1149,9 @@ class DetailedAuditLogger:
             "inflationIndex": snap.market.inflation_index,
             "treasuryGold": snap.market.treasury_gold,
             "totalExternalExportsGold": snap.market.total_external_exports_gold,
+            "totalExternalImportsGold": snap.market.total_external_imports_gold,
             "totalExternalSinksGold": snap.market.total_external_sinks_gold,
+            "totalTaxCollectedGold": snap.market.total_tax_collected_gold,
             "totalMoneySupplyGold": snap.market.total_money_supply_gold,
             "minWallet": wallets[0] if wallets else 0,
             "maxWallet": wallets[-1] if wallets else 0,

@@ -150,24 +150,25 @@ def test_b3_upper_levy_tiers_pragmatic_rival_wholesale_and_relaxed_loans() -> No
     vs, mkt = _fresh_world()
     for v in vs.values():
         v.gold = 50
-    vs["nora-innkeeper"].gold = 1050  # 24g levy
-    vs["priya-potter"].gold = 820  # 16g levy
+    vs["nora-innkeeper"].gold = 1050  # v2.29: 12g wealth tax (>= 1000)
+    vs["priya-potter"].gold = 820     # v2.29: 6g wealth tax (>= 700)
     mkt.treasury_gold = 20
     res = apply_daily_fiscal_policy_and_sinks(market=mkt, villagers=vs, day=5, player_gold=100)
-    assert res["levyCollected"] == 40
-    assert mkt.treasury_gold >= 18
+    assert res["levyCollected"] == 18
+    assert res["externalSink"] == 0
+    assert mkt.treasury_gold == 38
 
     # Pragmatic rival wholesale: 1 order allowed to non-hostile rival (aff=-20, trust=10) with gold < 80
+    # (Use Darius buying his craft input `iron_hinges` from Bram in v2.29 any-producer wholesale)
     vs2, mkt2 = _fresh_world()
-    vs2["nora-innkeeper"].gold = 400
-    vs2["clara-baker"].gold = 50
-    for sid, v in vs2.items():
-        if sid not in ("nora-innkeeper", "clara-baker", "bram-blacksmith"):
-            v.inventory.clear()
+    for _sid, v in vs2.items():
+        v.gold = 20
+        v.inventory.clear()
+    vs2["darius-carpenter"].gold = 300
     vs2["bram-blacksmith"].gold = 25
     vs2["bram-blacksmith"].inventory["iron_hinges"] = 5
     rels: list[RelationshipEdge] = []
-    adjust_directed_relationship(rels, "bram-blacksmith", "nora-innkeeper", delta_affinity=-35, delta_trust=-20)
+    adjust_directed_relationship(rels, "bram-blacksmith", "darius-carpenter", delta_affinity=-35, delta_trust=-20)
     notes = run_eatery_wholesale_orders(
         villagers=vs2, market=mkt2, conflicts=[], relationships=rels, day=5, game_minute=600
     )

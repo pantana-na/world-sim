@@ -229,6 +229,10 @@ def build_vocal_delivery_instruction(
         physical_cues.append(f"financially strained (only {villager.gold}g left), careful about coin and favors")
     elif villager.gold >= 220:
         physical_cues.append(f"financially comfortable ({villager.gold}g), confident and self-assured")
+    if villager.shop_condition < 50:
+        physical_cues.append(f"stressed that your workshop is worn down ({villager.shop_condition}%) and needs repair")
+    if villager.clothing_wear < 40:
+        physical_cues.append(f"mildly uncomfortable in worn gear ({villager.clothing_wear}%)")
 
     rel_cue = "Rowan is a neighborly traveler you are still getting to know; stay polite yet grounded."
     if relationship_edge is not None:

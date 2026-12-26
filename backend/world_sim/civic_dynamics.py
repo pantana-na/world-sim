@@ -782,6 +782,14 @@ def compute_holistic_emotion(
                 drivers.append(f"Wealth gap envy near {friendly_entity_name(other_id)}")
                 break
 
+    # 1c. v2.29 Physical workshop condition & clothing wear pressure
+    if villager.shop_condition < 50:
+        target -= 10
+        drivers.append(f"Shop needs repair ({villager.shop_condition}%)")
+    if villager.clothing_wear < 40:
+        target -= 6
+        drivers.append(f"Worn cloak/gear ({villager.clothing_wear}%)")
+
     # 2. Objective progress & frustration
     frustrated_wants = [w for w in villager.wants if w.status == "FRUSTRATED"]
     if frustrated_wants:
@@ -1019,6 +1027,21 @@ def compute_emotion_objective_behavior_detour(
 # 4. Trade Consequences (Boycotts, Hostile Embargoes, Rival Surcharges, Ally Discounts)
 # =============================================================================
 
+def is_item_export_restricted_by_quota(
+    conflicts: list[VillageConflict] | None,
+    item_id: str,
+    day: int | None = None,
+) -> bool:
+    """Return True if an active SHARED_RESOURCE_QUOTA binding council policy covers `item_id` (v2.29)."""
+    for c in conflicts or ():
+        if not is_policy_active(c, day):
+            continue
+        p_code, affected_items, _expires = resolve_policy_fields(c)
+        if p_code == "SHARED_RESOURCE_QUOTA" and (not affected_items or item_id in affected_items):
+            return True
+    return False
+
+
 def evaluate_trade_relationship_policy(
     *,
     buyer_id: str,
@@ -1031,6 +1054,7 @@ def evaluate_trade_relationship_policy(
     alliances: list[AlliancePact] | None = None,
     player_reputation: int = 50,
     day: int | None = None,
+    base_item_price: int | None = None,
 ) -> tuple[bool, int, str | None]:
     """Return (allowed, adjusted_unit_price, policy_reason) linking conflicts & directed relationships to market trades."""
     # v2.15/v2.16/v2.26 (6A): Check the NPC's directed view of the counterparty (when Rowan sells to an NPC,
@@ -1058,6 +1082,22 @@ def evaluate_trade_relationship_policy(
     in_same_coalition = any(
         buyer_id in a.member_ids and seller_id in a.member_ids for a in (alliances or [])
     )
+
+    # 1b. v2.29 Coalition bloc embargo: if every member of seller's alliance views counterparty as rival/hostile
+    #     and at least one member is outright HOSTILE (<= -35), the whole bloc refuses trade.
+    if not in_same_coalition:
+        for pact in alliances or ():
+            if evaluator_id in pact.member_ids and counterparty_id not in pact.member_ids and len(pact.member_ids) >= 2:
+                member_affs = [lookup_directed_affinity(relationships, mid, counterparty_id) for mid in pact.member_ids]
+                if all(a <= RIVAL_AFFINITY_THRESHOLD for a in member_affs) and any(
+                    a <= HOSTILE_AFFINITY_THRESHOLD for a in member_affs
+                ):
+                    return (
+                        False,
+                        base_unit_price,
+                        f"Coalition Embargo ({pact.name}): bloc refuses trade with hostile {friendly_entity_name(counterparty_id)}.",
+                    )
+
     for c in conflicts:
         if c.status == "ESCALATING" and c.tension >= OPEN_CONFLICT_TENSION_THRESHOLD:
             opposing = (buyer_id in c.side_a_ids and seller_id in c.side_b_ids) or (
@@ -1073,6 +1113,28 @@ def evaluate_trade_relationship_policy(
                     base_unit_price,
                     f"OPEN CONFLICT embargo ({c.title}): {friendly_entity_name(evaluator_id)} refuses to trade with opposing faction member {friendly_entity_name(counterparty_id)}.",
                 )
+
+    # 2b. v2.29 Coalition solidarity tariff (+25%): if an ally of seller is in OPEN_CONFLICT with counterparty
+    coalition_tariff = False
+    coalition_tariff_reason: str | None = None
+    if not in_same_coalition and not open_conflict_surcharge:
+        for pact in alliances or ():
+            if evaluator_id not in pact.member_ids or counterparty_id in pact.member_ids:
+                continue
+            ally_ids = [mid for mid in pact.member_ids if mid != evaluator_id]
+            for c in conflicts:
+                if c.status == "ESCALATING" and c.tension >= OPEN_CONFLICT_TENSION_THRESHOLD:
+                    for aid in ally_ids:
+                        if (counterparty_id in c.side_a_ids and aid in c.side_b_ids) or (
+                            counterparty_id in c.side_b_ids and aid in c.side_a_ids
+                        ):
+                            coalition_tariff = True
+                            coalition_tariff_reason = f"+25% coalition solidarity tariff ({pact.name} vs {c.title})"
+                            break
+                if coalition_tariff:
+                    break
+            if coalition_tariff:
+                break
 
     # 3. NPC-to-NPC Rival Boycott (-10..-34) — v2.26 REAL-V225-01:
     #    - trust < 25: full lockout (unless allied)
@@ -1096,6 +1158,9 @@ def evaluate_trade_relationship_policy(
         multiplier += 0.15
         bond_lbl = "coalition pact" if in_same_coalition else f"Grudging Respect (trust {seller_trust})"
         reason = f"+15% conflict-tension surcharge ({open_conflict_title}; honored via {bond_lbl})"
+    elif coalition_tariff:
+        multiplier += 0.25
+        reason = coalition_tariff_reason
     elif rival_caution_surcharge:
         multiplier += 0.20
         reason = f"+20% rival caution surcharge (affinity {aff}, trust {seller_trust})"
@@ -1135,6 +1200,23 @@ def evaluate_trade_relationship_policy(
     multiplier += max(-MAX_STACKED_POLICY_DELTA, min(MAX_STACKED_POLICY_DELTA, policy_delta))
 
     adjusted_price = max(2, int(round(base_unit_price * multiplier)))
+    # v2.29: Hard PRICE_CAP (1.20x base) and PRICE_FLOOR (0.95x base) clamps on local trades.
+    if base_item_price is not None and base_item_price > 0:
+        has_cap = False
+        has_floor = False
+        for c in conflicts:
+            if not is_policy_active(c, day):
+                continue
+            p_code, affected_items, _expires = resolve_policy_fields(c)
+            applies = (not affected_items and c.category in ("PRICING", "RESOURCE")) or (item_id in affected_items)
+            if p_code == "PRICE_CAP" and (applies or c.category == "PRICING"):
+                has_cap = True
+            elif p_code == "PRICE_FLOOR" and (applies or c.category == "PRICING"):
+                has_floor = True
+        if has_cap:
+            adjusted_price = min(adjusted_price, max(2, int(round(base_item_price * 1.20))))
+        if has_floor and not has_cap:
+            adjusted_price = max(adjusted_price, max(2, int(round(base_item_price * 0.95))))
     return True, adjusted_price, reason
 
 

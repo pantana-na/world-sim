@@ -81,6 +81,7 @@ def test_evening_inn_meal_buys_hearth_stew_before_nibbling_pocket_berries() -> N
     bram.needs.hunger = 30
     bram_start = bram.gold
     nora_start = nora.gold
+    tr_start = market.treasury_gold
 
     msg = settle_villager_meal(
         villager=bram, villagers=villagers, market=market, day=3, game_minute=1140
@@ -88,7 +89,7 @@ def test_evening_inn_meal_buys_hearth_stew_before_nibbling_pocket_berries() -> N
     assert msg is not None and "Lantern Hearth Stew" in msg
     assert bram.gold < bram_start
     assert nora.gold > nora_start
-    assert bram.gold + nora.gold == bram_start + nora_start
+    assert bram.gold + nora.gold + market.treasury_gold == bram_start + nora_start + tr_start
     assert bram.inventory["wild_berries"] == 2  # preserved pocket berries and bought hot stew!
 
 
@@ -105,10 +106,15 @@ def test_daily_consumable_and_craft_usage_circulates_stock() -> None:
     clara.inventory.pop("chamomile_tea", None)
     clara.inventory["wild_berries"] = 2
     clara.inventory["rosemary_sourdough"] = 4
-    msg2 = consume_villager_daily_items(clara)
-    assert msg2 is not None and "Wild Meadow Berries" in msg2
+    # v2.29: wild_berries now boosts production inside produce_villager_work_item (not consume_villager_daily_items)
+    from world_sim.living_world import produce_villager_work_item
+    from world_sim.models import ActivityType
+
+    clara.activity = ActivityType.WORKING
+    clara.current_zone = clara.work_zone
+    produce_villager_work_item(clara, day=2)
     assert clara.inventory["wild_berries"] == 1
-    assert clara.inventory["rosemary_sourdough"] == 5
+    assert clara.inventory["rosemary_sourdough"] == 6  # +1 base + 1 input bonus
 
 
 def test_emergent_low_cash_want_clears_after_recovery_and_can_retrigger() -> None:

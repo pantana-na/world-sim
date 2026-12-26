@@ -142,16 +142,17 @@ def test_v217_energy_16_override_and_stipend_thresholds() -> None:
     detoured, _ = maybe_apply_need_detour(priya, 600)
     assert detoured is True
 
-    # Lowered stipend threshold (12g) fires FAIR_TRADE_REBATE stipend (4g)
+    # v2.29: Stipend preserves 18g Treasury reserve (fires at treasury >= 22g)
     seed_villager_economy_and_wants(vs)
     mkt = create_initial_market(vs)
-    mkt.treasury_gold = 12
+    mkt.treasury_gold = 22
     vs["owen-librarian"].gold = 25
     res = apply_daily_fiscal_policy_and_sinks(
         market=mkt, villagers=vs, day=5, steward_policy_code="FAIR_TRADE_REBATE", player_gold=100
     )
     assert res["stipendsPaid"] == 4
     assert vs["owen-librarian"].gold == 29
+    assert mkt.treasury_gold == 18
 
 
 @settings(max_examples=30)

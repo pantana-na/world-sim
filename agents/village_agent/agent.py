@@ -282,6 +282,8 @@ def _format_world_context_block(world_context: WorldContextBrief | None) -> str:
         lines.append(f"Economic Standing & Inequality: {world_context.wealth_standing_summary}")
     if world_context.recent_meal_summary:
         lines.append(f"Most Recent Meal: {world_context.recent_meal_summary}")
+    if world_context.economy_status_summary:
+        lines.append(f"Workshop, Supply & Trade Status: {world_context.economy_status_summary}")
     if world_context.market_summary:
         lines.append(f"Live Market Prices: {world_context.market_summary}")
     if world_context.core_interests:
@@ -1697,7 +1699,7 @@ class VillageCognitiveClient:
             "(The Willowbrook Tattler / Chronicle). Rewrite yesterday's verified village facts into a snappy, "
             "charming, PG-rated gossip-rag edition that reads great aloud via TTS!\n"
             "Rules:\n"
-            "- STRICTLY GROUNDED: Every name, gold amount, price, rivalry, vote, loan, and quote MUST come from the supplied facts. Never invent events.\n"
+            "- STRICTLY GROUNDED: Every name, gold amount, price, rivalry, vote, loan, credit tab, tax/tariff, import/export, mastery rank, and quote MUST come from the supplied facts. Never invent events.\n"
             "- Tone: Playful cozy tabloid — witty puns, lively curiosity, gentle eyebrow-raises, zero cruelty or profanity.\n"
             "- Keep sentences crisp and spoken-friendly for audio narration (no raw JSON, no URLs, no hashtags).\n"
             "- Return ONLY a JSON object with keys: "

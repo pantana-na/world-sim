@@ -6,6 +6,7 @@ import re
 import uuid
 from collections import Counter
 from datetime import UTC, datetime
+from typing import Any
 
 from world_sim.models import (
     ActivityType,
@@ -327,11 +328,41 @@ def upsert_villager_belief(
     return created, debunked_source
 
 
+CRAFT_INPUT_RECIPES: dict[str, tuple[str, ...]] = {
+    # v2.29: Soft-required inputs using existing 10 items. Consuming 1 listed input upgrades base 1 -> 2 output.
+    "tariq-farmer": ("iron_hinges",),       # Primary extractor; tool input gives bonus batch
+    "mateo-fisher": ("oak_planks",),        # Primary extractor; dock/net wood gives bonus batch
+    "clara-baker": ("wild_berries", "oak_planks"),
+    "nora-innkeeper": ("river_trout", "wild_berries"),
+    "bram-blacksmith": ("oak_planks",),
+    "darius-carpenter": ("iron_hinges",),
+    "elena-tailor": ("chamomile_tea",),
+    "priya-potter": ("oak_planks", "iron_hinges"),
+    "mei-herbalist": ("wild_berries",),
+    "owen-librarian": ("linen_cloaks", "glazed_lanterns"),
+}
+
+PRIMARY_EXTRACTOR_IDS: frozenset[str] = frozenset({"tariq-farmer", "mateo-fisher"})
+SHOP_REPAIR_ITEMS: tuple[str, ...] = ("oak_planks", "iron_hinges", "glazed_lanterns")
+
+
 def produce_villager_work_item(
     villager: VillagerState,
     weather_condition: WeatherType | None = None,
+    *,
+    day: int | None = None,
+    save_roll: int | None = None,
+    meta_out: dict[str, Any] | None = None,
 ) -> str | None:
-    """Craft/harvest 1 unit (+1 weather-driven bonus when stock <= 4) during WORKING blocks (bounded <= 8)."""
+    """Craft/harvest 1 base unit (+1 with soft-required input or primary-extractor weather bonus), bounded <= 8.
+
+    v2.29 rules:
+    - Always produces at least 1 unit without inputs (zero embargo deadlocks).
+    - If `shop_condition < 50`, output is capped at base 1 (degraded workshop) until repaired.
+    - Otherwise, consuming 1 listed craft input yields +1 bonus output (2 total); `GRANDMASTER` artisans
+      have a deterministic 25% input-save efficiency chance (`(day + craft_xp + cur_qty) % 4 == 0` unless `save_roll` given).
+    - Primary extractors (Tariq, Mateo) also receive +1 on favorable weather when stock <= 4 if no input was used.
+    """
     if villager.activity != ActivityType.WORKING or villager.current_zone != villager.work_zone:
         return None
     item_id = VILLAGER_SIGNATURE_ITEM.get(villager.id)
@@ -340,22 +371,47 @@ def produce_villager_work_item(
     cur_qty = villager.inventory.get(item_id, 0)
     if cur_qty >= MAX_VILLAGER_ITEM_STOCK:
         return None
+
     bonus = 0
-    if cur_qty <= 4 and weather_condition is not None:
-        if weather_condition in (WeatherType.SUNNY, WeatherType.BREEZY) and villager.id in (
-            "tariq-farmer",
-            "mateo-fisher",
-            "mei-herbalist",
-        ):
+    consumed_input: str | None = None
+    saved_input = False
+    shop_degraded = villager.shop_condition < 50
+
+    if not shop_degraded and cur_qty <= MAX_VILLAGER_ITEM_STOCK - 2:
+        for inp in CRAFT_INPUT_RECIPES.get(villager.id, ()):
+            if villager.inventory.get(inp, 0) >= 1:
+                roll = ((day or 1) + villager.craft_xp + cur_qty) if save_roll is None else save_roll
+                if villager.craft_mastery_tier == "GRANDMASTER" and (roll % 4) == 0:
+                    saved_input = True
+                else:
+                    villager.inventory[inp] -= 1
+                    if villager.inventory[inp] <= 0:
+                        del villager.inventory[inp]
+                    consumed_input = inp
+                bonus = 1
+                break
+
+    if not shop_degraded and bonus == 0 and cur_qty <= 4 and weather_condition is not None:
+        if weather_condition in (WeatherType.SUNNY, WeatherType.BREEZY) and villager.id == "tariq-farmer":
             bonus = 1
-        elif weather_condition in (WeatherType.RAIN, WeatherType.THUNDERSTORM) and villager.id in (
-            "bram-blacksmith",
-            "darius-carpenter",
-            "elena-tailor",
-            "priya-potter",
-        ):
+        elif weather_condition in (WeatherType.BREEZY, WeatherType.RAIN, WeatherType.FOG) and villager.id == "mateo-fisher":
             bonus = 1
-    villager.inventory[item_id] = min(MAX_VILLAGER_ITEM_STOCK, cur_qty + 1 + bonus)
+
+    produced_qty = min(MAX_VILLAGER_ITEM_STOCK, cur_qty + 1 + bonus) - cur_qty
+    villager.inventory[item_id] = cur_qty + produced_qty
+    if day is not None and day > 0:
+        villager.last_crafted_day = day
+    if meta_out is not None:
+        meta_out.update(
+            {
+                "itemId": item_id,
+                "quantity": produced_qty,
+                "usedInput": consumed_input is not None or saved_input,
+                "consumedInput": consumed_input,
+                "savedInput": saved_input,
+                "shopDegraded": shop_degraded,
+            }
+        )
     return item_id
 
 
@@ -865,6 +921,10 @@ def tick_villager_needs(villager: VillagerState, minutes_delta: int, *, tick_ind
         insp_drain = (1 if tick_index % 2 == 0 else 0) if step == 1 else max(1, (step + 1) // 2)
         n.social = clamp_need(n.social - soc_drain)
         n.inspiration = clamp_need(n.inspiration - insp_drain)
+    elif villager.activity == ActivityType.SHOPPING:
+        n.energy = clamp_need(n.energy - max(1, step // 4))
+        n.hunger = clamp_need(n.hunger - (step // 4))
+        n.social = clamp_need(n.social + (1 if tick_index % 4 == 0 else 0))
     else:
         n.energy = clamp_need(n.energy - max(1, step // 4))
         n.hunger = clamp_need(n.hunger - (step // 4))

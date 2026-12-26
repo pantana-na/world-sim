@@ -17,6 +17,7 @@ export type ActivityType =
   | 'WALKING'
   | 'WORKING'
   | 'EATING'
+  | 'SHOPPING'
   | 'SOCIALIZING'
   | 'REFLECTING'
   | 'IDLE';
@@ -156,6 +157,8 @@ export interface MarketPriceEntry {
   maxPrice: number;
   villageSupply: number;
   recentDemand: number;
+  unmetDemand?: number;
+  caravanDemandTag?: 'BOOM' | 'GLUT' | 'NORMAL';
   trend: 'RISING' | 'FALLING' | 'STABLE';
 }
 
@@ -169,7 +172,7 @@ export interface TradeTransaction {
   quantity: number;
   unitPrice: number;
   totalGold: number;
-  kind: 'NPC_TRADE' | 'MEAL' | 'PLAYER_BUY' | 'PLAYER_SELL' | 'WHOLESALE' | 'BARTER' | 'EXPORT';
+  kind: 'NPC_TRADE' | 'MEAL' | 'PLAYER_BUY' | 'PLAYER_SELL' | 'WHOLESALE' | 'BARTER' | 'EXPORT' | 'IMPORT' | 'CREDIT';
   note?: string | null;
 }
 
@@ -180,8 +183,12 @@ export interface MarketState {
   inflationIndex: number;
   treasuryGold?: number;
   totalExternalExportsGold?: number;
+  totalExternalImportsGold?: number;
   totalExternalSinksGold?: number;
+  totalTaxCollectedGold?: number;
   totalMoneySupplyGold?: number;
+  caravanBoomItems?: string[];
+  caravanGlutItems?: string[];
   activeModifiers?: string[];
 }
 
@@ -286,6 +293,8 @@ export interface VillagerState {
   craftXp?: number;
   seasonCraftXp?: number;
   craftMasteryTier?: 'APPRENTICE' | 'JOURNEYMAN' | 'MASTER' | 'GRANDMASTER';
+  shopCondition?: number;
+  clothingWear?: number;
   inventory?: Record<string, number>;
   knownGossip?: string[];
   beliefs?: VillagerBelief[];
@@ -397,6 +406,18 @@ export interface WorldSnapshot {
   alliances?: AlliancePact[];
   steward?: StewardTerm | null;
   communityLoans?: CommunityLoan[];
+  tradeCredits?: Array<{
+    creditId: string;
+    sellerId: string;
+    buyerId: string;
+    itemId: string;
+    quantity: number;
+    amountGold: number;
+    issuedDay: number;
+    dueDay: number;
+    repaidDay?: number | null;
+    status: 'ACTIVE' | 'REPAID' | 'DEFAULTED';
+  }>;
   harvestFair?: HarvestFairResult | null;
   artisanChampionId?: string | null;
   artisanChampionName?: string | null;

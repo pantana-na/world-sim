@@ -30,13 +30,15 @@ def test_weather_driven_harvest_and_storm_rush_yields() -> None:
     produce_villager_work_item(tariq, weather_condition=WeatherType.SUNNY)
     assert tariq.inventory["wild_berries"] == 5  # +1 base + 1 sunny bonus!
 
-    # Thunderstorm rush crafting bonus for indoor repair craftsman (Bram) when stock <= 4
+    # v2.29: Craft bonus for Bram requires his soft-required input (oak_planks), not weather alone
     bram = villagers["bram-blacksmith"]
     bram.activity = ActivityType.WORKING
     bram.current_zone = bram.work_zone
     bram.inventory["iron_hinges"] = 2
-    produce_villager_work_item(bram, weather_condition=WeatherType.THUNDERSTORM)
-    assert bram.inventory["iron_hinges"] == 4  # +1 base + 1 storm rush bonus!
+    bram.inventory["oak_planks"] = 1
+    produce_villager_work_item(bram, weather_condition=WeatherType.THUNDERSTORM, day=3)
+    assert bram.inventory["iron_hinges"] == 4  # +1 base + 1 input bonus!
+    assert "oak_planks" not in bram.inventory
 
 
 def test_dual_channel_wholesale_covers_bram_and_mei_and_prioritizes_storm_rush() -> None:
@@ -44,10 +46,10 @@ def test_dual_channel_wholesale_covers_bram_and_mei_and_prioritizes_storm_rush()
     market = create_initial_market(villagers)
     villagers["clara-baker"].gold = 220
     villagers["nora-innkeeper"].gold = 220
-    # Make Bram and Mei the lowest-cash artisans while Nora is hostile to Bram & Clara is hostile to Mei
+    # v2.29: Any-producer wholesale routes iron_hinges -> Darius (not Nora) and chamomile_tea -> Elena (not Clara)
     for v in villagers.values():
-        if v.id not in ("clara-baker", "nora-innkeeper"):
-            v.gold = 95
+        v.inventory.clear()
+        v.gold = 120
     villagers["bram-blacksmith"].gold = 8
     villagers["bram-blacksmith"].inventory["iron_hinges"] = 7
     villagers["mei-herbalist"].gold = 10
@@ -56,7 +58,7 @@ def test_dual_channel_wholesale_covers_bram_and_mei_and_prioritizes_storm_rush()
         RelationshipEdge(sourceId="bram-blacksmith", targetId="nora-innkeeper", affinity=-50, label="Rival", hostilityTier="HOSTILE"),
         RelationshipEdge(sourceId="clara-baker", targetId="mei-herbalist", affinity=-50, label="Rival", hostilityTier="HOSTILE"),
     ]
-    before = sum(v.gold for v in villagers.values())
+    before = sum(v.gold for v in villagers.values()) + market.treasury_gold
     notes = run_eatery_wholesale_orders(
         villagers=villagers,
         market=market,
@@ -66,9 +68,9 @@ def test_dual_channel_wholesale_covers_bram_and_mei_and_prioritizes_storm_rush()
         game_minute=720,
         weather_condition=WeatherType.THUNDERSTORM,
     )
-    assert sum(v.gold for v in villagers.values()) == before
-    assert villagers["bram-blacksmith"].gold > 8  # Clara bought oven hardware from Bram!
-    assert villagers["mei-herbalist"].gold > 10  # Nora bought herbal tea from Mei!
+    assert sum(v.gold for v in villagers.values()) + market.treasury_gold == before
+    assert villagers["bram-blacksmith"].gold > 8  # Darius bought iron_hinges from Bram!
+    assert villagers["mei-herbalist"].gold > 10  # Elena bought chamomile_tea from Mei!
     assert len(notes) >= 2
 
 

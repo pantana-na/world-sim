@@ -252,7 +252,7 @@ class VertexMemoryBankRestClient:
             return False
         # v2.28: Use `directMemoriesSource` on `memories:generate` so already-summarized third-person
         # simulation facts are NOT discarded by default user-preference topic filters while still
-        # triggering Memory Bank consolidation (gemini-3.5-flash) and embedding (text-embedding-005).
+        # triggering Memory Bank consolidation (gemini-4-hydrogen @ global) and embedding (text-embedding-005).
         payload: dict[str, Any] = {
             "scope": {
                 "run_id": run_id,

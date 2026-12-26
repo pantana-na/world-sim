@@ -145,7 +145,7 @@ variable "memory_bank_location" {
 }
 
 variable "memory_bank_agent_engine_id" {
-  description = "ReasoningEngine ID or full resource name provisioned for Memory Bank (via scripts/provision-memory-bank.sh)."
+  description = "ReasoningEngine ID or full resource name provisioned for Memory Bank (via scripts/provision_memory_bank.py)."
   type        = string
   default     = ""
 }

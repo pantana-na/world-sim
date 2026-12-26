@@ -339,7 +339,7 @@ Copy [`.env.example`](./.env.example) → `.env` (never commit `.env`).
 | `DETAILED_AUDIT_LOG_MAX_PROMPT_CHARS` | `16000` | Per-field truncation cap (`500..100000`); records original char length + `truncated` flag. |
 | `MEMORY_BANK_ENABLED` | `false` (`true` on nonprod Cloud Run) | Enable standalone **Vertex AI Agent Engine Memory Bank** (`v2.28`) for long-term cross-language semantic recall scoped by `(run_id, villager_id)` (instant zero-leak reset isolation). |
 | `MEMORY_BANK_LOCATION` | `asia-southeast1` | Region hosting the Vertex AI Reasoning Engine Memory Bank resource (co-located with Cloud Run). |
-| `MEMORY_BANK_AGENT_ENGINE_ID` | `""` (`2633717376616497152` on nonprod) | Reasoning Engine ID or full resource name provisioned via `scripts/provision_memory_bank.py` (`gemini-3.5-flash` extraction + `text-embedding-005` similarity search). |
+| `MEMORY_BANK_AGENT_ENGINE_ID` | `""` (`2633717376616497152` on nonprod) | Reasoning Engine ID or full resource name provisioned via `scripts/provision_memory_bank.py` (`gemini-4-hydrogen` @ `global` consolidation + `text-embedding-005` @ `asia-southeast1` similarity search; thinking level is managed by Vertex AI). |
 | `MEMORY_BANK_TIMEOUT_SEC` | `4.0` | Per-request timeout (`0.5..15.0s`) with 60s circuit breaker after 5 consecutive errors (falls back cleanly to RAM/Firestore recency cache). |
 | `MEMORY_BANK_TOP_K` | `5` | Default top-K semantic memories retrieved (`1..12`). |
 | `DISABLE_BG_LOOP` | `false` | Set `true` in unit tests to disable the 2 Hz background loop. |

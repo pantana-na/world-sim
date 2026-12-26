@@ -1,4 +1,4 @@
-# World-Sim: Willowbrook — 2D AI Village Life Simulation (`v2.27`)
+# World-Sim: Willowbrook — 2D AI Village Life Simulation (`v2.28`)
 
 An always-on, autonomous **2D AI Village Life Simulation** powered by **Phaser 3 + React 18 / Vite / TypeScript** on the frontend and **FastAPI (REST, SSE & WebSockets) + Google ADK 2.0 / Gemini 4 Hydrogen (`gemini-4-hydrogen`) + Vertex AI Gemini Live (`gemini-3.8-live`) + Gemini TTS (`gemini-3.8-flash-tts`)** on the backend. Built under the **3-Phase AI-SDLC**, **Google Cloud Well-Architected Framework (WAF 6 Pillars)**, and **Google Secure AI Framework (SAIF 2.0)**.
 
@@ -26,7 +26,7 @@ An always-on, autonomous **2D AI Village Life Simulation** powered by **Phaser 3
 - **Cloud Run Service:** `world-sim-gateway-nonprod` (`min_instances=1`, `max_instances=1`, `--no-cpu-throttling` / `cpu_idle=false`, `1 vCPU / 1 GiB`, `timeout=3600s`)
 - **Zero-Trust Auth:** Pattern 1B **Direct Cloud Run IAP** (zero `allUsers` / `allAuthenticatedUsers`). Programmatic agents authenticate via ADC-signed JWTs (`sa-world-sim-agent-nonprod@world-sim-np-202612.iam.gserviceaccount.com`).
 - **Storage:** Google Cloud Firestore (Native, `(default)` database) in GCP; SQLite (`./data/world_sim.sqlite3`) for local development.
-- **Repository:** `pantana-na/world-sim` (`main` branch, PR-only merges; latest release `v2.27`).
+- **Repository:** `pantana-na/world-sim` (`main` branch, PR-only merges; latest release `v2.28`).
 
 ```text
 Browser (Phaser 3 + React SPA) ──(HTTPS + WSS / IAP)──► Cloud Run Gateway (min=1, max=1, no CPU throttling)
@@ -109,7 +109,7 @@ Total conserved village gold at start is **`1,045g`** (`925g` across 10 villager
 ### 4.3 Economy, Trade & Craft Mastery
 - **Bounded Semi-Open Gold Economy & Exact Ledger (`v2.16`–`v2.23`):** Starts at **`1,045g`** across Rowan (`100g`), 10 villagers (`925g`), and the **Village Treasury (`20g` seed)**, obeying the exact accounting invariant: `sum(villagers) + player + treasury == 1,045 + totalExternalExportsGold - totalExternalSinksGold`.
   - **External Faucet (Day 4 & Day 8 Caravan Exports):** Each Traveling Caravan purchases surplus artisan/signature goods (leaving `≥ 2` local stock) up to an M1-responsive budget (`75g` if `M1 < 950`, `60g` for `950–1,650`, `35g` for `1,651–1,999`, `15g` for `≥ 2,000`, hard-capped at `2,200g`), roughly **`60g–120g/season`**. `85%` goes to the seller and `15%` (min `2g` if `≥ 10g`) flows into **`Village Treasury`** as stall duty. Logged as `TradeTransaction.kind = "EXPORT"`.
-  - **Village Treasury & Steward Fiscal Policy (Internal, Zero Net M1):** Starts seeded with **`20g`**. At midnight rollover, wealthy shops pay a progressive market levy (`2g` at `≥ 130g`, `4g` at `≥ 220g`, `6g` at `≥ 350g`, `10g` at `≥ 600g`) into `treasuryGold`. Treasury funds active Steward stipends (`FAIR_TRADE_REBATE`: `4g` hardship grant to poorest `< 40g` when treasury `≥ 12g`; `ARTISAN_APPRENTICE_GRANT`: `4g` grant to lowest-XP `< 20` when treasury `≥ 12g`; `HARVEST_FESTIVAL_SPIRIT`: `3g` × 2 after festivals when treasury `≥ 10g`), **Harvest Fair prizes** (`8g` each to Culinary & Artisan Champions when treasury `≥ 16g`, else `4g` each when `≥ 8g`), **Artisan of the Season** (`10g` when treasury `≥ 10g`), and **Guild project completion bonuses** (`4g` × up to 2 lowest-gold contributors, `8g` max).
+  - **Village Treasury & Steward Fiscal Policy (Internal, Zero Net M1):** Starts seeded with **`20g`**. At midnight rollover, wealthy shops pay a progressive market levy (`2g` at `≥ 130g`, `4g` at `≥ 220g`, `6g` at `≥ 350g`, `10g` at `≥ 600g`, `16g` at `≥ 800g`, `24g` at `≥ 1,000g`) into `treasuryGold`. Treasury funds active Steward stipends (`FAIR_TRADE_REBATE`: `4g` hardship grant to poorest `< 40g` when treasury `≥ 12g`; `ARTISAN_APPRENTICE_GRANT`: `4g` grant to lowest-XP `< 20` when treasury `≥ 12g`; `HARVEST_FESTIVAL_SPIRIT`: `3g` × 2 after festivals when treasury `≥ 10g`), **Harvest Fair prizes** (`8g` each when `treasury − 18 ≥ 16g`, else `4g` each when `≥ 8g`), **Artisan of the Season** (`10g` when `treasury − 18 ≥ 10g`, else `5g` when `≥ 5g`), and **Guild project completion bonuses** (`4g` × up to 2 lowest-gold contributors, keeping the **`18g` Treasury floor** intact across all payouts in `v2.28`).
   - **External Sink (Regional Road & Import Levy):** When `M1 > 900g`, midnight rollover drains `3g/day` (`≤ 1,150`), `6g/day` (`≤ 1,500`), `12g/day` (`≤ 1,850`), `22g/day` (`≤ 2,100`), or `35g/day` (`> 2,100`) from `treasuryGold` while **always preserving an `18g` civic award reserve** (even above `M1 = 1,400g`, spilling shortfalls onto wealthy `≥ 250g` shops first up to `12g`, then `180–249g` up to `6g`), keeping total M1 anchored inside the soft **`~800g–2,200g`** band (`v2.27`).
   - **Monetary Coupling:** `recompute_market_prices` applies a gentle multiplier `1.0 + ((M1 - 1045) / 1045) × 0.20` (clamped `0.85×..1.30×`) so expanding money supply gently nudges prices & `inflationIndex` upward.
 - **10-Item Catalog & Dynamic Pricing:**
@@ -153,7 +153,7 @@ Every 10 in-game days forms a repeating season (`season_day = ((day - 1) % 10) +
 - **Rotating Calendar Festivals & Markets (`day ≥ 2`):** Even days cycle through 5 events (*Willowbrook Lantern Festival*, *Artisan Craft & Barter Fair*, *Whispering Park Storytelling Night*, *Mid-Season Harvest & Cider Market*, *Civic Council & Hearth Feast*); odd multiples of 3 (*Days 3, 9, 15, …*) host the *Morning Harvest Market* (`09:00–12:00`).
 - **Days 4 & 8 (each season):** *Silk & Spice Traveling Merchant Caravan* (*Caravan Master Zahra's Guild*) in Town Square (`11:00–16:00`), boosting craft demand and prioritizing zero-recent-sale / lowest-seasonal-XP artisans for exports (`v2.26`).
 - **Day 5 (each season, `12:00`):** Coalition-aware **Village Steward Election** (top 3 reputation candidates + optional Rowan endorsement scaled by credibility tier: `+10` Low `<45`, `+20` Steady `45–74`, `+30` Trusted `≥75`, gated on directed trust `≥40`; incumbent remains in office across Days 11–14 until the next election). Policies: `FAIR_TRADE_REBATE`, `HARVEST_FESTIVAL_SPIRIT` (`+5` social & inspiration per 2h during active festivals), or `ARTISAN_APPRENTICE_GRANT`.
-- **Days 5 & 10 (each season, `18:00`):** *Artisan of the Season* award (`+15` rep, `proud` mood, `+10g` if Treasury `≥ 10g`). Excludes `MEAL` sales, weights `seasonCraftXp × 3`, and applies a `-40 × streak` repeat-winner penalty so it rotates among active crafters (`v2.23`–`v2.25`).
+- **Day 10 (each season, `18:00`):** *Artisan of the Season* award (`+15` rep capped at `85`, `proud` mood, `+10g` if `treasury − 18 ≥ 10g`). Excludes `MEAL` sales, weights `seasonCraftXp × 3`, caps the wealth bonus at `min(30, gold // 10)`, and applies a cumulative recent-win penalty (`-30 × wins` in the persisted 6-entry `artisanChampionHistory`, plus `-20` for the immediately prior winner) so it rotates fairly (`v2.28`).
 - **Day 7 (each season, `14:00`):** *Seasonal Harvest Fair & Craft Contest* crowning Culinary & Artisan Champions. Active Harvest Fair & Artisan champions hold a **10-day seasonal prestige buff** (`+1g` signature non-ally retail bonus, wholesale/buyer tie-break priority, and `Seasonal Fair Standing` prompt context, `v2.26`).
 - **Typed Binding Council Policies (`v2.26`):** Settled Town Council votes assign a typed `policyCode` (`PRICE_CAP`, `PRICE_FLOOR`, `STALL_TOLL_SHARE`, `SHARED_RESOURCE_QUOTA`, `PEACE_ACCORD_TRUCE`, `RUMOR_ACCOUNTABILITY`, `COMPROMISE_MODERATE`), `policyAffectedItems`, and a **10-day `policyExpiresDay`** (with deterministic legacy backfill, `±20%` stacked price-delta cap, and UI badge + expiry).
 - **Cooperative Guild Projects:** 4 rotating landmark builds per season (*Willow Creek Footbridge*, *Starlight Square Lantern Canopy*, *Starlight Library Observatory Dome*, *Willowbrook Harvest Granary Annex*; `14–16` points, `180m` NPC cooldown, split builder wages; Season 2+ auto-cycles with `-s{season_num}` IDs, rolling cap `8`).
@@ -321,7 +321,7 @@ Copy [`.env.example`](./.env.example) → `.env` (never commit `.env`).
 | `MODEL_ORCHESTRATOR` | `gemini-4-hydrogen` | Primary Gemini 4 model ID. |
 | `MODEL_REGIONAL_FALLBACK` | `gemini-4-argon` | Regional fallback model ID. |
 | `THINKING_LEVEL_DIALOGUE` | `LOW` | `LOW`, `MEDIUM`, `HIGH`, or `XHIGH`. |
-| `MODEL_MAX_OUTPUT_TOKENS` | `1024` | Clamped `256..2048`. |
+| `MODEL_MAX_OUTPUT_TOKENS` | `1536` | Clamped `256..4096`. |
 | `GEMINI_TTS_MODEL` | `gemini-3.8-flash-tts` | Primary TTS model (`GEMINI_TTS_FALLBACK_MODEL=gemini-3.8-flash-lite-tts`). |
 | `GEMINI_LIVE_MODEL` | `gemini-3.8-live` | Primary Vertex AI Gemini Live model (`v2.25`). |
 | `GEMINI_LIVE_LOCATION` | `asia-south1` | Closest GA Vertex AI region for `gemini-3.8-live` (fallback `GEMINI_LIVE_FALLBACK_MODEL=gemini-live-2.5-flash-native-audio` @ `GEMINI_LIVE_FALLBACK_LOCATION=global`). |
@@ -337,6 +337,11 @@ Copy [`.env.example`](./.env.example) → `.env` (never commit `.env`).
 | `DETAILED_AUDIT_LOG_INCLUDE_PROMPTS` | `true` | Store full post-DLP-sanitized `systemPrompt`, `userPrompt`, and `rawResponse`. |
 | `DETAILED_AUDIT_LOG_SNAPSHOT_INTERVAL_MINUTES` | `60` | In-game minutes between periodic full `state_snapshot` docs (`0` disables). |
 | `DETAILED_AUDIT_LOG_MAX_PROMPT_CHARS` | `16000` | Per-field truncation cap (`500..100000`); records original char length + `truncated` flag. |
+| `MEMORY_BANK_ENABLED` | `false` (`true` on nonprod Cloud Run) | Enable standalone **Vertex AI Agent Engine Memory Bank** (`v2.28`) for long-term cross-language semantic recall scoped by `(run_id, villager_id)` (instant zero-leak reset isolation). |
+| `MEMORY_BANK_LOCATION` | `asia-southeast1` | Region hosting the Vertex AI Reasoning Engine Memory Bank resource (co-located with Cloud Run). |
+| `MEMORY_BANK_AGENT_ENGINE_ID` | `""` (`2633717376616497152` on nonprod) | Reasoning Engine ID or full resource name provisioned via `scripts/provision_memory_bank.py` (`gemini-3.5-flash` extraction + `text-embedding-005` similarity search). |
+| `MEMORY_BANK_TIMEOUT_SEC` | `4.0` | Per-request timeout (`0.5..15.0s`) with 60s circuit breaker after 5 consecutive errors (falls back cleanly to RAM/Firestore recency cache). |
+| `MEMORY_BANK_TOP_K` | `5` | Default top-K semantic memories retrieved (`1..12`). |
 | `DISABLE_BG_LOOP` | `false` | Set `true` in unit tests to disable the 2 Hz background loop. |
 | `NONPROD_MIN_INSTANCES` / `NONPROD_MAX_INSTANCES` | `1` / `1` | Non-prod Cloud Run scaling (always-on single-writer). |
 | `PROD_MIN_INSTANCES` / `PROD_MAX_INSTANCES` | `1` / `1` | Prod Cloud Run scaling. |
@@ -483,9 +488,9 @@ SHA="$(git rev-parse --short HEAD)"
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 gcloud builds submit --config=cloudbuild.yaml \
   --project=world-sim-np-202612 --region=asia-southeast1 \
-  --substitutions="_BUILD_TAG=v227-${SHA},_MERGED_BRANCH=${BRANCH}" .
+  --substitutions="_BUILD_TAG=v228-${SHA},_MERGED_BRANCH=${BRANCH}" .
 ```
-*(Current verified baseline: `259` Python unit + Hypothesis PBT tests, `32` Frontend Vitest tests, `6/6 + 2/2 + 2/2` evals, `10/10` strict Google Cloud WAF/SAIF audit. Note: Cloud Build Step 9 `7-post-merge-spanner-graph-sync` returns an expected `404` while external Spanner MCP is offline; verify Steps 0–8 pass and confirm the new Cloud Run revision at `100%` traffic.)*
+*(Current verified baseline: `268` Python unit + Hypothesis PBT tests, `32` Frontend Vitest tests, `6/6 + 2/2 + 2/2` evals, `10/10` strict Google Cloud WAF/SAIF audit. Note: Cloud Build Step 9 `7-post-merge-spanner-graph-sync` returns an expected `404` while external Spanner MCP is offline; verify Steps 0–8 pass and confirm the new Cloud Run revision at `100%` traffic.)*
 For provisioning a brand-new GCP project, run `./scripts/bootstrap-gcp-project.sh` and apply `terraform/` (which configures Pattern 1B Direct IAP, `min_instance_count=1`, `max_instance_count=1`, `cpu_idle=false`, and `timeout=3600s`). Never push directly to `main` or promote to `prod` without a reviewed PR and `GATE_3_PROD_DEPLOY`.
 
 ---

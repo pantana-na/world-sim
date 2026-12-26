@@ -1148,10 +1148,17 @@ def sync_conflict_crisis_and_consequences(
     bulletin_board: list[BulletinPost],
     day: int,
     game_minute: int,
+    alliances: list[AlliancePact] | None = None,
 ) -> list[WorldEvent]:
     """Update crisis_level (OPEN_CONFLICT >= 90), active consequences, crisis showdowns & hostile warning bulletins."""
     spawned_events: list[WorldEvent] = []
     market_mods: list[str] = []
+    active_alliances = alliances or []
+
+    def _is_protected_bond(a_id: str, b_id: str, edge_obj: RelationshipEdge | None) -> bool:
+        if edge_obj is not None and edge_obj.trust >= 80:
+            return True
+        return any(a_id in pact.member_ids and b_id in pact.member_ids for pact in active_alliances)
 
     for c in conflicts:
         was_open = c.is_open_conflict
@@ -1186,7 +1193,8 @@ def sync_conflict_crisis_and_consequences(
                 scope_lbl = "all goods" if c.category == "PRICING" else "disputed goods"
                 conseqs.append(f"📈 +25% Crisis Supply Shock on {scope_lbl}")
                 market_mods.append(f"🚨 Crisis Shock (+25% {scope_lbl}): {c.title[:34]}")
-            # v2.14/v2.26 REAL-V225-01: Softened erosion (-4 initial, -1/2h down to -22 floor) to prevent runaway spiral
+            # v2.28 BUG-V227-02: Gradual erosion instead of instant cliff-clamp (max -14/check toward -4,
+            # halved to -7 for active allies or trust >= 80), then -1/check down to -22 floor.
             for a in c.side_a_ids:
                 for b in c.side_b_ids:
                     if a == b:
@@ -1194,11 +1202,13 @@ def sync_conflict_crisis_and_consequences(
                     edge = _find_edge(relationships, a, b)
                     if edge is None or edge.affinity > -4:
                         cur_a = edge.affinity if edge else 15
+                        max_step = 7 if _is_protected_bond(a, b, edge) else 14
+                        drop = min(max_step, cur_a - (-4))
                         adjust_relationship(
                             relationships,
                             a,
                             b,
-                            delta_affinity=(-4 - cur_a),
+                            delta_affinity=-drop,
                             delta_trust=-4,
                             gossip=f"Fractured bond during OPEN CONFLICT: {c.title[:60]}",
                         )
@@ -1227,18 +1237,21 @@ def sync_conflict_crisis_and_consequences(
                 spawned_events.append(evt)
         elif c.crisis_level == "ESCALATING":
             conseqs.append("⚠️ Escalating tensions: opposing-faction bonds erode below Friend")
-            # v2.5: Opposing pairs in ESCALATING conflicts cannot stay cozy Friends (>= 35)!
+            # v2.28 BUG-V227-02: Gradual erosion toward 24 (max -10/check, halved to -5 for allies or trust >= 80)
+            # instead of slamming 100 -> 24 (-76) in a single tick.
             for a in c.side_a_ids:
                 for b in c.side_b_ids:
                     if a == b:
                         continue
                     edge = _find_edge(relationships, a, b)
                     if edge is not None and edge.affinity >= 30:
+                        max_step = 5 if _is_protected_bond(a, b, edge) else 10
+                        drop = min(max_step, edge.affinity - 24)
                         adjust_relationship(
                             relationships,
                             a,
                             b,
-                            delta_affinity=24 - edge.affinity,
+                            delta_affinity=-drop,
                             delta_trust=-4,
                             gossip=f"Strained friendship over {c.title[:60]}",
                         )

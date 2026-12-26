@@ -532,11 +532,13 @@ class StateDiffTracker:
         self._weather_cond: str | None = None
         self._steward_key: tuple[str, int] | None = None
         self._fair_day: int | None = None
+        self._run_id: str | None = None
         self._initialized = False
 
     def prime(self, snap: WorldSnapshot) -> None:
         """Seed tracker baselines from an initial snapshot without emitting spurious diffs."""
         self.reset()
+        self._run_id = snap.run_id
         self._seen_tx_ids = {t.tx_id for t in snap.market.trade_ledger}
         self._seen_bulletin_ids = {p.post_id for p in snap.bulletin_board}
         self._seen_event_ids = {e.event_id for e in snap.active_events}
@@ -576,7 +578,8 @@ class StateDiffTracker:
 
     def diff(self, snap: WorldSnapshot) -> list[tuple[str, str, list[str], str, dict[str, Any]]]:
         """Return `(category, event_type, actor_ids, summary, payload)` tuples for state changes."""
-        if not self._initialized:
+        # v2.28 BUG-V227-01: Never diff across run boundaries (prevents phantom +113 Day 1 reset spikes).
+        if not self._initialized or (self._run_id is not None and snap.run_id and snap.run_id != self._run_id):
             self.prime(snap)
             return []
         events: list[tuple[str, str, list[str], str, dict[str, Any]]] = []

@@ -150,7 +150,8 @@ DEFAULT_VILLAGER_NAMES: dict[str, str] = {
 _TOPIC_STOPWORDS: frozenset[str] = frozenset(
     {
         "about", "after", "again", "always", "around", "before", "being", "clara", "bram", "owen",
-        "tariq", "nora", "could", "doing", "every", "first", "found", "going", "good", "great",
+        "tariq", "nora", "darius", "elena", "mateo", "priya", "rowan", "could", "doing", "every",
+        "first", "found", "going", "good", "great",
         "have", "hello", "here", "just", "know", "like", "little", "looks", "make", "might",
         "morning", "much", "need", "neighbor", "never", "nice", "nothing", "other", "over",
         "people", "really", "right", "should", "since", "some", "something", "still", "sure",

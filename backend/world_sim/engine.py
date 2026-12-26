@@ -110,6 +110,7 @@ from world_sim.market_and_conflicts import (
     summarize_conflicts_for_villager,
     summarize_market_for_prompt,
 )
+from world_sim.memory_bank import MemoryBankClient, build_default_memory_bank_client
 from world_sim.models import (
     MAX_DIALOGUE_TURNS,
     ActivityType,
@@ -225,11 +226,15 @@ class VillageSimulation:
         world_id: str = "willowbrook-v1",
         audit_logger: DetailedAuditLogger | None = None,
         reset_default_speed: int | None = None,
+        memory_bank: MemoryBankClient | None = None,
     ) -> None:
         self.world_id = world_id
         self.repo: WorldRepository = repository or SqliteWorldRepository(":memory:")
         self.cognitive = cognitive_client or VillageCognitiveClient()
         self.audit: DetailedAuditLogger = audit_logger or build_noop_audit_logger()
+        self.memory_bank: MemoryBankClient = (
+            memory_bank if memory_bank is not None else build_default_memory_bank_client()
+        )
         if self.audit.enabled and self.cognitive.on_llm_call is None:
             self.cognitive.on_llm_call = self.audit.record_llm_call
         self._reset_default_speed: int = (
@@ -239,6 +244,8 @@ class VillageSimulation:
         self.run_id: str = new_run_id()
         self._saved_seq: int = 0
         self._shutting_down: bool = False
+        self._resetting: bool = False
+        self._season_refresh_keep_active: bool = False
         self.vmap = build_village_map()
 
         self._lock = asyncio.Lock()
@@ -309,6 +316,7 @@ class VillageSimulation:
             self.artisan_champion_history: list[str] = list(loaded.artisan_champion_history[-6:])
             self.fair_culinary_history: list[str] = list(loaded.fair_culinary_history[-6:])
             self.fair_artisan_history: list[str] = list(loaded.fair_artisan_history[-6:])
+            self.steward_history: list[str] = list(loaded.steward_history[-12:])
             self._day_dialogue_count = max(0, int(getattr(loaded, "day_dialogue_count", 0) or 0))
             self._last_autonomous_vote_day = getattr(loaded, "last_autonomous_vote_day", None)
             for k, v_cnt in (loaded.day_weather_counts or {}).items():
@@ -370,6 +378,7 @@ class VillageSimulation:
             self.artisan_champion_history = []
             self.fair_culinary_history = []
             self.fair_artisan_history = []
+            self.steward_history = []
             align_relationships_with_conflicts(self.relationships, self.conflicts)
             self._save_snapshot_sync(self.get_snapshot(for_save=True), observe=False)
         try:
@@ -426,8 +435,15 @@ class VillageSimulation:
             tier_desc = "upper-middle tier — comfortable"
         else:
             tier_desc = "middle tier — steady"
+        richest = max(self.villagers.values(), key=lambda v: (v.gold, v.id), default=None)
+        leader_note = ""
+        if richest is not None:
+            if richest.id == villager.id:
+                leader_note = "; You are currently the wealthiest villager in Willowbrook"
+            else:
+                leader_note = f"; Wealthiest in village: {richest.name} ({richest.gold}g)"
         wealth_standing = (
-            f"Your {villager.gold}g is {ratio_med:.2f}x the village median ({med_gold:.0f}g) — {tier_desc}"
+            f"Your {villager.gold}g is {ratio_med:.2f}x the village median ({med_gold:.0f}g) — {tier_desc}{leader_note}"
         )
         rel_summary: str | None = None
         if counterpart_id and counterpart_id != villager.id:
@@ -569,12 +585,20 @@ class VillageSimulation:
         craft_mastery_summary = (
             f"{villager.craft_mastery_tier.title()} Artisan (XP {villager.craft_xp})"
         )
-        steward_summary = (
-            f"{self.steward.steward_name} (elected Day {self.steward.elected_day}) — "
-            f"{self.steward.policy_title}: {self.steward.policy_effect}"
-            if self.steward
-            else None
-        )
+        steward_summary: str | None = None
+        if self.steward:
+            cur_tag = f"Day {self.steward.elected_day}: {self.steward.steward_name}"
+            prior_terms = [h for h in self.steward_history if h != cur_tag][-6:]
+            prior_note = (
+                f" | Prior Stewards (most recent last): {', '.join(prior_terms)}"
+                if prior_terms
+                else " | No prior Steward term recorded yet in this run"
+            )
+            steward_summary = (
+                f"{self.steward.steward_name} (elected Day {self.steward.elected_day}; "
+                f"Steward elections occur every 10 days on Days 5, 15, 25, ...) — "
+                f"{self.steward.policy_title}: {self.steward.policy_effect}{prior_note}"
+            )
         champ_notes: list[str] = []
         if self.harvest_fair is not None and 0 <= (self.day - self.harvest_fair.day) < 10:
             if villager.id == self.harvest_fair.culinary_champion_id:
@@ -635,6 +659,7 @@ class VillageSimulation:
             stewardSummary=steward_summary,
             fairChampionSummary=fair_champion_summary,
             wealthStandingSummary=wealth_standing,
+            recentMealSummary=villager.last_meal_note,
         )
 
     def _resolve_entity_id_locked(self, raw: str | None) -> str:
@@ -893,6 +918,7 @@ class VillageSimulation:
             artisanChampionHistory=list(self.artisan_champion_history[-6:]),
             fairCulinaryHistory=list(self.fair_culinary_history[-6:]),
             fairArtisanHistory=list(self.fair_artisan_history[-6:]),
+            stewardHistory=list(self.steward_history[-12:]),
             dayWeatherCounts={k.value: v for k, v in self._day_weather_counts.items()},
             dayDialogueCount=self._day_dialogue_count,
             lastAutonomousVoteDay=self._last_autonomous_vote_day,
@@ -924,6 +950,8 @@ class VillageSimulation:
         """Write-through per-villager memory cache: serves warm reads from RAM, populates on miss (WAF-04)."""
         safe_limit = max(1, min(limit, MAX_CACHED_MEMORIES_PER_VILLAGER))
         async with self._lock:
+            if self._resetting:
+                return []
             cached = self._memory_cache.get(villager_id)
             if cached is not None:
                 return list(cached[:safe_limit])
@@ -941,7 +969,7 @@ class VillageSimulation:
             logger.warning("list_memories failed safely for %s: %s", villager_id, exc)
             return []
         async with self._lock:
-            if self._world_epoch == epoch:
+            if self._world_epoch == epoch and not self._resetting:
                 self._memory_cache[villager_id] = list(fetched[:MAX_CACHED_MEMORIES_PER_VILLAGER])
         return list(fetched[:safe_limit])
 
@@ -954,9 +982,59 @@ class VillageSimulation:
             logger.warning("append_memory failed safely for %s (retained in RAM cache): %s", memory.villager_id, exc)
         async with self._lock:
             bucket = self._memory_cache.get(memory.villager_id)
-            if bucket is not None:
+            if bucket is not None and not self._resetting:
                 deduped = [m for m in bucket if m.memory_id != memory.memory_id]
                 self._memory_cache[memory.villager_id] = [memory, *deduped][:MAX_CACHED_MEMORIES_PER_VILLAGER]
+
+    async def recall_long_term_memories(
+        self,
+        villager_id: str,
+        query: str,
+        *,
+        top_k: int = 4,
+    ) -> list[str]:
+        """v2.28 B7: Query standalone Vertex AI Agent Engine Memory Bank scoped by `(run_id, villager_id)`."""
+        if not self.memory_bank.enabled or self._resetting or self._shutting_down:
+            return []
+        run_id = self.run_id
+        return await self.memory_bank.retrieve_memories(
+            run_id=run_id,
+            villager_id=villager_id,
+            query=query,
+            top_k=top_k,
+        )
+
+    def _schedule_memory_bank_ingest(
+        self,
+        *,
+        villager_id: str,
+        text: str,
+        day: int,
+        game_minute: int = 0,
+        source: str = "simulation",
+    ) -> None:
+        """v2.28 B7: Fire-and-forget selective Memory Bank ingestion (never blocks tick lock or HTTP latency)."""
+        if not self.memory_bank.enabled or self._resetting or self._shutting_down or not text.strip():
+            return
+        run_id = self.run_id
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _run() -> None:
+            await self.memory_bank.generate_memories(
+                run_id=run_id,
+                villager_id=villager_id,
+                text=text,
+                day=day,
+                game_minute=game_minute,
+                source=source,
+            )
+
+        task = loop.create_task(_run())
+        self._active_tasks.add(task)
+        task.add_done_callback(self._active_tasks.discard)
 
     async def flush_on_shutdown(self) -> None:
         """Graceful SIGTERM flush: stop ticks, cancel transient tasks, clear mid-chat locks & persist snapshot."""
@@ -1157,6 +1235,7 @@ class VillageSimulation:
         self.artisan_champion_history = []
         self.fair_culinary_history = []
         self.fair_artisan_history = []
+        self.steward_history = []
         self._day_weather_counts = {self.weather.condition: 1}
         self._villager_events_by_day = {}
         self._emergent_conflicts_by_day = {}
@@ -1197,6 +1276,7 @@ class VillageSimulation:
 
     async def reset_world_async(self) -> WorldSnapshot:
         async with self._lock:
+            self._resetting = True
             prev_snap = self.get_snapshot()
             prev_run_id = self.run_id
             prev_titles = {c.title for c in self.conflicts} | set(self._last_reset_conflict_titles)
@@ -1214,6 +1294,7 @@ class VillageSimulation:
             self._pending_replan_day = None
             self._pending_tabloid_job = None
             self._pending_season_refresh_day = None
+            self._season_refresh_keep_active = False
             self._live_session_prev_state.clear()
             self.run_id = new_run_id()
             self._saved_seq = 0
@@ -1231,70 +1312,82 @@ class VillageSimulation:
             villagers_copy = {vid: v.model_copy(deep=True) for vid, v in self.villagers.items()}
             can_use_llm = self.cognitive.can_attempt_background_cognition()
             new_run_id_val = self.run_id
-        self.audit.finish_run(prev_snap, reason="reset")
-        await asyncio.to_thread(self.audit.flush, 4.0)
-        self.audit.update_clock(
-            run_id=new_run_id_val,
-            world_id=self.world_id,
-            day=1,
-            game_minute=360,
-            speed=self._reset_default_speed,
-        )
+        try:
+            self.audit.finish_run(prev_snap, reason="reset")
+            await asyncio.to_thread(self.audit.flush, 4.0)
+            self.audit.update_clock(
+                run_id=new_run_id_val,
+                world_id=self.world_id,
+                day=1,
+                game_minute=360,
+                speed=self._reset_default_speed,
+            )
 
-        # v2.4: Dynamically generate fresh MAJOR conflicts & CORE villager objectives on every reset!
-        raw_llm_scenario = None
-        if can_use_llm:
-            try:
-                raw_llm_scenario = await asyncio.wait_for(
-                    self.cognitive.generate_dynamic_world_scenario(villagers_copy, previous_titles=prev_titles),
-                    timeout=26.0,
-                )
-            except Exception as exc:
-                logger.warning("Dynamic reset scenario LLM skipped: %s", exc)
-
-        async with self._lock:
-            if self._world_epoch == epoch:
-                generated_conflicts = (
-                    apply_llm_generated_scenario(self.villagers, raw_llm_scenario, day=1)
-                    if isinstance(raw_llm_scenario, dict)
-                    else None
-                )
-                if generated_conflicts:
-                    self.conflicts = generated_conflicts
-                else:
-                    fallback_conflicts, _arc_id = generate_dynamic_scenario_fallback(
-                        self.villagers, previous_titles=prev_titles, day=1
+            # v2.4: Dynamically generate fresh MAJOR conflicts & CORE villager objectives on every reset!
+            raw_llm_scenario = None
+            if can_use_llm:
+                try:
+                    raw_llm_scenario = await asyncio.wait_for(
+                        self.cognitive.generate_dynamic_world_scenario(villagers_copy, previous_titles=prev_titles),
+                        timeout=26.0,
                     )
-                    self.conflicts = fallback_conflicts
-                self._last_reset_conflict_titles = {c.title for c in self.conflicts}
-                self.projects = create_initial_projects()
-                self.alliances = []
-                self.steward = None
-                self._endorsed_steward_id = None
-                self.community_loans = []
-                self.harvest_fair = None
-                self.artisan_champion_id = None
-                self.artisan_champion_name = None
-                self.artisan_champion_day = None
-                self.artisan_champion_history = []
-                self.fair_culinary_history = []
-                self.fair_artisan_history = []
-                align_relationships_with_conflicts(self.relationships, self.conflicts)
-                sync_conflict_crisis_and_consequences(
-                    conflicts=self.conflicts,
-                    relationships=self.relationships,
-                    market=self.market,
-                    villagers=self.villagers,
-                    active_events=self.active_events,
-                    bulletin_board=self.bulletin_board,
-                    day=self.day,
-                    game_minute=self.game_minute,
-                )
-            snap = self.get_snapshot(for_save=True)
-        await self._repo_call(self.repo.clear_world, self.world_id, timeout=RESET_IO_TIMEOUT_SEC)
-        await self._repo_call(self.repo.save_snapshot, snap, timeout=RESET_IO_TIMEOUT_SEC)
-        self.audit.start_run(snap, writer_id=self.writer_id, resumed=False, previous_run_id=prev_run_id)
-        return snap
+                except Exception as exc:
+                    logger.warning("Dynamic reset scenario LLM skipped: %s", exc)
+
+            # v2.28 BUG-V227-01: Clear persisted repo FIRST while `_resetting=True` (gating ticks & cache fills),
+            # then finalize the fresh snapshot, re-clear `_memory_cache`, persist, and call `audit.start_run`
+            # BEFORE releasing `_resetting` so zero phantom cross-run diffs or leaked memories can occur.
+            await self._repo_call(self.repo.clear_world, self.world_id, timeout=RESET_IO_TIMEOUT_SEC)
+
+            async with self._lock:
+                self._memory_cache.clear()
+                if self._world_epoch == epoch:
+                    generated_conflicts = (
+                        apply_llm_generated_scenario(self.villagers, raw_llm_scenario, day=1)
+                        if isinstance(raw_llm_scenario, dict)
+                        else None
+                    )
+                    if generated_conflicts:
+                        self.conflicts = generated_conflicts
+                    else:
+                        fallback_conflicts, _arc_id = generate_dynamic_scenario_fallback(
+                            self.villagers, previous_titles=prev_titles, day=1
+                        )
+                        self.conflicts = fallback_conflicts
+                    self._last_reset_conflict_titles = {c.title for c in self.conflicts}
+                    self.projects = create_initial_projects()
+                    self.alliances = []
+                    self.steward = None
+                    self._endorsed_steward_id = None
+                    self.community_loans = []
+                    self.harvest_fair = None
+                    self.artisan_champion_id = None
+                    self.artisan_champion_name = None
+                    self.artisan_champion_day = None
+                    self.artisan_champion_history = []
+                    self.fair_culinary_history = []
+                    self.fair_artisan_history = []
+                    self.steward_history = []
+                    align_relationships_with_conflicts(self.relationships, self.conflicts)
+                    sync_conflict_crisis_and_consequences(
+                        conflicts=self.conflicts,
+                        relationships=self.relationships,
+                        market=self.market,
+                        villagers=self.villagers,
+                        active_events=self.active_events,
+                        bulletin_board=self.bulletin_board,
+                        day=self.day,
+                        game_minute=self.game_minute,
+                        alliances=self.alliances,
+                    )
+                snap = self.get_snapshot(for_save=True)
+            await self._repo_call(self.repo.save_snapshot, snap, timeout=RESET_IO_TIMEOUT_SEC)
+            self.audit.start_run(snap, writer_id=self.writer_id, resumed=False, previous_run_id=prev_run_id)
+            return snap
+        finally:
+            async with self._lock:
+                if self._world_epoch == epoch:
+                    self._resetting = False
 
     def _pick_zone_target_tile(self, zone_id: ZoneId, villager_index: int) -> TileCoord:
         zone = ZONE_BY_ID[zone_id]
@@ -1523,20 +1616,28 @@ class VillageSimulation:
                 # v2.26 BUG-V225-04: Do NOT call align_relationships_with_conflicts on Season 2+ rollovers
                 # (keeps earned friendships & alliances intact instead of hard-dropping to 0/-14 twice).
             elif len(active_majors) < 2:
+                # v2.28 BUG-V227-03: Also request async LLM scenario generation to fill missing MAJOR slot(s)
+                # (keeping existing active MAJORs) and prevent repeating the exact same static fallback title.
+                self._pending_season_refresh_day = self.day
+                self._season_refresh_keep_active = True
                 prior = set(self._last_reset_conflict_titles) | {c.title for c in self.conflicts}
+                prior_low = {t.lower() for t in prior}
                 fresh_majors, _arc = generate_dynamic_scenario_fallback(
                     self.villagers, previous_titles=prior, day=self.day
                 )
                 if fresh_majors:
-                    fresh_one = next((c for c in fresh_majors if c.title not in prior), fresh_majors[0])
+                    fresh_one = next((c for c in fresh_majors if c.title.lower() not in prior_low), fresh_majors[0])
+                    if fresh_one.title.lower() in prior_low:
+                        season_idx = ((self.day - 1) // 10) + 1
+                        fresh_one.title = f"{fresh_one.title[:70]} (Season {season_idx})"
                     emergents = [c for c in self.conflicts if c.scope == "EMERGENT"][-3:]
                     self.conflicts = [*resolved_majors[-2:], *active_majors, fresh_one, *emergents]
-                    self._last_reset_conflict_titles = set(list(prior)[-15:]) | {fresh_one.title}
+                    self._last_reset_conflict_titles = set(list(prior)[-25:]) | {fresh_one.title}
 
     def step_deterministic(self, ticks: int = 1, persist: bool = True) -> list[tuple[str, str]]:
         """Advance clock, schedules, living-world systems, and tile movement synchronously."""
         proximity_pairs: list[tuple[str, str]] = []
-        if ticks <= 0 or self._shutting_down:
+        if ticks <= 0 or self._shutting_down or self._resetting:
             return proximity_pairs
         if self.speed == 0:
             for _ in range(ticks):
@@ -1652,7 +1753,7 @@ class VillageSimulation:
                     and (now_total_step - self._last_meal_minute.get(villager.id, -1000)) >= 60
                     and self._can_villager_act_locked(villager, "meal")
                 ):
-                    settle_villager_meal(
+                    meal_note = settle_villager_meal(
                         villager=villager,
                         villagers=self.villagers,
                         market=self.market,
@@ -1661,6 +1762,10 @@ class VillageSimulation:
                         steward_policy_code=self.steward.policy_code if self.steward else None,
                         relationships=self.relationships,
                     )
+                    if meal_note:
+                        villager.last_meal_note = (
+                            f"Day {self.day} {self.game_minute // 60:02d}:{self.game_minute % 60:02d}: {meal_note}"
+                        )[:160]
                     self._record_villager_action_locked(villager, "meal")
                     self._last_meal_minute[villager.id] = now_total_step
                 if prod_due:
@@ -1761,6 +1866,7 @@ class VillageSimulation:
                     bulletin_board=self.bulletin_board,
                     day=self.day,
                     game_minute=self.game_minute,
+                    alliances=self.alliances,
                 )
                 voted_conflict, _vote_res = maybe_run_autonomous_town_vote(
                     conflicts=self.conflicts,
@@ -1878,6 +1984,20 @@ class VillageSimulation:
                         endorsed_candidate_id=self._endorsed_steward_id,
                         player_reputation=self.player_avatar.reputation,
                     )
+                    self.steward_history = [
+                        *self.steward_history,
+                        f"Day {self.steward.elected_day}: {self.steward.steward_name}",
+                    ][-12:]
+                    self._schedule_memory_bank_ingest(
+                        villager_id=self.steward.steward_id,
+                        text=(
+                            f"Day {self.steward.elected_day}: Elected Village Steward of Willowbrook, "
+                            f"enacting '{self.steward.policy_title}'."
+                        ),
+                        day=self.day,
+                        game_minute=self.game_minute,
+                        source="steward_election",
+                    )
                 if self.steward and self.steward.policy_code == "HARVEST_FESTIVAL_SPIRIT" and any(
                     e.active and e.kind == "FESTIVAL" for e in self.active_events
                 ):
@@ -1912,7 +2032,8 @@ class VillageSimulation:
                     )
                     self.fair_culinary_history = [*self.fair_culinary_history, self.harvest_fair.culinary_champion_id][-6:]
                     self.fair_artisan_history = [*self.fair_artisan_history, self.harvest_fair.artisan_champion_id][-6:]
-                if season_day in (5, 10) and self.game_minute >= 1080:
+                # v2.28 REAL-V227-02: 10-day cadence (D10, D20, D30...) matching one full season.
+                if season_day == 10 and self.game_minute >= 1080:
                     artisan_winner: dict[str, str] = {}
                     awarded_msg = maybe_award_seasonal_craft_champion(
                         villagers=self.villagers,
@@ -1990,7 +2111,7 @@ class VillageSimulation:
         season_refresh_day: int | None = None
         async with self._lock:
             pairs = self.step_deterministic(ticks=ticks, persist=False)
-            should_persist = self._dirty_snapshot and not self._shutting_down
+            should_persist = self._dirty_snapshot and not self._shutting_down and not self._resetting
             self._dirty_snapshot = False
             snap = self.get_snapshot(for_save=should_persist)
             if self._pending_replan_day is not None and self._pending_replan_day > self._last_planned_day:
@@ -2156,6 +2277,13 @@ class VillageSimulation:
                             gameMinute=0,
                         )
                     )
+                    self._schedule_memory_bank_ingest(
+                        villager_id=vid,
+                        text=f"Day {new_day} reflection: {safe_ref}",
+                        day=new_day,
+                        game_minute=0,
+                        source="replan",
+                    )
                 except (GuardrailBlockedError, Exception):
                     logger.warning("Failed to persist next-day reflection for %s", vid)
         else:
@@ -2284,6 +2412,27 @@ class VillageSimulation:
 
                 raw_memories = await self.list_memories_cached(speaker_state.id, limit=30)
                 memories = select_weighted_memories(raw_memories, current_day=cur_day, current_minute=cur_min, limit=5)
+                if self.memory_bank.enabled:
+                    ltm_facts = await self.recall_long_term_memories(
+                        speaker_state.id,
+                        f"{listener_state.name} {wctx.active_conflicts[0][:80] if wctx.active_conflicts else ''}".strip(),
+                        top_k=2,
+                    )
+                    seen_m = {m.summary.lower()[:80] for m in memories}
+                    for idx_mb, fact in enumerate(ltm_facts):
+                        if fact.lower()[:80] not in seen_m:
+                            memories.append(
+                                MemoryEntry(
+                                    memoryId=f"mb-npc-{idx_mb}",
+                                    villagerId=speaker_state.id,
+                                    kind="REFLECTION",
+                                    summary=fact[:480],
+                                    importance=8,
+                                    gameDay=cur_day,
+                                    gameMinute=cur_min,
+                                )
+                            )
+                            seen_m.add(fact.lower()[:80])
                 line = await self.cognitive.generate_npc_dialogue_turn(
                     speaker=speaker_state,
                     listener=listener_state,
@@ -2734,6 +2883,26 @@ class VillageSimulation:
                             gameMinute=cur_min,
                         )
                     )
+                    is_high_impact = bool(adaptation_notes) or (
+                        outcome is not None
+                        and (
+                            abs(outcome.affinity_delta) >= 5
+                            or abs(outcome.trust_delta) >= 5
+                            or outcome.tension_delta != 0
+                            or outcome.proposed_conflict is not None
+                            or outcome.proposed_event is not None
+                            or outcome.v1_stance_shift is not None
+                            or outcome.v2_stance_shift is not None
+                        )
+                    )
+                    if is_high_impact:
+                        self._schedule_memory_bank_ingest(
+                            villager_id=participant_id,
+                            text=safe_summary,
+                            day=cur_day,
+                            game_minute=cur_min,
+                            source="high_impact_npc_chat",
+                        )
                 if outcome is not None:
                     self.audit.record_event(
                         category="dialogue",
@@ -2960,6 +3129,11 @@ class VillageSimulation:
         for v in copies:
             raw_mems = await self.list_memories_cached(v.id, limit=25)
             mems = select_weighted_memories(raw_mems, current_day=cur_day, current_minute=cur_min, limit=6)
+            ltm_facts = await self.recall_long_term_memories(
+                v.id,
+                f"Rowan {v.name} {contexts[v.id].active_conflicts[0][:80] if contexts[v.id].active_conflicts else ''}".strip(),
+                top_k=4,
+            )
             vp = resolve_voice_profile(v.id)
             instruction = build_vocal_delivery_instruction(
                 villager=v,
@@ -2973,7 +3147,28 @@ class VillageSimulation:
                 group_names=group_names_list,
                 peer_relationship_lines=peers_by_id[v.id],
                 remaining_schedule=sched_by_id[v.id],
+                long_term_memories=ltm_facts,
+                recall_tool_enabled=self.memory_bank.enabled,
             )
+            if self.audit.enabled and self.audit.config.include_prompts:
+                cap = self.audit.config.max_prompt_chars
+                self.audit.record_event(
+                    category="dialogue",
+                    event_type="player_live_chat_started",
+                    actor_ids=["player", v.id],
+                    summary=f"Live chat started with {v.name} (ltm={len(ltm_facts)}, recallTool={self.memory_bank.enabled})",
+                    payload={
+                        "conversationId": conv_id,
+                        "villagerId": v.id,
+                        "voiceName": vp.voice_name,
+                        "longTermMemories": ltm_facts,
+                        "recallToolEnabled": self.memory_bank.enabled,
+                        "systemInstruction": instruction[:cap],
+                        "systemInstructionTruncated": len(instruction) > cap,
+                    },
+                    day=cur_day,
+                    game_minute=cur_min,
+                )
             participants.append(
                 {
                     "id": v.id,
@@ -3132,8 +3327,10 @@ class VillageSimulation:
                         schedule_adapted, adaptation_summary = self._apply_villager_reaction_locked(
                             live_v, rx.mood, rx.schedule_change, self.game_minute, event_valence=p_ev_val
                         )
-                        d_aff = rx.affinity_delta if (rx.affinity_delta != 0 or rx.trust_delta != 0) else (5 if schedule_adapted else 2)
-                        d_trust = rx.trust_delta if (rx.affinity_delta != 0 or rx.trust_delta != 0) else 1
+                        # v2.28 B6: Honor explicit 0/0 evaluator deltas instead of overriding with +2/+1!
+                        # (+2/+1 fallback stays strictly in the `else:` branch when the evaluator itself failed.)
+                        d_aff = rx.affinity_delta
+                        d_trust = rx.trust_delta
                         eff_aff, eff_trust, capped = self._apply_live_relationship_delta_locked(
                             vid,
                             delta_affinity=d_aff,
@@ -3258,6 +3455,13 @@ class VillageSimulation:
                 logger.warning("append_dialogue failed safely in live chat: %s", exc)
         for mem in memories_to_persist:
             await self.append_memory_cached(mem)
+            self._schedule_memory_bank_ingest(
+                villager_id=mem.villager_id,
+                text=mem.summary,
+                day=mem.game_day,
+                game_minute=mem.game_minute,
+                source="player_live_chat",
+            )
         if snap_to_save is not None:
             if has_exchange or turns_to_persist:
                 with contextlib.suppress(Exception):
@@ -3368,9 +3572,28 @@ class VillageSimulation:
             fresh_majors = apply_llm_generated_scenario(self.villagers, generated, day=new_day)
             if not fresh_majors:
                 return False
+            keep_active = self._season_refresh_keep_active
+            self._season_refresh_keep_active = False
             emergents = [c for c in self.conflicts if c.scope == "EMERGENT"][-3:]
-            self.conflicts = [*fresh_majors, *emergents]
-            self._last_reset_conflict_titles = set(list(prior)[-15:]) | {c.title for c in fresh_majors}
+            if keep_active:
+                existing_active = [
+                    c for c in self.conflicts
+                    if c.scope == "MAJOR" and c.status not in ("RESOLVED", "COMPROMISED") and c.created_day < new_day
+                ]
+                resolved_prev = [
+                    c for c in self.conflicts
+                    if c.scope == "MAJOR" and c.status in ("RESOLVED", "COMPROMISED")
+                ][-2:]
+                needed = max(1, 2 - len(existing_active))
+                prior_low = {t.lower() for t in prior}
+                chosen = [c for c in fresh_majors if c.title.lower() not in prior_low][:needed]
+                if not chosen:
+                    chosen = fresh_majors[:needed]
+                self.conflicts = [*resolved_prev, *existing_active, *chosen, *emergents]
+                self._last_reset_conflict_titles = set(list(prior)[-25:]) | {c.title for c in chosen}
+            else:
+                self.conflicts = [*fresh_majors, *emergents]
+                self._last_reset_conflict_titles = set(list(prior)[-25:]) | {c.title for c in fresh_majors}
             # v2.26 BUG-V225-04: Never re-align relationships on Season 2+ async LLM refresh!
             if new_day <= 1:
                 align_relationships_with_conflicts(self.relationships, self.conflicts)
@@ -3409,6 +3632,23 @@ class VillageSimulation:
 
         raw_memories = await self.list_memories_cached(villager_id, limit=30)
         memories = select_weighted_memories(raw_memories, current_day=cur_day, current_minute=cur_min, limit=8)
+        if self.memory_bank.enabled:
+            ltm_facts = await self.recall_long_term_memories(villager_id, f"Rowan {message[:160]}", top_k=3)
+            seen_m = {m.summary.lower()[:80] for m in memories}
+            for idx_mb, fact in enumerate(ltm_facts):
+                if fact.lower()[:80] not in seen_m:
+                    memories.append(
+                        MemoryEntry(
+                            memoryId=f"mb-pchat-{idx_mb}",
+                            villagerId=villager_id,
+                            kind="REFLECTION",
+                            summary=fact[:480],
+                            importance=8,
+                            gameDay=cur_day,
+                            gameMinute=cur_min,
+                        )
+                    )
+                    seen_m.add(fact.lower()[:80])
         sanitized_message, reaction, memory_summary = await self.cognitive.generate_player_reaction(
             villager=villager_copy,
             player_message=message,
@@ -3516,6 +3756,13 @@ class VillageSimulation:
                     gameDay=cur_day,
                     gameMinute=cur_min,
                 )
+            )
+            self._schedule_memory_bank_ingest(
+                villager_id=villager_id,
+                text=memory_summary,
+                day=cur_day,
+                game_minute=cur_min,
+                source="player_chat",
             )
             await self._save_snapshot_async(snap_to_save)
             self.audit.record_event(
@@ -4224,6 +4471,7 @@ class VillageSimulation:
                 bulletin_board=self.bulletin_board,
                 day=self.day,
                 game_minute=self.game_minute,
+                alliances=self.alliances,
             )
             recompute_market_prices(
                 self.market,

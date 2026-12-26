@@ -103,15 +103,15 @@ def test_monetary_coupling_on_inflation_index_and_treasury_prizes() -> None:
     recompute_market_prices(mkt_high, vs, WeatherState(), [], player_gold=INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values()) - INITIAL_TREASURY_GOLD)
     assert mkt_high.inflation_index > idx_base
 
-    # Harvest Fair & Artisan Champion draw prizes from Treasury without changing M1
+    # Harvest Fair & Artisan Champion draw prizes from Treasury (preserving 18g floor) without changing M1
     mkt_prize = create_initial_market(vs)
-    mkt_prize.treasury_gold = 30
+    mkt_prize.treasury_gold = 48  # 30g above 18g floor -> 2*8=16g Fair, then 10g Artisan -> 22g left
     pre_m1 = sum(v.gold for v in vs.values()) + mkt_prize.treasury_gold
     run_seasonal_harvest_fair(villagers=vs, active_events=[], bulletin_board=[], day=7, game_minute=840, market=mkt_prize)
-    assert mkt_prize.treasury_gold == 14  # 30 - 2*8
+    assert mkt_prize.treasury_gold == 32  # 48 - 2*8
     assert sum(v.gold for v in vs.values()) + mkt_prize.treasury_gold == pre_m1
     maybe_award_seasonal_craft_champion(villagers=vs, market=mkt_prize, bulletin_board=[], day=10, game_minute=1080)
-    assert mkt_prize.treasury_gold == 4  # 14 - 10
+    assert mkt_prize.treasury_gold == 22  # 32 - 10 (keeps >= 18g floor)
     assert sum(v.gold for v in vs.values()) + mkt_prize.treasury_gold == pre_m1
 
 
@@ -143,11 +143,11 @@ def test_trust_decoupling_archetypes_gates_and_directed_rumor_debunk() -> None:
     )
     assert ok_low is False and reason is not None and "Boycott" in reason
 
-    # Micro-loan requires BOTH affinity >= 20 AND lender -> borrower trust >= 40
+    # v2.28: Micro-loan requires non-hostile affinity >= -10 AND lender -> borrower trust >= 25
     vs = {v.id: v for v in create_initial_villagers()}
     vs["owen-librarian"].gold = 20
     vs["mei-herbalist"].gold = 140
-    wary_rels = [RelationshipEdge(sourceId="mei-herbalist", targetId="owen-librarian", affinity=55, trust=30)]
+    wary_rels = [RelationshipEdge(sourceId="mei-herbalist", targetId="owen-librarian", affinity=55, trust=20)]
     loans: list[CommunityLoan] = []
     assert maybe_issue_or_repay_community_loan(villagers=vs, relationships=wary_rels, loans=loans, day=3) is None
     wary_rels[0].trust = 55

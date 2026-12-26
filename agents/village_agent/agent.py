@@ -280,6 +280,8 @@ def _format_world_context_block(world_context: WorldContextBrief | None) -> str:
         lines.append(f"Wallet Gold: {world_context.gold_balance}g")
     if world_context.wealth_standing_summary:
         lines.append(f"Economic Standing & Inequality: {world_context.wealth_standing_summary}")
+    if world_context.recent_meal_summary:
+        lines.append(f"Most Recent Meal: {world_context.recent_meal_summary}")
     if world_context.market_summary:
         lines.append(f"Live Market Prices: {world_context.market_summary}")
     if world_context.core_interests:
@@ -1330,6 +1332,15 @@ class VillageCognitiveClient:
             [{"summary": m.summary, "importance": m.importance} for m in speaker_memories[:5]]
         )
         mem_lines = "\n".join(f"- {m['summary']}" for m in safe_memories) or "- Starting a fresh day in Willowbrook."
+        # v2.28 B6: Include up to 3 consolidated core long-term memories in NPC-to-NPC dialogue prompts too.
+        safe_core = after_tool_callback(
+            [{"summary": cm, "importance": 9} for cm in speaker.core_memories[:3]]
+        )
+        core_section = (
+            "Core long-term memories:\n" + "\n".join(f"- {m['summary']}" for m in safe_core) + "\n"
+            if safe_core
+            else ""
+        )
         hist_lines = "\n".join(f"{who}: {line}" for who, line in history) or "(Conversation just started.)"
         live_world_block = _format_world_context_block(world_context)
 
@@ -1348,7 +1359,9 @@ class VillageCognitiveClient:
             "Stay consistent with the live weather (never contradict it), but do NOT mention rain, breeze, gale, storm, sunshine, "
             "fog, or weather at all unless a thunderstorm is actively disrupting you or the other person just brought it up—open "
             "directly with the concrete topic (craft, coin, debt, price, rumor, conflict, or errand). Keep each line fresh and avoid repeating recent phrases. "
-            "Vary your opening line naturally—never open with stock clichés like 'Must be nice sitting on...', 'I earned every coin at...', 'I'm not here for your...', or 'If you're here to lecture...'."
+            "Vary your opening line naturally—never open with stock clichés like 'Must be nice sitting on...', "
+            "'I earned every coin at...', 'I'm not here for your...', 'If you're here to lecture...', "
+            "'Save your breath...', 'Spare me the lecture...', or 'Your <item name>...'."
         )
         group_line = (
             f"Group gathering participants: {', '.join(group_names)} (addressing {listener.name}).\n"
@@ -1359,6 +1372,7 @@ class VillageCognitiveClient:
             f"Time: {ctx['time']} | Location: {ctx['current_zone']} | {speaker.name} is {ctx['activity_label']}.\n"
             f"{group_line}"
             f"{live_world_block}"
+            f"{core_section}"
             f"Recent memories:\n{mem_lines}\n"
             f"Conversation so far:\n{hist_lines}\n\n"
             f"Write {speaker.name}'s next natural spoken line (1-2 short sentences, plain dialogue only)."
@@ -1409,6 +1423,10 @@ class VillageCognitiveClient:
             "Set secretGrudge=true ONLY if affinityDelta < 0 and the NPC hid their displeasure politely instead of confronting Rowan. "
             "If Rowan praised, accused, warned about, or gossiped about ANOTHER villager not present, emit optional "
             "thirdPartyDeltas (affinityDelta -8..8, trustDelta -6..6, secret=true when negative). "
+            "Action guidance (v2.28): leave conflictId/tensionDelta/stanceShift/goalUpdate/proposedEvent/scheduleChange null "
+            "for casual small talk, BUT when Rowan explicitly lobbies, challenges prices/policy, asks the Steward to act, "
+            "urges a stance change, or proposes a meeting/gathering, emit realistic concrete updates (e.g., modest tensionDelta, "
+            "stanceShift if persuaded, beliefUpdate for claims, or scheduleChange/proposedEvent if agreed). "
             "Do NOT record a completed purchase, sale, or gold transfer in `summary`—voice chat cannot transfer coins or items; "
             "write 'discussed buying/selling' instead. "
             "Respond ONLY as a JSON object with keys: "
@@ -1541,7 +1559,7 @@ class VillageCognitiveClient:
             f"1. For EACH participating villager ID, return their individual reaction (mood, affinityDelta -15..15 toward {counterpart_label}, "
             f"trustDelta -10..10 toward {counterpart_label}, secretGrudge bool, optional conflictId/tensionDelta, "
             "goalUpdate, stanceShift, beliefUpdate, scheduleChange, proposedConflict, proposedEvent, and a 1-sentence memory summary). "
-            f"{'Do NOT record a completed purchase, sale, or gold transfer in summaries—voice chat cannot transfer coins or items.' if includes_player else ''}\n"
+            f"{'Do NOT record a completed purchase, sale, or gold transfer in summaries—voice chat cannot transfer coins or items. When Rowan explicitly lobbies or rallies the group on a dispute, price, or gathering, emit realistic conflictId/tensionDelta, stanceShift, beliefUpdate, goalUpdate, or proposedEvent where warranted (leave null for casual chat).' if includes_player else ''}\n"
             "2. For `pairDeltas`, emit directed NPC-to-NPC relationship shifts (`fromId -> toId`) whenever the conversation "
             "meaningfully changes how one participating villager feels about ANOTHER villager (e.g. Rowan exposes, blames, or praises "
             "B in front of A; A defends, sides with, or snaps at B; A & C bond over a shared complaint; or they gossip about an absent "

@@ -376,6 +376,7 @@ def create_app(
             "auditLogEnabled": sim.audit.enabled,
             "auditEventsWritten": sim.audit.written_count,
             "auditEventsDropped": sim.audit.dropped_count,
+            "memoryBank": sim.memory_bank.status_summary(),
         }
 
     @app.get("/healthz", tags=["Health"])
@@ -1322,6 +1323,9 @@ def create_app(
                 caller_email=caller,
             )
 
+        async def _recall(villager_id: str, query: str) -> list[str]:
+            return await sim.recall_long_term_memories(villager_id, query, top_k=5)
+
         try:
             await run_live_voice_bridge(
                 ws=ws,
@@ -1330,6 +1334,7 @@ def create_app(
                 participants=participants,
                 caller_email=caller,
                 on_finalize=_finalize,
+                on_recall_memory=_recall if sim.memory_bank.enabled else None,
             )
         finally:
             with contextlib.suppress(Exception):

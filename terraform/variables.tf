@@ -132,6 +132,24 @@ variable "detailed_audit_log_max_prompt_chars" {
   default     = 16000
 }
 
+variable "memory_bank_enabled" {
+  description = "Enable standalone Vertex AI Agent Engine Memory Bank for long-term semantic villager recall (v2.28)."
+  type        = bool
+  default     = false
+}
+
+variable "memory_bank_location" {
+  description = "Region hosting the Vertex AI Agent Engine Memory Bank resource (co-located with Cloud Run)."
+  type        = string
+  default     = "asia-southeast1"
+}
+
+variable "memory_bank_agent_engine_id" {
+  description = "ReasoningEngine ID or full resource name provisioned for Memory Bank (via scripts/provision-memory-bank.sh)."
+  type        = string
+  default     = ""
+}
+
 variable "cost_center" {
   description = "FinOps cost center label."
   type        = string

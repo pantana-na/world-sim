@@ -314,6 +314,7 @@ class WorldContextBrief(BaseModel):
     steward_summary: str | None = Field(alias="stewardSummary", default=None)
     fair_champion_summary: str | None = Field(alias="fairChampionSummary", default=None)
     wealth_standing_summary: str | None = Field(alias="wealthStandingSummary", default=None)
+    recent_meal_summary: str | None = Field(alias="recentMealSummary", default=None)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -594,6 +595,7 @@ class VillagerState(BaseModel):
     core_interests: list[str] = Field(alias="coreInterests", default_factory=list, max_length=4)
     wants: list[VillagerWant] = Field(default_factory=list, max_length=6)
     last_hunger_detour_minute: int = Field(alias="lastHungerDetourMinute", default=-1000)
+    last_meal_note: str | None = Field(alias="lastMealNote", default=None, max_length=160)
     daily_action_day: int = Field(alias="dailyActionDay", default=1, ge=1)
     daily_action_counts: dict[str, int] = Field(alias="dailyActionCounts", default_factory=dict)
 
@@ -762,6 +764,7 @@ class WorldSnapshot(BaseModel):
     artisan_champion_history: list[str] = Field(alias="artisanChampionHistory", default_factory=list, max_length=6)
     fair_culinary_history: list[str] = Field(alias="fairCulinaryHistory", default_factory=list, max_length=6)
     fair_artisan_history: list[str] = Field(alias="fairArtisanHistory", default_factory=list, max_length=6)
+    steward_history: list[str] = Field(alias="stewardHistory", default_factory=list, max_length=12)
     day_weather_counts: dict[str, int] = Field(alias="dayWeatherCounts", default_factory=dict)
     day_dialogue_count: int = Field(alias="dayDialogueCount", default=0, ge=0)
     last_autonomous_vote_day: int | None = Field(alias="lastAutonomousVoteDay", default=None)

@@ -115,7 +115,22 @@ def test_conflict_starting_and_ongoing_relationship_coherence_and_hostile_bullet
         day=2,
         game_minute=600,
     )
-    assert pair_edge.affinity <= 24
+    # v2.28 BUG-V227-02: Gradual erosion (-10/check toward 24, halved if trust >= 80 or allied) instead of instant cliff
+    assert pair_edge.affinity == 45
+    assert pair_edge.label == "Friend"
+    for step_idx in range(3):
+        sync_conflict_crisis_and_consequences(
+            conflicts=sim.conflicts,
+            villagers=sim.villagers,
+            relationships=sim.relationships,
+            market=sim.market,
+            bulletin_board=sim.bulletin_board,
+            active_events=sim.active_events,
+            day=2,
+            game_minute=720 + step_idx * 120,
+        )
+    # v2.28 BUG-V227-02: Stops once below Friend threshold (< 30): 45 -> 35 -> 25 (Acquaintance)
+    assert pair_edge.affinity == 25
     assert pair_edge.label != "Friend"
 
     # 3. During OPEN_CONFLICT (tension >= 90), opposing pairs fracture immediately to <= -2
@@ -131,6 +146,18 @@ def test_conflict_starting_and_ongoing_relationship_coherence_and_hostile_bullet
         game_minute=720,
     )
     assert c0.is_open_conflict is True
+    # v2.28 BUG-V227-02: Gradual OPEN_CONFLICT erosion (-14/check toward -4): 25 -> 11 -> -3
+    assert pair_edge.affinity == 11
+    sync_conflict_crisis_and_consequences(
+        conflicts=sim.conflicts,
+        villagers=sim.villagers,
+        relationships=sim.relationships,
+        market=sim.market,
+        bulletin_board=sim.bulletin_board,
+        active_events=sim.active_events,
+        day=3,
+        game_minute=840,
+    )
     assert pair_edge.affinity <= -2
 
     # 4. Hostile warning bulletins capped to at most 1 per pair per 4-day window

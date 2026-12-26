@@ -32,7 +32,7 @@ def test_bug_v216_01_guild_completion_bonus_conserves_exact_gold_for_finishing_c
     vs = {v.id: v for v in create_initial_villagers()}
     seed_villager_economy_and_wants(vs)
     mkt = create_initial_market(vs)
-    mkt.treasury_gold = 12
+    mkt.treasury_gold = 30  # >= 18g floor + 8g bonus (v2.28)
     player_gold = INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values()) - mkt.treasury_gold
 
     elena = vs["elena-tailor"]
@@ -69,7 +69,7 @@ def test_bug_v216_01_guild_completion_bonus_conserves_exact_gold_for_finishing_c
     assert compute_total_money_supply(vs, player_gold, mkt) == initial
 
     # 2. Gold (15g) contribution completion where finishing villager IS in lowest-3 contributors
-    mkt.treasury_gold = 12
+    mkt.treasury_gold = 30  # >= 18g floor + 8g bonus (v2.28)
     initial2 = compute_total_money_supply(vs, player_gold, mkt)
     for v in vs.values():
         v.inventory = {}

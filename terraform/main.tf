@@ -60,6 +60,14 @@ resource "google_project_iam_member" "gateway_vertex" {
   member  = "serviceAccount:${google_service_account.gateway.email}"
 }
 
+# Allow Vertex AI Reasoning Engine service agent to invoke Memory Bank extraction & embedding models (v2.28)
+resource "google_project_iam_member" "reasoning_engine_vertex" {
+  count   = var.memory_bank_enabled ? 1 : 0
+  project = var.project_id
+  role    = "roles/aiplatform.user"
+  member  = "serviceAccount:service-${data.google_project.current.number}@gcp-sa-aiplatform-re.iam.gserviceaccount.com"
+}
+
 resource "google_project_iam_member" "gateway_trace" {
   project = var.project_id
   role    = "roles/cloudtrace.agent"
@@ -199,6 +207,18 @@ resource "google_cloud_run_v2_service" "gateway" {
       env {
         name  = "DETAILED_AUDIT_LOG_MAX_PROMPT_CHARS"
         value = tostring(var.detailed_audit_log_max_prompt_chars)
+      }
+      env {
+        name  = "MEMORY_BANK_ENABLED"
+        value = tostring(var.memory_bank_enabled)
+      }
+      env {
+        name  = "MEMORY_BANK_LOCATION"
+        value = var.memory_bank_location
+      }
+      env {
+        name  = "MEMORY_BANK_AGENT_ENGINE_ID"
+        value = var.memory_bank_agent_engine_id
       }
 
       liveness_probe {

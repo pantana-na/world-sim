@@ -116,11 +116,11 @@ def test_reconciliation_quest_spawning_festival_thaw_and_seasonal_craft_champion
         villagers=villagers,
         market=market,
         bulletin_board=bulletins,
-        day=5,
+        day=10,
         game_minute=1100,
     )
     assert award is not None
-    assert "Seasonal Craft Fair Champion (Day 5)" in award
+    assert "Seasonal Craft Fair Champion (Day 10)" in award
     assert len(bulletins) == 1
     assert "Artisan of the Season" in bulletins[0].title
     # Idempotent on same day
@@ -128,6 +128,6 @@ def test_reconciliation_quest_spawning_festival_thaw_and_seasonal_craft_champion
         villagers=villagers,
         market=market,
         bulletin_board=bulletins,
-        day=5,
+        day=10,
         game_minute=1140,
     ) is None

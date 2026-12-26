@@ -379,7 +379,7 @@ def test_bug_v224_05_durable_consumption_loan_default_and_seasonal_xp() -> None:
         BulletinPost(postId="post-champion-d30", author="Council", title="🏆 Artisan of the Season: Elena!", body="x", day=30),
     ]
     res = maybe_award_seasonal_craft_champion(
-        villagers=vs, market=mkt, bulletin_board=posts, day=35, game_minute=1080
+        villagers=vs, market=mkt, bulletin_board=posts, day=40, game_minute=1080
     )
     assert res is not None and "Bram" in res
 

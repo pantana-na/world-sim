@@ -292,7 +292,7 @@ def test_repeating_10_day_seasons_and_rollover_pruning() -> None:
     assert maybe_spawn_traveling_caravan(market=mkt, active_events=evts, bulletin_board=posts, day=18, game_minute=720) is not None
 
     vs = {v.id: v for v in create_initial_villagers()}
-    assert maybe_award_seasonal_craft_champion(villagers=vs, market=mkt, bulletin_board=posts, day=15, game_minute=1080) is not None
+    assert maybe_award_seasonal_craft_champion(villagers=vs, market=mkt, bulletin_board=posts, day=15, game_minute=1080) is None
     assert maybe_award_seasonal_craft_champion(villagers=vs, market=mkt, bulletin_board=posts, day=20, game_minute=1080) is not None
 
     projs = create_initial_projects()

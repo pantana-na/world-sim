@@ -960,34 +960,57 @@ def settle_villager_meal(
     price_entry = market.prices.get(meal_id)
     meal_price = price_entry.current_price if price_entry else BASE_ITEM_PRICES.get(meal_id, 10)
     if villager.gold < meal_price:
-        # v2.7 Barter Swap: if cash-tight villager carries >= 2 of their signature craft good, swap 1 for a hot meal!
+        # v2.7/v2.28 BUG-V227-04: Craft-for-meal barter swap. Block if EITHER direction is HOSTILE (<= -35)
+        # unless the villager is genuinely starving (hunger <= 15); otherwise try alternate eatery or meager scraps.
+        either_hostile = _is_hostile(host.id, villager.id) or _is_hostile(villager.id, host.id)
+        barter_host = host
+        barter_meal_id = meal_id
+        if either_hostile and villager.needs.hunger > 15:
+            alt_id, alt_meal = candidates[1] if host.id == candidates[0][0] else candidates[0]
+            alt_host = villagers.get(alt_id)
+            if (
+                alt_host is not None
+                and alt_host.id != villager.id
+                and not (_is_hostile(alt_host.id, villager.id) or _is_hostile(villager.id, alt_host.id))
+            ):
+                barter_host, barter_meal_id = alt_host, alt_meal
+            else:
+                villager.needs.hunger = clamp_need(villager.needs.hunger + 16)
+                villager.emotion_valence = max(-100, villager.emotion_valence - 6)
+                villager.emotion_drivers = [
+                    "Refused meal service (hostile embargo)",
+                    *[d for d in villager.emotion_drivers if "Refused meal" not in d],
+                ][:4]
+                return (
+                    f"{villager.name} refused to barter with hostile {host.name} and ate meager scraps at home."
+                )
         sig = VILLAGER_SIGNATURE_ITEM.get(villager.id)
-        if sig and sig != meal_id and villager.inventory.get(sig, 0) >= 2 and host.inventory.get(meal_id, 0) >= 1:
+        if sig and sig != barter_meal_id and villager.inventory.get(sig, 0) >= 2 and barter_host.inventory.get(barter_meal_id, 0) >= 1:
             villager.inventory[sig] -= 1
-            host.inventory[meal_id] -= 1
-            if host.inventory[meal_id] <= 0:
-                del host.inventory[meal_id]
-            host.inventory[sig] = min(MAX_VILLAGER_ITEM_STOCK, host.inventory.get(sig, 0) + 1)
+            barter_host.inventory[barter_meal_id] -= 1
+            if barter_host.inventory[barter_meal_id] <= 0:
+                del barter_host.inventory[barter_meal_id]
+            barter_host.inventory[sig] = min(MAX_VILLAGER_ITEM_STOCK, barter_host.inventory.get(sig, 0) + 1)
             barter_tx = TradeTransaction(
                 txId=_new_id("tx"),
                 day=day,
                 gameMinute=game_minute,
                 buyerId=villager.id,
-                sellerId=host.id,
-                itemId=meal_id,
+                sellerId=barter_host.id,
+                itemId=barter_meal_id,
                 quantity=1,
                 unitPrice=0,
                 totalGold=0,
                 kind="BARTER",
-                note=f"{villager.name} bartered 1x {ITEM_BY_ID[sig].name} for a hot meal from {host.name}",
+                note=f"{villager.name} bartered 1x {ITEM_BY_ID[sig].name} for a hot meal from {barter_host.name}",
             )
             market.trade_ledger.append(barter_tx)
             if len(market.trade_ledger) > 40:
                 del market.trade_ledger[:-40]
             villager.needs.hunger = clamp_need(villager.needs.hunger + 44)
             villager.reputation = clamp_need(villager.reputation + 1)
-            host.reputation = clamp_need(host.reputation + 1)
-            return f"{villager.name} bartered 1x {ITEM_BY_ID[sig].name} with {host.name} for a hot meal."
+            barter_host.reputation = clamp_need(barter_host.reputation + 1)
+            return f"{villager.name} bartered 1x {ITEM_BY_ID[sig].name} with {barter_host.name} for a hot meal."
         # v2.14 BUG-V213-06: Broke villager gets only a meager scrap/foraged meal (+18, -6 valence)
         villager.needs.hunger = clamp_need(villager.needs.hunger + 18)
         villager.emotion_valence = max(-100, villager.emotion_valence - 6)
@@ -1331,8 +1354,24 @@ def summarize_conflicts_for_villager(
     villager_names: dict[str, str],
     current_day: int | None = None,
 ) -> list[str]:
+    # v2.28 B6: Sort OPEN_CONFLICT -> ESCALATING -> ACTIVE -> COMPROMISED -> RESOLVED (involving villager first)
+    # BEFORE slicing to [:5] so recently RESOLVED votes never push active disputes out of the prompt!
+    def _priority(c: VillageConflict) -> tuple[int, int, int, str]:
+        if c.status == "RESOLVED":
+            tier = 4
+        elif c.status == "COMPROMISED":
+            tier = 3
+        elif c.is_open_conflict:
+            tier = 0
+        elif c.status == "ESCALATING":
+            tier = 1
+        else:
+            tier = 2
+        involved = 0 if (villager_id in c.side_a_ids or villager_id in c.side_b_ids) else 1
+        return (tier, involved, -int(c.tension), c.conflict_id)
+
     lines: list[str] = []
-    for c in conflicts:
+    for c in sorted(conflicts, key=_priority):
         if c.status == "RESOLVED":
             # v2.5: Keep recently resolved votes (<= 2 days) with explicit YOU WON / YOU LOST tag!
             if current_day is not None and c.resolved_day is not None and (current_day - c.resolved_day) <= 2:
@@ -1752,6 +1791,16 @@ def run_eatery_wholesale_orders(
         candidate_queue = [*fresh_eligible, *recent_eligible]
 
         orders_placed = 0
+        # v2.28 REAL-V227-01: Allow up to 1 pragmatic wholesale order/day to a non-hostile rival (aff > -35)
+        # with lower cash (< 80g) when only blocked by a rival trust<25 boycott, preventing permanent
+        # 2-supplier wholesale monopolies when an eatery gets into rivalries with 6/8 artisans.
+        rival_pragmatic_used = any(
+            tx.kind == "WHOLESALE"
+            and tx.buyer_id == buyer.id
+            and tx.day == day
+            and lookup_directed_affinity(relationships, tx.seller_id, buyer.id) <= -10
+            for tx in market.trade_ledger
+        )
         for sup in candidate_queue:
             if buyer.gold < 110 or orders_placed >= 2:
                 break
@@ -1761,7 +1810,7 @@ def run_eatery_wholesale_orders(
             spec = ITEM_BY_ID[sig]
             price_entry = market.prices.get(sig)
             raw_price = price_entry.current_price if price_entry else BASE_ITEM_PRICES.get(sig, 12)
-            allowed, unit_price, _reason = evaluate_trade_relationship_policy(
+            allowed, unit_price, reason = evaluate_trade_relationship_policy(
                 buyer_id=buyer.id,
                 seller_id=sup.id,
                 item_id=sig,
@@ -1772,6 +1821,19 @@ def run_eatery_wholesale_orders(
                 alliances=alliances,
                 day=day,
             )
+            used_pragmatic = False
+            if (
+                not allowed
+                and not rival_pragmatic_used
+                and sup.gold < 80
+                and reason
+                and reason.startswith("Trade Boycott:")
+                and lookup_directed_affinity(relationships, sup.id, buyer.id) > -35
+                and lookup_directed_affinity(relationships, buyer.id, sup.id) > -35
+            ):
+                allowed = True
+                unit_price = max(1, int(round(raw_price * 1.20)))
+                used_pragmatic = True
             if not allowed or buyer.gold < unit_price:
                 continue
             new_b_gold, new_s_gold, _tx = execute_coin_trade(
@@ -1800,6 +1862,8 @@ def run_eatery_wholesale_orders(
             award_craft_xp(sup, 2 if steward_policy_code == "ARTISAN_APPRENTICE_GRANT" else 1)
             ordered_today.add(sup.id)
             orders_placed += 1
+            if used_pragmatic:
+                rival_pragmatic_used = True
             notes.append(f"{buyer.name} ordered {spec.name} from {sup.name} ({unit_price}g).")
     return notes
 
@@ -2007,8 +2071,9 @@ def maybe_award_seasonal_craft_champion(
     recent_winners: list[str] | None = None,
 ) -> str | None:
     """v2.8/v2.13: On Day 5 & Day 10 of every 10-day season, celebrate Willowbrook's Artisan of the Season."""
+    # v2.28 REAL-V227-02: 10-day cadence (D10, D20, D30...) matching one full season.
     season_day = ((day - 1) % 10) + 1
-    if season_day not in (5, 10) or not villagers:
+    if season_day != 10 or not villagers:
         return None
     post_id = f"post-champion-d{day}"
     if any(p.post_id == post_id for p in bulletin_board):
@@ -2056,17 +2121,26 @@ def maybe_award_seasonal_craft_champion(
                 else:
                     break
 
-    # v2.25/v2.27: Score per-season craft XP (when tracked) instead of lifetime cumulative XP,
-    # and apply stacking repeat-winner penalty (-40 * consecutive streak) so one artisan can't sweep forever.
+    # v2.25/v2.27/v2.28: Score per-season craft XP, cap wealth bonus at 30 so runaway gold doesn't lock
+    # the trophy, and apply cumulative recent-win penalty (-30 per win in history + -20 immediately prior).
     use_season_xp = any(v.season_craft_xp > 0 for v in villagers.values())
+    recent_list = list(recent_winners or [])
+    last_winner_id = recent_list[-1] if recent_list else None
+
+    def _artisan_penalty(v: VillagerState) -> int:
+        if recent_list:
+            cnt = recent_list.count(v.id)
+            return cnt * 30 + (20 if v.id == last_winner_id else 0)
+        return 40 * streak_by_id.get(v.id, streak_by_name.get(v.name, 0))
+
     winner = max(
         villagers.values(),
         key=lambda v: (
             craft_sales_by_seller.get(v.id, 0) * 12
             + (v.season_craft_xp if use_season_xp else v.craft_xp) * 3
             + v.reputation
-            + v.gold // 10
-            - (40 * streak_by_id.get(v.id, streak_by_name.get(v.name, 0))),
+            + min(30, v.gold // 10)
+            - _artisan_penalty(v),
             v.id,
         ),
     )
@@ -2080,10 +2154,13 @@ def maybe_award_seasonal_craft_champion(
     if winner.needs.hunger > 18 and winner.needs.energy > 18 and winner.emotion_valence >= 10:
         winner.mood = "proud"
     prize_note = ""
-    if market.treasury_gold >= 10:
-        market.treasury_gold -= 10
-        winner.gold += 10
-        prize_note = " (awarded 10g from Village Treasury)"
+    # v2.28 REAL-V227-02: Preserve the 18g Treasury floor across civic award payouts.
+    avail_treasury = max(0, market.treasury_gold - 18)
+    artisan_prize = 10 if avail_treasury >= 10 else (5 if avail_treasury >= 5 else 0)
+    if artisan_prize > 0:
+        market.treasury_gold -= artisan_prize
+        winner.gold += artisan_prize
+        prize_note = f" (awarded {artisan_prize}g from Village Treasury)"
     summary = (
         f"Seasonal Craft Fair Champion (Day {day}): {winner.name} ({winner.role}) "
         f"honored for outstanding craft & trade (reputation {winner.reputation}/100){prize_note}!"
@@ -2371,13 +2448,12 @@ def contribute_to_project(
             apply_valence_boost(v, 8)
             if v.needs.hunger > 20 and v.needs.energy > 20 and v.emotion_valence >= 10 and v.name in project.contributors:
                 v.mood = "proud"
-        if market is not None and market.treasury_gold >= 4:
+        if market is not None and market.treasury_gold >= 22:
             contrib_vs = [v for v in villagers.values() if v.name in project.contributors]
             contrib_vs.sort(key=lambda x: (x.gold, x.id))
-            # v2.23: Cap completion bonus at 2 lowest-gold contributors (8g max) so a single landmark
-            # does not drain the Treasury right before Harvest Fair / Artisan of the Season awards.
+            # v2.23/v2.28 REAL-V227-02: Cap completion bonus at 2 lowest-gold contributors (8g max) AND keep 18g Treasury floor.
             for cv in contrib_vs[:2]:
-                if market.treasury_gold < 4:
+                if market.treasury_gold < 22:
                     break
                 market.treasury_gold -= 4
                 cv.gold += 4
@@ -2713,9 +2789,11 @@ def run_seasonal_harvest_fair(
 
     prize_each = 0
     if market is not None:
-        if market.treasury_gold >= 16:
+        # v2.28 REAL-V227-02: Preserve 18g Treasury floor across Harvest Fair payouts.
+        avail_fair = max(0, market.treasury_gold - 18)
+        if avail_fair >= 16:
             prize_each = 8
-        elif market.treasury_gold >= 8:
+        elif avail_fair >= 8:
             prize_each = 4
     for champ in (cul_champ, art_champ):
         # v2.27 REAL-V226-02: Cap civic award reputation bonus at 85
@@ -2968,7 +3046,7 @@ def maybe_issue_or_repay_community_loan(
     borrower = needy[0]
     lenders = sorted(
         [v for v in villagers.values() if v.id != borrower.id and v.gold >= 115],
-        key=lambda x: -x.gold,
+        key=lambda x: (-lookup_directed_affinity(relationships, x.id, borrower.id), -x.gold, x.id),
     )
     for lender in lenders:
         # v2.27 BUG-V226-03: 15-day lender cooldown after a borrower defaults (no same-day re-lending!)
@@ -2983,7 +3061,9 @@ def maybe_issue_or_repay_community_loan(
             continue
         aff = lookup_directed_affinity(relationships, lender.id, borrower.id)
         trust = lookup_directed_trust(relationships, lender.id, borrower.id)
-        if aff >= 20 and trust >= 40:
+        # v2.28 REAL-V227-01: Allow pragmatic loans from non-hostile neighbors (aff >= -10, trust >= 25),
+        # not only Friends (aff >= 20, trust >= 40), so loans don't dry up completely after Day 7.
+        if aff >= -10 and trust >= 25:
             amount = 20
             lender.gold -= amount
             borrower.gold += amount
@@ -3120,8 +3200,12 @@ def apply_daily_fiscal_policy_and_sinks(
     stipend_recipients: list[str] = []
     for vid in sorted(villagers.keys()):
         v = villagers[vid]
-        # v2.27 REAL-V226-01: Steeper progressive wealth levy brackets so runaway monopolies contribute fairly
-        if v.gold >= 600:
+        # v2.27/v2.28 REAL-V227-01: Steeper upper progressive wealth levy brackets so runaway monopolies contribute fairly
+        if v.gold >= 1000:
+            tax = 24
+        elif v.gold >= 800:
+            tax = 16
+        elif v.gold >= 600:
             tax = 10
         elif v.gold >= 350:
             tax = 6

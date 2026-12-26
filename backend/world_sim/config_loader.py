@@ -35,6 +35,18 @@ class AuditLogConfig(BaseModel):
         return cleaned
 
 
+class MemoryBankConfig(BaseModel):
+    """v2.28 Configuration for standalone Vertex AI Agent Engine Memory Bank (long-term recall)."""
+
+    enabled: bool = False
+    project_id: str = ""
+    location: str = Field(default="asia-southeast1")
+    agent_engine_id: str = ""
+    timeout_sec: float = Field(default=4.0, ge=0.5, le=15.0)
+    top_k: int = Field(default=5, ge=1, le=12)
+    min_importance_for_ingest: int = Field(default=8, ge=1, le=10)
+
+
 class EnvironmentBlock(BaseModel):
     gcp_project: str
     cloud_run_service: str = Field(min_length=3, max_length=63)
@@ -126,6 +138,47 @@ def load_audit_log_config(env_map: Mapping[str, str]) -> AuditLogConfig:
         include_prompts=parse_bool_env(env_map.get("DETAILED_AUDIT_LOG_INCLUDE_PROMPTS"), default=True),
         snapshot_interval_minutes=max(0, min(1440, _int_val("DETAILED_AUDIT_LOG_SNAPSHOT_INTERVAL_MINUTES", 60))),
         max_prompt_chars=max(500, min(100000, _int_val("DETAILED_AUDIT_LOG_MAX_PROMPT_CHARS", 16000))),
+    )
+
+
+def load_memory_bank_config(env_map: Mapping[str, str]) -> MemoryBankConfig:
+    """Parse Vertex AI Agent Engine Memory Bank parameters from `.env` or `os.environ`."""
+    def _int_val(key: str, default: int) -> int:
+        raw = env_map.get(key, "").strip()
+        if not raw:
+            return default
+        try:
+            return int(raw)
+        except ValueError:
+            return default
+
+    def _float_val(key: str, default: float) -> float:
+        raw = env_map.get(key, "").strip()
+        if not raw:
+            return default
+        try:
+            return float(raw)
+        except ValueError:
+            return default
+
+    project = (
+        env_map.get("MEMORY_BANK_PROJECT", "").strip()
+        or env_map.get("GOOGLE_CLOUD_PROJECT", "").strip()
+    )
+    location = (
+        env_map.get("MEMORY_BANK_LOCATION", "").strip()
+        or env_map.get("GCP_REGION", "").strip()
+        or "asia-southeast1"
+    )
+    engine_id = env_map.get("MEMORY_BANK_AGENT_ENGINE_ID", "").strip()
+    return MemoryBankConfig(
+        enabled=parse_bool_env(env_map.get("MEMORY_BANK_ENABLED"), default=False),
+        project_id=project,
+        location=location,
+        agent_engine_id=engine_id,
+        timeout_sec=max(0.5, min(15.0, _float_val("MEMORY_BANK_TIMEOUT_SEC", 4.0))),
+        top_k=max(1, min(12, _int_val("MEMORY_BANK_TOP_K", 5))),
+        min_importance_for_ingest=max(1, min(10, _int_val("MEMORY_BANK_MIN_IMPORTANCE", 8))),
     )
 
 

@@ -58,7 +58,7 @@ def test_bug_v222_02_artisan_excludes_meals_and_penalizes_repeat_winner() -> Non
     priya = vs["priya-potter"]
     bram = vs["bram-blacksmith"]
     mkt = create_initial_market(vs)
-    mkt.treasury_gold = 25
+    mkt.treasury_gold = 35  # >= 18g floor + 10g Artisan prize (v2.28)
 
     # Give Nora 15 MEAL sales (should be ignored!) and Priya 3 WHOLESALE craft sales + higher craft_xp
     for i in range(15):
@@ -78,24 +78,24 @@ def test_bug_v222_02_artisan_excludes_meals_and_penalizes_repeat_winner() -> Non
     priya.craft_xp = 20
     posts: list[BulletinPost] = []
     res1 = maybe_award_seasonal_craft_champion(
-        villagers=vs, market=mkt, bulletin_board=posts, day=5, game_minute=1080
+        villagers=vs, market=mkt, bulletin_board=posts, day=10, game_minute=1080
     )
     assert res1 is not None and "Priya" in res1
-    assert mkt.treasury_gold == 15  # 25 - 10g prize paid!
+    assert mkt.treasury_gold == 25  # 35 - 10g prize paid (keeps >= 18g floor)!
 
-    # Day 10: Bram has nearly equal score to Priya -> repeat-winner penalty (-40) rotates award to Bram!
+    # Day 20: Bram has nearly equal score to Priya -> repeat-winner penalty rotates award to Bram!
     priya.reputation = 65
     bram.reputation = 65
     bram.craft_xp = 20
     for i in range(3):
         mkt.trade_ledger.append(
             TradeTransaction(
-                txId=f"tx-b-{i}", day=9, gameMinute=700 + i, buyerId=nora.id,
+                txId=f"tx-b-{i}", day=19, gameMinute=700 + i, buyerId=nora.id,
                 sellerId=bram.id, itemId="iron_hinges", quantity=1, unitPrice=22, totalGold=22, kind="WHOLESALE",
             )
         )
     res2 = maybe_award_seasonal_craft_champion(
-        villagers=vs, market=mkt, bulletin_board=posts, day=10, game_minute=1080
+        villagers=vs, market=mkt, bulletin_board=posts, day=20, game_minute=1080
     )
     assert res2 is not None and "Bram" in res2
 
@@ -125,8 +125,8 @@ def test_v223_treasury_8g_reserve_guild_cap_2_and_soft_storm_wholesale() -> None
     assert mkt.treasury_gold >= 10
     assert vs["priya-potter"].gold < 400
 
-    # Guild completion bonus caps at 2 lowest-gold contributors (8g max, not 12g)
-    mkt.treasury_gold = 20
+    # Guild completion bonus caps at 2 lowest-gold contributors (8g max, preserving 18g floor in v2.28)
+    mkt.treasury_gold = 38
     vs["elena-tailor"].gold = 30
     vs["mei-herbalist"].gold = 40
     vs["owen-librarian"].gold = 50
@@ -149,7 +149,7 @@ def test_v223_treasury_8g_reserve_guild_cap_2_and_soft_storm_wholesale() -> None
         active_events=[], bulletin_board=[], day=4, game_minute=720, item_id="linen_cloaks", market=mkt,
     )
     assert proj.status == "COMPLETED"
-    assert mkt.treasury_gold == 12  # 20 - 2*4g (Owen skipped as 3rd lowest!)
+    assert mkt.treasury_gold == 30  # 38 - 2*4g (Owen skipped as 3rd lowest, >= 18g floor!)
     assert new_g == 34 and vs["mei-herbalist"].gold == 44 and vs["owen-librarian"].gold == 50
 
     # Soft storm-rush bonus (+15): 4 recent orders (-100) makes even a storm-rush supplier yield to a fresh non-storm vendor

@@ -165,7 +165,7 @@ logger = logging.getLogger("world_sim.engine")
 NPC_CONVERSATION_COOLDOWN_MINS = 120
 PAIR_CONVERSATION_COOLDOWN_MINS = 300
 MAX_CONCURRENT_CONVERSATIONS = 3
-NPC_CONVERSATION_TURNS = 2
+NPC_CONVERSATION_TURNS = 4
 MAX_CACHED_DIALOGUE = 40
 MAX_CACHED_MEMORIES_PER_VILLAGER = 40
 REPO_IO_TIMEOUT_SEC = 5.0
@@ -2312,7 +2312,7 @@ class VillageSimulation:
     async def run_group_conversation(
         self,
         participant_ids: list[str],
-        turns: int = 4,
+        turns: int = 8,
     ) -> list[DialogueTurn]:
         """Run a multi-party (3-4 villager) roundtable conversation during festivals, events, or bell gatherings."""
         unique_ids = list(dict.fromkeys(participant_ids))[:4]
@@ -2366,7 +2366,7 @@ class VillageSimulation:
                             participants.append(other.id)
                             other.last_conversation_minute = now_total
                     if len(participants) >= 3:
-                        effective_turns = min(MAX_DIALOGUE_TURNS, max(turns, len(participants)))
+                        effective_turns = min(MAX_DIALOGUE_TURNS, max(turns, len(participants) * 2))
         return await self._run_multi_npc_conversation(participants, turns=effective_turns)
 
     async def _run_multi_npc_conversation(

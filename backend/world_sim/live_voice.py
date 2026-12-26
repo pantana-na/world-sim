@@ -42,8 +42,9 @@ logger = logging.getLogger("world_sim.live_voice")
 
 DEFAULT_LIVE_MODEL = "gemini-3.8-live"
 DEFAULT_LIVE_LOCATION = "asia-south1"
-DEFAULT_LIVE_FALLBACK_MODEL = "gemini-live-2.5-flash-native-audio"
-DEFAULT_LIVE_FALLBACK_LOCATION = "global"
+# Cross-region failover using the same live-verified model (gemini-live-2.5-flash-native-audio @ global returns 1008).
+DEFAULT_LIVE_FALLBACK_MODEL = "gemini-3.8-live"
+DEFAULT_LIVE_FALLBACK_LOCATION = "eu"
 
 LIVE_INPUT_SAMPLE_RATE = 16000
 LIVE_OUTPUT_SAMPLE_RATE = 24000
@@ -420,11 +421,19 @@ class GeminiLiveProxyService:
         self.primary_location = (
             primary_location or os.getenv("GEMINI_LIVE_LOCATION") or DEFAULT_LIVE_LOCATION
         ).strip()
+        raw_fb_model = (
+            fallback_model if fallback_model is not None else os.getenv("GEMINI_LIVE_FALLBACK_MODEL")
+        )
         self.fallback_model = (
-            fallback_model or os.getenv("GEMINI_LIVE_FALLBACK_MODEL") or DEFAULT_LIVE_FALLBACK_MODEL
+            DEFAULT_LIVE_FALLBACK_MODEL if raw_fb_model is None else raw_fb_model
         ).strip()
+        raw_fb_loc = (
+            fallback_location
+            if fallback_location is not None
+            else os.getenv("GEMINI_LIVE_FALLBACK_LOCATION")
+        )
         self.fallback_location = (
-            fallback_location or os.getenv("GEMINI_LIVE_FALLBACK_LOCATION") or DEFAULT_LIVE_FALLBACK_LOCATION
+            DEFAULT_LIVE_FALLBACK_LOCATION if raw_fb_loc is None else raw_fb_loc
         ).strip()
         self._connector_fn: LiveConnectorFn = connector_fn or _default_live_connector
 
@@ -458,8 +467,13 @@ class GeminiLiveProxyService:
         if (self.primary_model, self.primary_location) not in _AFFECTIVE_UNSUPPORTED:
             attempts.append((self.primary_model, self.primary_location, True))
         attempts.append((self.primary_model, self.primary_location, False))
-        if self.fallback_model and (
-            self.fallback_model != self.primary_model or self.fallback_location != self.primary_location
+        if (
+            self.fallback_model
+            and self.fallback_location
+            and (
+                self.fallback_model != self.primary_model
+                or self.fallback_location != self.primary_location
+            )
         ):
             if (self.fallback_model, self.fallback_location) not in _AFFECTIVE_UNSUPPORTED:
                 attempts.append((self.fallback_model, self.fallback_location, True))

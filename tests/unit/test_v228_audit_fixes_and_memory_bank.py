@@ -7,6 +7,7 @@ import json
 from typing import Any
 
 import httpx
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -336,6 +337,84 @@ def test_b8_memory_entry_scope_and_explicit_zero_live_delta_helper() -> None:
         assert await sim.recall_long_term_memories("owen-librarian", "note") == []
 
     asyncio.run(_run())
+
+
+def test_v228_doubled_npc_conversation_turns_and_live_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+
+    from world_sim.engine import NPC_CONVERSATION_TURNS
+    from world_sim.live_voice import GeminiLiveProxyService
+    from world_sim.models import MAX_DIALOGUE_TURNS, WorldEvent, ZoneId
+
+    assert NPC_CONVERSATION_TURNS == 4
+    assert MAX_DIALOGUE_TURNS == 12
+
+    sim = VillageSimulation(repository=SqliteWorldRepository(":memory:"))
+    calls: list[tuple[list[str], int]] = []
+
+    async def _fake_multi(pids: list[str], turns: int = NPC_CONVERSATION_TURNS) -> list[object]:
+        calls.append((list(pids), turns))
+        return []
+
+    sim._run_multi_npc_conversation = _fake_multi  # type: ignore[method-assign]
+    for v in sim.villagers.values():
+        v.current_zone = ZoneId.BAKERY
+        v.needs.energy = 80
+        v.last_conversation_minute = -1000
+    # 1:1 default (no active event) -> 4 turns
+    sim.active_events.clear()
+    asyncio.run(sim.run_npc_conversation("clara-baker", "bram-blacksmith"))
+    assert calls[-1] == (["clara-baker", "bram-blacksmith"], 4)
+
+    # Auto-expanded 4-NPC gathering -> 8 turns (2 per speaker, within MAX_DIALOGUE_TURNS=12)
+    sim.active_events.append(
+        WorldEvent(
+            eventId="evt-gather",
+            title="Square Gathering",
+            description="Test",
+            zoneId=ZoneId.BAKERY,
+            day=sim.day,
+            startMinute=0,
+            endMinute=1440,
+            createdBy="test",
+            active=True,
+        )
+    )
+    asyncio.run(sim.run_npc_conversation("clara-baker", "bram-blacksmith"))
+    assert len(calls[-1][0]) == 4 and calls[-1][1] == 8
+
+    # Direct group helper default -> 8 turns
+    asyncio.run(sim.run_group_conversation(["clara-baker", "bram-blacksmith", "mei-herbalist", "owen-librarian"]))
+    assert calls[-1][1] == 8
+
+    # Live fallback defaults to live-verified cross-region gemini-3.8-live @ eu
+    monkeypatch.delenv("GEMINI_LIVE_FALLBACK_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_LIVE_FALLBACK_LOCATION", raising=False)
+    svc = GeminiLiveProxyService(project="demo-proj")
+    assert svc.primary_model == "gemini-3.8-live" and svc.primary_location == "asia-south1"
+    assert svc.fallback_model == "gemini-3.8-live" and svc.fallback_location == "eu"
+
+    # Explicit empty fallback disables fallback without falling back to default
+    tried: list[tuple[str, str]] = []
+
+    @contextlib.asynccontextmanager
+    async def _fail_conn(project: str, loc: str, mdl: str, *_args: object):  # type: ignore[no-untyped-def]
+        _ = project
+        tried.append((loc, mdl))
+        raise RuntimeError("boom")
+        yield  # pragma: no cover
+
+    monkeypatch.setenv("GEMINI_LIVE_FALLBACK_MODEL", "")
+    svc_no_fb = GeminiLiveProxyService(project="demo-proj", connector_fn=_fail_conn)
+    assert svc_no_fb.fallback_model == ""
+
+    async def _open() -> None:
+        async with svc_no_fb.open_npc_session(voice_name="Aoede", system_instruction="Hi"):
+            pass
+
+    with pytest.raises(Exception):  # noqa: B017
+        asyncio.run(_open())
+    assert tried == [("asia-south1", "gemini-3.8-live"), ("asia-south1", "gemini-3.8-live")]
 
 
 @settings(max_examples=25)

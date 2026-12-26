@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 MAP_WIDTH = 40
 MAP_HEIGHT = 30
 MAX_PLAYER_MESSAGE_LEN = 400
-MAX_DIALOGUE_TURNS = 6
+MAX_DIALOGUE_TURNS = 12
 
 
 class ZoneId(StrEnum):

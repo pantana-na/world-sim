@@ -223,11 +223,11 @@ def test_b1_b2_b3_balanced_upkeep_wholesale_rotation_and_starting_treasury() -> 
     ok, actual, expected = verify_gold_ledger_invariant(vs, 100, mkt)
     assert ok and actual == expected == 1045
 
-    vs["darius-carpenter"].gold = 205  # v2.29: 200..399 -> 1g wealth tax
+    vs["darius-carpenter"].gold = 205  # v2.30: 150..279 -> 2g wealth tax
     mkt.total_external_exports_gold += 205 - before["darius-carpenter"]
     res = apply_daily_fiscal_policy_and_sinks(market=mkt, villagers=vs, day=3, player_gold=100)
-    assert res["levyCollected"] == 1
-    assert vs["darius-carpenter"].gold == 204
+    assert res["levyCollected"] == 2
+    assert vs["darius-carpenter"].gold == 203
 
     # B2 (v2.29): Any-producer wholesale orders Nora's craft inputs (river_trout, wild_berries) and skips recently ordered supplier first
     nora = vs["nora-innkeeper"]

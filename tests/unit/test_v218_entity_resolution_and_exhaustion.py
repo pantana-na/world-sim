@@ -130,4 +130,4 @@ async def test_bug_v217_02_outcome_eval_uses_16s_timeout_and_1536_tokens() -> No
     await client.evaluate_npc_conversation_outcome(
         vs["clara-baker"], vs["nora-innkeeper"], [("Clara", "Hi")], 1, 600
     )
-    assert seen_cfg and seen_cfg[0].timeout_sec == 16.0 and seen_cfg[0].max_output_tokens == 1536
+    assert seen_cfg and seen_cfg[0].timeout_sec == 18.0 and seen_cfg[0].max_output_tokens == 1024

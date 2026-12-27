@@ -295,9 +295,9 @@ def test_bug_v214_01b_and_02_exhaustion_override_hustle_guard_tiered_eating_and_
 
 
 async def test_bug_v214_01_03_04_timeout_queue_wait_memory_resilience_and_resume_upsert(monkeypatch: Any) -> None:
-    # BUG-V214-01: default timeout_sec is 12.0 and queueWaitMs is separated from apiLatencyMs
+    # BUG-V214-01 / v2.30 B7: default timeout_sec is 18.0 and queueWaitMs is separated from apiLatencyMs
     cfg = ModelRuntimeConfig(model_id="gemini-4-hydrogen", location="global", thinking_level="LOW", project_id="p")
-    assert cfg.timeout_sec == 12.0
+    assert cfg.timeout_sec == 18.0
 
     recorded: list[dict[str, Any]] = []
     cfg1 = ModelRuntimeConfig(

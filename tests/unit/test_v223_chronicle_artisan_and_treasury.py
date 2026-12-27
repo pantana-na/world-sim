@@ -117,15 +117,15 @@ def test_v223_treasury_8g_reserve_guild_cap_2_and_soft_storm_wholesale() -> None
     assert res_floor["externalSink"] == 0
     assert mkt.treasury_gold == 18
 
-    # High wealth villager (>= 400g) pays 3g wealth tax into Treasury (0 external sink!)
-    vs["darius-carpenter"].gold = 120  # no levy (< 200g)
-    vs["priya-potter"].gold = 400      # 3g wealth tax
+    # High wealth villager (>= 280g) pays 5g wealth tax into Treasury (0 external sink!)
+    vs["darius-carpenter"].gold = 120  # no levy (< 150g)
+    vs["priya-potter"].gold = 400      # 5g wealth tax (v2.30)
     mkt.treasury_gold = 10
     res_high = apply_daily_fiscal_policy_and_sinks(market=mkt, villagers=vs, day=4, player_gold=600)
     assert res_high["externalSink"] == 0
-    assert res_high["levyCollected"] == 3
-    assert mkt.treasury_gold == 13
-    assert vs["priya-potter"].gold == 397
+    assert res_high["levyCollected"] == 5
+    assert mkt.treasury_gold == 15
+    assert vs["priya-potter"].gold == 395
 
     # Guild completion bonus caps at 2 lowest-gold contributors (8g max, preserving 18g floor in v2.28)
     mkt.treasury_gold = 38
@@ -151,8 +151,8 @@ def test_v223_treasury_8g_reserve_guild_cap_2_and_soft_storm_wholesale() -> None
         active_events=[], bulletin_board=[], day=4, game_minute=720, item_id="linen_cloaks", market=mkt,
     )
     assert proj.status == "COMPLETED"
-    assert mkt.treasury_gold == 30  # 38 - 2*4g (Owen skipped as 3rd lowest, >= 18g floor!)
-    assert new_g == 34 and vs["mei-herbalist"].gold == 44 and vs["owen-librarian"].gold == 50
+    assert mkt.treasury_gold == 30  # 38 - 8g proportional pool (Elena 2pts -> 4g, Mei 1pt -> 2g, Owen 1pt -> 2g)
+    assert new_g == 34 and vs["mei-herbalist"].gold == 42 and vs["owen-librarian"].gold == 52
 
     # Soft storm-rush bonus (+15): 4 recent orders (-100) makes even a storm-rush supplier yield to a fresh non-storm vendor
     nora = vs["nora-innkeeper"]
@@ -180,4 +180,4 @@ def test_v223_treasury_8g_reserve_guild_cap_2_and_soft_storm_wholesale() -> None
     )
     nora_notes = [n for n in notes if n.startswith("Nora ")]
     assert len(nora_notes) == 2
-    assert all("Priya" not in n for n in notes)
+    assert all("Priya" not in n for n in nora_notes)

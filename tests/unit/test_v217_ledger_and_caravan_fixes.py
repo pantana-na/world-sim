@@ -65,7 +65,7 @@ def test_bug_v216_01_guild_completion_bonus_conserves_exact_gold_for_finishing_c
         market=mkt,
     )
     assert msg is not None and proj.status == "COMPLETED"
-    assert elena.gold == 24  # Received her +4g bonus without being overwritten!
+    assert elena.gold == 25  # v2.30 proportional bonus: Elena 2 pts vs Bram 1 pt of 8g pool -> +5g (not overwritten!)
     assert compute_total_money_supply(vs, player_gold, mkt) == initial
 
     # 2. Gold (15g) contribution completion where finishing villager IS in lowest-3 contributors

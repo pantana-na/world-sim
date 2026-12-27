@@ -177,6 +177,8 @@ logger = logging.getLogger("world_sim.engine")
 NPC_CONVERSATION_COOLDOWN_MINS = 120
 PAIR_CONVERSATION_COOLDOWN_MINS = 300
 MAX_CONCURRENT_CONVERSATIONS = 3
+NPC_CONVERSATION_MIN_TURNS = 3
+NPC_CONVERSATION_MAX_TURNS = 5
 NPC_CONVERSATION_TURNS = 4
 MAX_CACHED_DIALOGUE = 40
 MAX_CACHED_MEMORIES_PER_VILLAGER = 40
@@ -430,16 +432,18 @@ class VillageSimulation:
         self,
         villager: VillagerState,
         counterpart_id: str | None = None,
+        *,
+        compact: bool = False,
     ) -> WorldContextBrief:
         """Assemble live weather, events, gossip, beliefs, relationship & anti-repetition cues."""
         villager_names = {v.id: v.name for v in self.villagers.values()}
         active_evts = [
-            f"{e.title} ({ZONE_BY_ID[e.zone_id].name}): {e.description}"
+            f"{e.title} ({ZONE_BY_ID[e.zone_id].name}): {truncate_clean(e.description, 100) if compact else e.description}"
             for e in self.active_events
             if e.active or (e.day == self.day and e.end_minute > self.game_minute)
         ][-3:]
         fresh_bulletins = [p for p in self.bulletin_board if (self.day - p.day) <= 2]
-        bulletins = [f"'{p.title}' — {p.body[:80]}" for p in fresh_bulletins[-3:]]
+        bulletins = [f"'{p.title}' — {truncate_clean(p.body, 80)}" for p in fresh_bulletins[-3:]]
         med_gold = self._median_villager_gold_locked()
         ratio_med = villager.gold / max(1.0, med_gold)
         if villager.gold <= 20 or ratio_med < 0.35:
@@ -516,7 +520,7 @@ class VillageSimulation:
                     rel_parts.append(f"OPPOSING you on '{c.title}' (tension {c.tension}/100)")
                     break
             other_v = self.villagers.get(counterpart_id)
-            if other_v is not None:
+            if other_v is not None and max(other_v.gold, villager.gold) >= 25 and abs(other_v.gold - villager.gold) >= 15:
                 w_ratio = other_v.gold / max(1, villager.gold)
                 if w_ratio >= 2.0:
                     rel_parts.append(f"{other_name} has {other_v.gold}g vs your {villager.gold}g ({w_ratio:.1f}x wealthier)")
@@ -567,11 +571,21 @@ class VillageSimulation:
             f"mood={villager.mood}, valence={villager.emotion_valence:+d}/100"
             + (f" ({', '.join(villager.emotion_drivers[:3])})" if villager.emotion_drivers else "")
         )
-        consequences: list[str] = []
+        consequences_raw: list[str] = []
         for c in self.conflicts:
             if c.active_consequences and (villager.id in c.side_a_ids or villager.id in c.side_b_ids or c.is_open_conflict):
-                consequences.extend(c.active_consequences[:2])
-        consequences.extend(self.market.active_modifiers[:2])
+                consequences_raw.extend(c.active_consequences[:2])
+        consequences_raw.extend(self.market.active_modifiers[:2])
+        # v2.30 (B5): Deduplicate overlapping `[POLICY_CODE]` or identical consequence entries.
+        consequences: list[str] = []
+        seen_conseq: set[str] = set()
+        for cq in consequences_raw:
+            code_part = cq[cq.find("[") : cq.find("]") + 1] if ("[" in cq and "]" in cq and cq.find("]") > cq.find("[")) else ""
+            key = code_part or " ".join(cq.lower().split())[:48]
+            if key in seen_conseq:
+                continue
+            seen_conseq.add(key)
+            consequences.append(cq)
 
         def _cred_tier(score: int) -> str:
             if score >= 75:
@@ -587,9 +601,14 @@ class VillageSimulation:
         elif counterpart_id and counterpart_id in self.villagers:
             cr = self.villagers[counterpart_id].reputation
             rep_parts.append(f"{self.villagers[counterpart_id].name} credibility={cr}/100 ({_cred_tier(cr)})")
+        raw_projects = (
+            ([p for p in self.projects if p.status == "ACTIVE"] or self.projects[-1:])
+            if compact
+            else self.projects
+        )
         project_lines = [
             f"{p.title} ({p.progress_points}/{p.target_points} pts, {p.status})"
-            for p in self.projects
+            for p in raw_projects
         ]
         my_pacts = [p for p in self.alliances if villager.id in p.member_ids]
         alliance_summary = None
@@ -611,18 +630,24 @@ class VillageSimulation:
         )
         steward_summary: str | None = None
         if self.steward:
-            cur_tag = f"Day {self.steward.elected_day}: {self.steward.steward_name}"
-            prior_terms = [h for h in self.steward_history if h != cur_tag][-6:]
-            prior_note = (
-                f" | Prior Stewards (most recent last): {', '.join(prior_terms)}"
-                if prior_terms
-                else " | No prior Steward term recorded yet in this run"
-            )
-            steward_summary = (
-                f"{self.steward.steward_name} (elected Day {self.steward.elected_day}; "
-                f"Steward elections occur every 10 days on Days 5, 15, 25, ...) — "
-                f"{self.steward.policy_title}: {self.steward.policy_effect}{prior_note}"
-            )
+            if compact:
+                steward_summary = (
+                    f"{self.steward.steward_name} (D{self.steward.elected_day}) — "
+                    f"{self.steward.policy_title}: {self.steward.policy_effect}"
+                )
+            else:
+                cur_tag = f"Day {self.steward.elected_day}: {self.steward.steward_name}"
+                prior_terms = [h for h in self.steward_history if h != cur_tag][-6:]
+                prior_note = (
+                    f" | Prior Stewards (most recent last): {', '.join(prior_terms)}"
+                    if prior_terms
+                    else " | No prior Steward term recorded yet in this run"
+                )
+                steward_summary = (
+                    f"{self.steward.steward_name} (elected Day {self.steward.elected_day}; "
+                    f"Steward elections occur every 10 days on Days 5, 15, 25, ...) — "
+                    f"{self.steward.policy_title}: {self.steward.policy_effect}{prior_note}"
+                )
         champ_notes: list[str] = []
         if self.harvest_fair is not None and 0 <= (self.day - self.harvest_fair.day) < 10:
             if villager.id == self.harvest_fair.culinary_champion_id:
@@ -642,22 +667,32 @@ class VillageSimulation:
                     f"Artisan of the Season (Day {self.artisan_champion_day}): {self.artisan_champion_name or self.artisan_champion_id}"
                 )
         fair_champion_summary = "; ".join(champ_notes) if champ_notes else None
-        # v2.12.2 BUG-V2121-01: Pin any ACTIVE CommunityLoan involving this villager so it never rolls off known_gossip[-4:]
-        pinned_gossip = list(villager.known_gossip[-4:])
+        # v2.12.2 BUG-V2121-01 / v2.30 B5: Pin active CommunityLoans & dedupe overlapping gossip/bulletin echoes.
+        pinned_gossip: list[str] = []
+        seen_gossip: set[str] = set()
+        bulletin_titles = {p.title.lower() for p in fresh_bulletins[-3:]}
+        for g in villager.known_gossip[-4:]:
+            gl = g.strip().lower()
+            if gl.startswith("read notice '") and any(f"'{bt}'" in gl for bt in bulletin_titles):
+                continue
+            gk = " ".join(gl.split())[:48]
+            if gk not in seen_gossip:
+                seen_gossip.add(gk)
+                pinned_gossip.append(g)
         for ln in self.community_loans:
             if ln.status != "ACTIVE":
                 continue
             if villager.id == ln.borrower_id:
                 l_name = self.villagers[ln.lender_id].name if ln.lender_id in self.villagers else ln.lender_id
                 note = f"Active {ln.amount_gold}g zero-interest community loan from {l_name} (issued Day {ln.issued_day})"
-                if note not in pinned_gossip:
-                    pinned_gossip = [*pinned_gossip[-3:], note]
+                pinned_gossip = [g for g in pinned_gossip if f"community loan to {villager.name.lower()}" not in g.lower() and note.lower() != g.lower()]
+                pinned_gossip = [*pinned_gossip[-3:], note]
             elif villager.id == ln.lender_id:
                 b_name = self.villagers[ln.borrower_id].name if ln.borrower_id in self.villagers else ln.borrower_id
                 note = f"Extended {ln.amount_gold}g zero-interest community loan to {b_name} (issued Day {ln.issued_day})"
-                if note not in pinned_gossip:
-                    pinned_gossip = [*pinned_gossip[-3:], note]
-        # v2.29: Pin active 2-day TradeCredit tabs + build compact economy status line (shared by Gemini 4 & Live)
+                pinned_gossip = [g for g in pinned_gossip if f"community loan to {b_name.lower()}" not in g.lower() and note.lower() != g.lower()]
+                pinned_gossip = [*pinned_gossip[-3:], note]
+        # v2.29/v2.30: Track active 2-day TradeCredit tabs in `economy_status_summary` (and pin in `known_gossip` only in full mode to avoid duplication).
         tab_notes: list[str] = []
         for tc in self.trade_credits:
             if tc.status != "ACTIVE":
@@ -666,13 +701,13 @@ class VillageSimulation:
                 s_name = self.villagers[tc.seller_id].name if tc.seller_id in self.villagers else tc.seller_id
                 note = f"Owe {s_name} {tc.amount_gold}g on trade tab (due Day {tc.due_day})"
                 tab_notes.append(note)
-                if note not in pinned_gossip:
+                if not compact and note not in pinned_gossip:
                     pinned_gossip = [*pinned_gossip[-3:], note]
             elif villager.id == tc.seller_id:
                 b_name = self.villagers[tc.buyer_id].name if tc.buyer_id in self.villagers else tc.buyer_id
                 note = f"{b_name} owes you {tc.amount_gold}g on trade tab (due Day {tc.due_day})"
                 tab_notes.append(note)
-                if note not in pinned_gossip:
+                if not compact and note not in pinned_gossip:
                     pinned_gossip = [*pinned_gossip[-3:], note]
         econ_parts: list[str] = [f"shop={villager.shop_condition}%"]
         if villager.shop_condition < 50:
@@ -714,7 +749,9 @@ class VillageSimulation:
             coreInterests=list(villager.core_interests[:2]),
             wants=want_lines,
             activeConflicts=conflict_lines,
-            marketSummary=summarize_market_for_prompt(self.market, conflicts=self.conflicts, day=self.day),
+            marketSummary=summarize_market_for_prompt(
+                self.market, conflicts=self.conflicts, day=self.day, compact=compact
+            ),
             emotionSummary=emotion_summary,
             activeConsequences=consequences[:4],
             reputationSummary="; ".join(rep_parts),
@@ -1944,7 +1981,7 @@ class VillageSimulation:
                     for post in self.bulletin_board[-5:]:
                         if villager.id not in post.read_by:
                             post.read_by.append(villager.id)
-                            snippet = f"Read notice '{post.title}': {post.body[:80]}"
+                            snippet = f"Read notice '{post.title}': {truncate_clean(post.body, 80)}"
                             if snippet not in villager.known_gossip:
                                 villager.known_gossip = [*villager.known_gossip, snippet][-8:]
 
@@ -2409,7 +2446,7 @@ class VillageSimulation:
                 raw_mems = await self.list_memories_cached(vid, limit=30)
                 weighted = select_weighted_memories(raw_mems, current_day=new_day, current_minute=0, limit=8)
                 async with self._lock:
-                    wctx = self._build_world_context_locked(vcopy)
+                    wctx = self._build_world_context_locked(vcopy, compact=True)
                 try:
                     plan = await self.cognitive.plan_next_day_schedule(
                         villager=vcopy,
@@ -2601,6 +2638,9 @@ class VillageSimulation:
             present = [self.villagers[pid] for pid in participant_ids if pid in self.villagers]
             if len(present) < 2:
                 return []
+            # v2.30 (B8): Never steal a villager already locked in another conversation (e.g., Rowan Live chat).
+            if any(v.active_conversation_id is not None for v in present):
+                return []
             active_ids = [v.id for v in present]
             conv_id = f"conv-{uuid.uuid4().hex[:10]}"
             all_names = [v.name for v in present]
@@ -2614,29 +2654,13 @@ class VillageSimulation:
         produced: list[DialogueTurn] = []
         history: list[tuple[str, str]] = []
         try:
-            for turn_idx in range(min(MAX_DIALOGUE_TURNS, max(1, turns))):
-                speaker_id = active_ids[turn_idx % len(active_ids)]
-                listener_id = active_ids[(turn_idx + 1) % len(active_ids)]
-                async with self._lock:
-                    if self._world_epoch != epoch:
-                        return []
-                    # v2.4: Break cleanly at 4x speed if clock rolled into either speaker's SLEEPING window!
-                    if turn_idx > 0 and (
-                        active_schedule_block(self.villagers[speaker_id], self.game_minute).activity == ActivityType.SLEEPING
-                        or active_schedule_block(self.villagers[listener_id], self.game_minute).activity == ActivityType.SLEEPING
-                    ):
-                        break
-                    speaker_state = self.villagers[speaker_id].model_copy(deep=True)
-                    listener_state = self.villagers[listener_id].model_copy(deep=True)
-                    cur_day, cur_min = self.day, self.game_minute
-                    wctx = self._build_world_context_locked(speaker_state, counterpart_id=listener_id)
-
-                raw_memories = await self.list_memories_cached(speaker_state.id, limit=30)
+            async def _fetch_mems(v_state: VillagerState, other_name: str, conflict_hint: str) -> list[MemoryEntry]:
+                raw_memories = await self.list_memories_cached(v_state.id, limit=30)
                 memories = select_weighted_memories(raw_memories, current_day=cur_day, current_minute=cur_min, limit=5)
                 if self.memory_bank.enabled:
                     ltm_facts = await self.recall_long_term_memories(
-                        speaker_state.id,
-                        f"{listener_state.name} {wctx.active_conflicts[0][:80] if wctx.active_conflicts else ''}".strip(),
+                        v_state.id,
+                        f"{other_name} {conflict_hint}".strip(),
                         top_k=2,
                     )
                     seen_m = {m.summary.lower()[:80] for m in memories}
@@ -2645,7 +2669,7 @@ class VillageSimulation:
                             memories.append(
                                 MemoryEntry(
                                     memoryId=f"mb-npc-{idx_mb}",
-                                    villagerId=speaker_state.id,
+                                    villagerId=v_state.id,
                                     kind="REFLECTION",
                                     summary=fact[:480],
                                     importance=8,
@@ -2654,60 +2678,171 @@ class VillageSimulation:
                                 )
                             )
                             seen_m.add(fact.lower()[:80])
-                line = await self.cognitive.generate_npc_dialogue_turn(
-                    speaker=speaker_state,
-                    listener=listener_state,
-                    history=history,
-                    speaker_memories=memories,
-                    game_day=cur_day,
-                    game_minute=cur_min,
-                    world_context=wctx,
-                    group_names=all_names if len(active_ids) > 2 else None,
-                )
-                history.append((speaker_state.name, line))
+                return memories
+
+            async def _record_turn(
+                sp_state: VillagerState,
+                li_state: VillagerState,
+                text: str,
+                t_day: int,
+                t_min: int,
+                *,
+                script_mode: bool = False,
+                script_len: int | None = None,
+            ) -> bool:
                 turn = DialogueTurn(
                     turnId=f"turn-{uuid.uuid4().hex[:10]}",
                     conversationId=conv_id,
-                    speakerId=speaker_state.id,
-                    speakerName=speaker_state.name,
-                    listenerId=listener_state.id,
+                    speakerId=sp_state.id,
+                    speakerName=sp_state.name,
+                    listenerId=li_state.id,
                     groupParticipants=list(active_ids) if len(active_ids) > 2 else None,
-                    text=line,
-                    gameDay=cur_day,
-                    gameMinute=cur_min,
+                    text=text,
+                    gameDay=t_day,
+                    gameMinute=t_min,
                     createdAt=datetime.now(tz=UTC).isoformat(),
                 )
-
                 async with self._lock:
                     if self._world_epoch != epoch:
-                        return []
+                        return False
+                    live_speaker = self.villagers.get(sp_state.id)
+                    # v2.30 (B8): If a Live chat took over this villager, stop writing NPC bubbles for them.
+                    if live_speaker and live_speaker.active_conversation_id == conv_id:
+                        live_speaker.speech_bubble = text[:200]
+                        self._bubble_ttl[live_speaker.id] = 14
                     produced.append(turn)
                     self._recent_dialogue.append(turn)
-                    self._record_dialogue_count_locked(cur_day, 1)
-                    live_speaker = self.villagers.get(speaker_state.id)
-                    if live_speaker:
-                        live_speaker.speech_bubble = line[:200]
-                        self._bubble_ttl[live_speaker.id] = 14
+                    self._record_dialogue_count_locked(t_day, 1)
                 try:
                     await self._repo_call(self.repo.append_dialogue, self.world_id, turn)
                 except Exception:
                     logger.warning("Transient append_dialogue failure for %s; continuing NPC conversation", turn.turn_id)
+                payload: dict[str, Any] = {
+                    "turn": turn.model_dump(mode="json", by_alias=True),
+                    "zone": sp_state.current_zone.value,
+                    "speakerMood": sp_state.mood,
+                    "speakerValence": sp_state.emotion_valence,
+                    "listenerMood": li_state.mood,
+                    "groupParticipants": active_ids if len(active_ids) > 2 else None,
+                }
+                if script_mode:
+                    payload["scriptMode"] = True
+                    payload["scriptTurnCount"] = script_len
                 self.audit.record_event(
                     category="dialogue",
                     event_type="npc_turn",
-                    actor_ids=[speaker_state.id, listener_state.id],
-                    summary=f"{speaker_state.name} -> {listener_state.name}: {line[:180]}",
-                    payload={
-                        "turn": turn.model_dump(mode="json", by_alias=True),
-                        "zone": speaker_state.current_zone.value,
-                        "speakerMood": speaker_state.mood,
-                        "speakerValence": speaker_state.emotion_valence,
-                        "listenerMood": listener_state.mood,
-                        "groupParticipants": active_ids if len(active_ids) > 2 else None,
-                    },
-                    day=cur_day,
-                    game_minute=cur_min,
+                    actor_ids=[sp_state.id, li_state.id],
+                    summary=f"{sp_state.name} -> {li_state.name}: {text[:180]}",
+                    payload=payload,
+                    day=t_day,
+                    game_minute=t_min,
                 )
+                return True
+
+            # v2.30 (T1): Single-call multi-turn NPC script (natural 3-5 turns for 1-on-1; scales for 3-4 gatherings).
+            script_turns: list[tuple[str, str]] | None = None
+            script_fn = getattr(self.cognitive, "generate_npc_conversation_script", None)
+            if callable(script_fn) and turns >= NPC_CONVERSATION_MIN_TURNS:
+                async with self._lock:
+                    if self._world_epoch != epoch:
+                        return []
+                    cur_day, cur_min = self.day, self.game_minute
+                    p_copies = [self.villagers[pid].model_copy(deep=True) for pid in active_ids if pid in self.villagers]
+                    if len(p_copies) < 2:
+                        return []
+                    zone_label = ZONE_BY_ID[p_copies[0].current_zone].name
+                    p_ctxs = {
+                        p.id: self._build_world_context_locked(
+                            p,
+                            counterpart_id=active_ids[(idx + 1) % len(active_ids)],
+                            compact=True,
+                        )
+                        for idx, p in enumerate(p_copies)
+                    }
+                mems_list = await asyncio.gather(
+                    *(
+                        _fetch_mems(
+                            p,
+                            ", ".join(o.name for o in p_copies if o.id != p.id),
+                            p_ctxs[p.id].active_conflicts[0][:80] if p_ctxs[p.id].active_conflicts else "",
+                        )
+                        for p in p_copies
+                    )
+                )
+                mems_by_id = {p.id: ml for p, ml in zip(p_copies, mems_list, strict=True)}
+                if len(p_copies) == 2:
+                    lo_t = NPC_CONVERSATION_MIN_TURNS
+                    hi_t = NPC_CONVERSATION_MAX_TURNS if turns <= NPC_CONVERSATION_MAX_TURNS else min(MAX_DIALOGUE_TURNS, turns)
+                    if turns > NPC_CONVERSATION_MAX_TURNS:
+                        lo_t = max(NPC_CONVERSATION_MIN_TURNS, hi_t - 2)
+                elif len(p_copies) == 3:
+                    lo_t, hi_t = 5, min(MAX_DIALOGUE_TURNS, max(7, turns))
+                else:
+                    lo_t, hi_t = 6, min(MAX_DIALOGUE_TURNS, max(8, turns))
+                script_turns = await script_fn(
+                    participants=p_copies,
+                    contexts=p_ctxs,
+                    memories_by_id=mems_by_id,
+                    game_day=cur_day,
+                    game_minute=cur_min,
+                    min_turns=lo_t,
+                    max_turns=hi_t,
+                    zone_name=zone_label,
+                )
+                if script_turns:
+                    by_id = {p.id: p for p in p_copies}
+                    for t_idx, (sp_id, text) in enumerate(script_turns):
+                        sp_state = by_id.get(sp_id)
+                        if sp_state is None:
+                            continue
+                        next_sp = script_turns[t_idx + 1][0] if t_idx + 1 < len(script_turns) else next(
+                            (o for o in active_ids if o != sp_id), v2_id
+                        )
+                        li_state = by_id.get(next_sp) or p_copies[0]
+                        history.append((sp_state.name, text))
+                        ok = await _record_turn(
+                            sp_state, li_state, text, cur_day, cur_min, script_mode=True, script_len=len(script_turns)
+                        )
+                        if not ok:
+                            return []
+
+            if not script_turns:
+                for turn_idx in range(min(MAX_DIALOGUE_TURNS, max(1, turns))):
+                    speaker_id = active_ids[turn_idx % len(active_ids)]
+                    listener_id = active_ids[(turn_idx + 1) % len(active_ids)]
+                    async with self._lock:
+                        if self._world_epoch != epoch:
+                            return []
+                        # v2.4: Break cleanly at 4x speed if clock rolled into either speaker's SLEEPING window!
+                        if turn_idx > 0 and (
+                            active_schedule_block(self.villagers[speaker_id], self.game_minute).activity == ActivityType.SLEEPING
+                            or active_schedule_block(self.villagers[listener_id], self.game_minute).activity == ActivityType.SLEEPING
+                        ):
+                            break
+                        speaker_state = self.villagers[speaker_id].model_copy(deep=True)
+                        listener_state = self.villagers[listener_id].model_copy(deep=True)
+                        cur_day, cur_min = self.day, self.game_minute
+                        wctx = self._build_world_context_locked(speaker_state, counterpart_id=listener_id, compact=True)
+
+                    memories = await _fetch_mems(
+                        speaker_state,
+                        listener_state.name,
+                        wctx.active_conflicts[0][:80] if wctx.active_conflicts else "",
+                    )
+                    line = await self.cognitive.generate_npc_dialogue_turn(
+                        speaker=speaker_state,
+                        listener=listener_state,
+                        history=history,
+                        speaker_memories=memories,
+                        game_day=cur_day,
+                        game_minute=cur_min,
+                        world_context=wctx,
+                        group_names=all_names if len(active_ids) > 2 else None,
+                    )
+                    history.append((speaker_state.name, line))
+                    ok = await _record_turn(speaker_state, listener_state, line, cur_day, cur_min)
+                    if not ok:
+                        return []
 
             if produced:
                 trade_note: str | None = None
@@ -2721,7 +2856,7 @@ class VillageSimulation:
                     v2_copy = v2_cur.model_copy(deep=True) if v2_cur else None
                     zone_name = ZONE_BY_ID[v1_cur.current_zone].name if v1_cur else "Willowbrook"
                     outcome_ctx = (
-                        self._build_world_context_locked(v1_cur, counterpart_id=v2_id) if v1_cur else None
+                        self._build_world_context_locked(v1_cur, counterpart_id=v2_id, compact=True) if v1_cur else None
                     )
                     npc_group_ctxs = (
                         self._build_group_participant_contexts_locked(active_ids) if len(active_ids) > 2 else {}
@@ -3210,8 +3345,10 @@ class VillageSimulation:
             async with self._lock:
                 if self._world_epoch == epoch:
                     for pid in active_ids:
-                        if pid in self.villagers:
-                            self.villagers[pid].active_conversation_id = None
+                        live_v = self.villagers.get(pid)
+                        # v2.30 (B8): Only clear lock if still owned by this NPC conversation (never unfreeze a newer Live chat).
+                        if live_v is not None and live_v.active_conversation_id == conv_id:
+                            live_v.active_conversation_id = None
                     snap_to_save = self.get_snapshot(for_save=True)
             if snap_to_save is not None:
                 try:

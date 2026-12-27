@@ -30,7 +30,7 @@ def test_model_runtime_config_defaults_to_gemini_4_hydrogen_and_regional_fallbac
     cfg = ModelRuntimeConfig.from_env()
     assert cfg.model_id == "gemini-4-hydrogen"
     assert cfg.location == "global"
-    assert cfg.thinking_level in {"LOW", "MEDIUM", "HIGH", "XHIGH"}
+    assert cfg.thinking_level in {"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"}
 
     monkeypatch.setenv("MODEL_LOCATION", "asia-southeast1")
     regional_cfg = ModelRuntimeConfig.from_env()

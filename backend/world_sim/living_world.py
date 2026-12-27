@@ -329,16 +329,17 @@ def upsert_villager_belief(
 
 
 CRAFT_INPUT_RECIPES: dict[str, tuple[str, ...]] = {
-    # v2.29: Soft-required inputs using existing 10 items. Consuming 1 listed input upgrades base 1 -> 2 output.
-    "tariq-farmer": ("iron_hinges",),       # Primary extractor; tool input gives bonus batch
-    "mateo-fisher": ("oak_planks",),        # Primary extractor; dock/net wood gives bonus batch
-    "clara-baker": ("wild_berries", "oak_planks"),
-    "nora-innkeeper": ("river_trout", "wild_berries"),
-    "bram-blacksmith": ("oak_planks",),
+    # v2.29/v2.30: Soft-required inputs using existing 10 items. Consuming 1 listed input upgrades base 1 -> 2 output.
+    # Rebalanced in v2.30 so end-of-chain crafts (linen_cloaks, glazed_lanterns, starlight_almanac) have real upstream demand.
+    "tariq-farmer": ("iron_hinges", "linen_cloaks"),
+    "mateo-fisher": ("oak_planks",),
+    "clara-baker": ("wild_berries", "oak_planks", "glazed_lanterns"),
+    "nora-innkeeper": ("river_trout", "wild_berries", "starlight_almanac"),
+    "bram-blacksmith": ("oak_planks", "glazed_lanterns"),
     "darius-carpenter": ("iron_hinges",),
-    "elena-tailor": ("chamomile_tea",),
+    "elena-tailor": ("chamomile_tea", "glazed_lanterns"),
     "priya-potter": ("oak_planks", "iron_hinges"),
-    "mei-herbalist": ("wild_berries",),
+    "mei-herbalist": ("wild_berries", "starlight_almanac"),
     "owen-librarian": ("linen_cloaks", "glazed_lanterns"),
 }
 
@@ -378,18 +379,22 @@ def produce_villager_work_item(
     shop_degraded = villager.shop_condition < 50
 
     if not shop_degraded and cur_qty <= MAX_VILLAGER_ITEM_STOCK - 2:
-        for inp in CRAFT_INPUT_RECIPES.get(villager.id, ()):
-            if villager.inventory.get(inp, 0) >= 1:
-                roll = ((day or 1) + villager.craft_xp + cur_qty) if save_roll is None else save_roll
-                if villager.craft_mastery_tier == "GRANDMASTER" and (roll % 4) == 0:
-                    saved_input = True
-                else:
-                    villager.inventory[inp] -= 1
-                    if villager.inventory[inp] <= 0:
-                        del villager.inventory[inp]
-                    consumed_input = inp
-                bonus = 1
-                break
+        recipe = CRAFT_INPUT_RECIPES.get(villager.id, ())
+        held_inputs = [inp for inp in recipe if villager.inventory.get(inp, 0) >= 1]
+        if held_inputs:
+            # v2.30: Consume the highest-held recipe input (rotating ties deterministically) to clear gluts naturally.
+            rot = ((day or 1) + villager.craft_xp) % len(held_inputs)
+            rotated = [*held_inputs[rot:], *held_inputs[:rot]]
+            inp = max(rotated, key=lambda x: villager.inventory.get(x, 0))
+            roll = ((day or 1) + villager.craft_xp + cur_qty) if save_roll is None else save_roll
+            if villager.craft_mastery_tier == "GRANDMASTER" and (roll % 4) == 0:
+                saved_input = True
+            else:
+                villager.inventory[inp] -= 1
+                if villager.inventory[inp] <= 0:
+                    del villager.inventory[inp]
+                consumed_input = inp
+            bonus = 1
 
     if not shop_degraded and bonus == 0 and cur_qty <= 4 and weather_condition is not None:
         if weather_condition in (WeatherType.SUNNY, WeatherType.BREEZY) and villager.id == "tariq-farmer":

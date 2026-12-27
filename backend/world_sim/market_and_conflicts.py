@@ -608,11 +608,12 @@ def recompute_market_prices(
     open_conflicts = [
         c for c in (conflicts or []) if c.status == "ESCALATING" and c.tension >= 90
     ]
-    # v2.29: Widened monetary coupling (0.50x..2.50x) so local prices naturally cross the Caravan's
-    # bid/ask spread (price-specie flow) without any artificial M1 road levy.
+    # v2.29/v2.30: Widened monetary coupling (0.50x..2.50x) centered at M1_TARGET_GOLD=1150 so local prices
+    # naturally cross the Caravan's bid/ask spread around ~1,000-1,200g M1 without any artificial road levy.
     m1 = compute_total_money_supply(villagers, player_gold, market)
     market.total_money_supply_gold = m1
-    monetary_mult = max(0.50, min(2.50, 1.0 + ((m1 - INITIAL_WORLD_GOLD) / float(INITIAL_WORLD_GOLD)) * 0.75))
+    m1_target = 1150.0
+    monetary_mult = max(0.50, min(2.50, 1.0 + ((m1 - m1_target) / m1_target) * 0.75))
 
     ratios: list[float] = []
     for spec in ITEM_CATALOG:
@@ -658,11 +659,15 @@ def recompute_market_prices(
             mult += 0.18
         if has_active_festival and iid in ("rosemary_sourdough", "hearth_stew", "chamomile_tea"):
             mult += 0.15
-        # v2.4 OPEN_CONFLICT (+25% Crisis Supply Shock on disputed goods!)
+        # v2.4/v2.30 (B4): OPEN_CONFLICT (+25% Crisis Supply Shock strictly on disputed goods, never blanket all items!)
         for oc in open_conflicts:
             if oc.category in ("PRICING", "RESOURCE"):
                 low_title = f"{oc.title} {oc.description}".lower()
-                if spec.name.lower() in low_title or iid.replace("_", " ") in low_title or oc.category == "PRICING":
+                if (
+                    spec.name.lower() in low_title
+                    or iid.replace("_", " ") in low_title
+                    or iid in oc.policy_affected_items
+                ):
                     mult += 0.25
                     break
 
@@ -867,6 +872,41 @@ def quote_local_unit_price(
     return True, unit_price, base_price, reason
 
 
+def _min_resale_stock(seller_id: str, item_id: str) -> int:
+    """v2.30 (B2): Minimum stock before a non-producer may resell an item (prevents churn of own inputs/repairs)."""
+    if VILLAGER_SIGNATURE_ITEM.get(seller_id) == item_id:
+        return 2
+    if (
+        item_id in CRAFT_INPUT_RECIPES.get(seller_id, ())
+        or item_id in SHOP_REPAIR_ITEMS
+        or item_id == "linen_cloaks"
+    ):
+        return 4
+    return 3
+
+
+def _is_reverse_resale_blocked(
+    market: MarketState, seller_id: str, buyer_id: str, item_id: str, day: int, game_minute: int
+) -> bool:
+    """v2.30 (B2): Block A->B->A ping-pong resale of the same item within 24h (1,440 game-minutes)."""
+    now_total = max(0, (day - 1) * 1440 + game_minute)
+    prev_total = market.recent_resales.get(f"{buyer_id}|{seller_id}|{item_id}")
+    return prev_total is not None and 0 <= (now_total - prev_total) < 1440
+
+
+def _record_recent_resale(
+    market: MarketState, seller_id: str, buyer_id: str, item_id: str, day: int, game_minute: int
+) -> None:
+    """Record a non-meal NPC-to-NPC transfer and prune entries older than 24h."""
+    now_total = max(0, (day - 1) * 1440 + game_minute)
+    cutoff = now_total - 1440
+    market.recent_resales = {k: v for k, v in market.recent_resales.items() if v >= cutoff}
+    market.recent_resales[f"{seller_id}|{buyer_id}|{item_id}"] = now_total
+    if len(market.recent_resales) > 160:
+        for k, _ in sorted(market.recent_resales.items(), key=lambda kv: kv[1])[: len(market.recent_resales) - 120]:
+            del market.recent_resales[k]
+
+
 def maybe_issue_trade_credit(
     *,
     seller: VillagerState,
@@ -934,6 +974,7 @@ def maybe_issue_trade_credit(
         note=truncate_clean(note or f"{buyer.name} took {quantity}x {ITEM_BY_ID[item_id].name} on 2-day tab from {seller.name}", 180),
     )
     market.trade_ledger = [*market.trade_ledger, tx][-40:]
+    _record_recent_resale(market, seller.id, buyer.id, item_id, day, game_minute)
     return credit
 
 
@@ -1019,18 +1060,25 @@ def maybe_npc_market_trade(
     from world_sim.civic_dynamics import has_active_policy
 
     champs = champion_ids or set()
-    candidates: list[tuple[tuple[int, int, int, int, int, str], VillagerState, VillagerState, str]] = []
+    candidates: list[tuple[tuple[int, int, int, int, int, int, str], VillagerState, VillagerState, str]] = []
     for seller, buyer in ((v1, v2), (v2, v1)):
         sig_item = VILLAGER_SIGNATURE_ITEM.get(seller.id)
         for item_id, qty in seller.inventory.items():
-            if qty < 2 or item_id not in ITEM_BY_ID:
+            if item_id not in ITEM_BY_ID:
+                continue
+            if qty < _min_resale_stock(seller.id, item_id):
+                continue
+            if _is_reverse_resale_blocked(market, seller.id, buyer.id, item_id, day, game_minute):
                 continue
             urg = compute_item_demand_urgency(buyer, item_id, projects=projects, quests=quests)
             if urg <= 0:
                 continue
             pref_bonus = 1 if buyer.id in ITEM_BY_ID[item_id].preferred_by else 0
             is_sig = 1 if item_id == sig_item else 0
-            sort_key = (-urg, -pref_bonus, -is_sig, 0 if seller.id in champs else 1, seller.gold, seller.id)
+            # v2.30: When urgency ties on repair items, prefer higher-supply/cheaper goods to clear gluts.
+            p_ent = market.prices.get(item_id)
+            sup_rank = -(p_ent.village_supply if p_ent else 0) if item_id in SHOP_REPAIR_ITEMS and buyer.shop_condition < 50 else 0
+            sort_key = (-urg, -is_sig, -pref_bonus, sup_rank, 0 if seller.id in champs else 1, seller.gold, seller.id)
             candidates.append((sort_key, seller, buyer, item_id))
     candidates.sort(key=lambda row: row[0])
 
@@ -1130,6 +1178,7 @@ def maybe_npc_market_trade(
         buyer.gold = new_b_gold
         seller.gold = new_s_gold
         collect_sales_tax(market, seller, unit_price, conflicts, day)
+        _record_recent_resale(market, seller.id, buyer.id, item_id, day, game_minute)
         is_grant = steward_policy_code == "ARTISAN_APPRENTICE_GRANT"
         award_craft_xp(seller, 2 if is_grant else 1, day=day, is_apprentice_grant=is_grant, all_villagers=all_villagers)
 
@@ -1196,7 +1245,10 @@ def maybe_schedule_shopping_errand(
         for seller in villagers.values():
             if seller.id == buyer.id or seller.work_zone == buyer.current_zone:
                 continue
-            if seller.inventory.get(iid, 0) < min_stock:
+            req_stock = min_stock if VILLAGER_SIGNATURE_ITEM.get(seller.id) == iid else max(min_stock, _min_resale_stock(seller.id, iid))
+            if seller.inventory.get(iid, 0) < req_stock:
+                continue
+            if _is_reverse_resale_blocked(market, seller.id, buyer.id, iid, day, cur_min):
                 continue
             allowed, unit_price, _bp, _r = quote_local_unit_price(
                 seller=seller,
@@ -1329,6 +1381,7 @@ def execute_shopping_errand(
     buyer.gold = nb
     seller.gold = ns
     collect_sales_tax(market, seller, unit_price, conflicts, day)
+    _record_recent_resale(market, seller.id, buyer.id, iid, day, game_minute)
     is_grant = steward_policy_code == "ARTISAN_APPRENTICE_GRANT"
     award_craft_xp(seller, 2 if is_grant else 1, day=day, is_apprentice_grant=is_grant, all_villagers=villagers)
     return f"{buyer.name} bought {spec.name} at {seller.name}'s shop for {unit_price}g."
@@ -1349,9 +1402,13 @@ def consume_villager_daily_items(
         maker = villagers.get(maker_id) if maker_id else None
         return mastery_potency_multiplier(maker.craft_mastery_tier) if maker else 1.0
 
-    # 1. Repair degraded workshop (shop_condition < 50)
+    # 1. Repair degraded workshop (shop_condition < 50) — v2.30: prefer highest-held, then cheapest repair item
     if villager.shop_condition < 50:
-        for rep_id in SHOP_REPAIR_ITEMS:
+        repair_order = sorted(
+            SHOP_REPAIR_ITEMS,
+            key=lambda r: (-villager.inventory.get(r, 0), BASE_ITEM_PRICES.get(r, 20), r),
+        )
+        for rep_id in repair_order:
             min_qty = 2 if rep_id == sig else 1
             if villager.inventory.get(rep_id, 0) >= min_qty:
                 villager.inventory[rep_id] -= 1
@@ -1577,7 +1634,42 @@ def settle_villager_meal(
                     f"{villager.name} refused to barter with hostile {host.name} and ate meager scraps at home."
                 )
         sig = VILLAGER_SIGNATURE_ITEM.get(villager.id)
-        if sig and sig != barter_meal_id and villager.inventory.get(sig, 0) >= 2 and barter_host.inventory.get(barter_meal_id, 0) >= 1:
+        if sig and sig != barter_meal_id and villager.inventory.get(sig, 0) >= 2:
+            # v2.30 (B3): Cap non-input durable barter pile-up at 3 per eatery unless villager is starving (<= 20).
+            def _host_accepts_barter(h: VillagerState) -> bool:
+                if villager.needs.hunger <= 20:
+                    return True
+                is_non_input_dur = (
+                    sig in (*SHOP_REPAIR_ITEMS, "linen_cloaks", "starlight_almanac")
+                    and sig not in CRAFT_INPUT_RECIPES.get(h.id, ())
+                )
+                return (not is_non_input_dur) or h.inventory.get(sig, 0) < 3
+
+            if not _host_accepts_barter(barter_host):
+                alt_id2, alt_meal2 = candidates[1] if barter_host.id == candidates[0][0] else candidates[0]
+                alt_host2 = villagers.get(alt_id2)
+                if (
+                    alt_host2 is not None
+                    and alt_host2.id != villager.id
+                    and not (_is_hostile(alt_host2.id, villager.id) or _is_hostile(villager.id, alt_host2.id))
+                    and _host_accepts_barter(alt_host2)
+                    and alt_host2.inventory.get(alt_meal2, 0) >= 1
+                ):
+                    barter_host, barter_meal_id = alt_host2, alt_meal2
+        if (
+            sig
+            and sig != barter_meal_id
+            and villager.inventory.get(sig, 0) >= 2
+            and barter_host.inventory.get(barter_meal_id, 0) >= 1
+            and (
+                villager.needs.hunger <= 20
+                or not (
+                    sig in (*SHOP_REPAIR_ITEMS, "linen_cloaks", "starlight_almanac")
+                    and sig not in CRAFT_INPUT_RECIPES.get(barter_host.id, ())
+                )
+                or barter_host.inventory.get(sig, 0) < 3
+            )
+        ):
             villager.inventory[sig] -= 1
             barter_host.inventory[barter_meal_id] -= 1
             if barter_host.inventory[barter_meal_id] <= 0:
@@ -1934,8 +2026,9 @@ def summarize_market_for_prompt(
     *,
     conflicts: list[VillageConflict] | None = None,
     day: int | None = None,
+    compact: bool = False,
 ) -> str:
-    """v2.29: Compact market pulse with producer names, Caravan BOOM/GLUT tags, unmet demand & tax rate."""
+    """v2.29/v2.30: Compact market pulse with producer names, Caravan BOOM/GLUT tags, unmet demand & tax rate."""
     producer_by_item = {iid: friendly_entity_name(vid) for vid, iid in VILLAGER_SIGNATURE_ITEM.items()}
     parts: list[str] = []
     for iid, entry in market.prices.items():
@@ -1945,15 +2038,22 @@ def summarize_market_for_prompt(
         maker_tag = f"({maker})" if maker else ""
         tags: list[str] = []
         if entry.trend in ("RISING", "FALLING"):
-            tags.append(entry.trend.lower())
-        tags.append(f"sup={entry.village_supply}")
+            tags.append("↑" if (compact and entry.trend == "RISING") else ("↓" if (compact and entry.trend == "FALLING") else entry.trend.lower()))
+        if not compact:
+            tags.append(f"sup={entry.village_supply}")
+        elif entry.village_supply <= 4 or entry.village_supply >= 20:
+            tags.append(f"s{entry.village_supply}")
         if entry.unmet_demand > 0:
-            tags.append(f"unmet={entry.unmet_demand}")
+            tags.append(f"u{entry.unmet_demand}" if compact else f"unmet={entry.unmet_demand}")
         if entry.caravan_demand_tag in ("BOOM", "GLUT"):
             tags.append(entry.caravan_demand_tag)
-        parts.append(f"{ITEM_BY_ID[iid].name}{maker_tag}={entry.current_price}g({','.join(tags)})")
+        label = ITEM_BY_ID[iid].name
+        tag_str = f"({','.join(tags)})" if tags else ""
+        parts.append(f"{label}{maker_tag}={entry.current_price}g{tag_str}")
     tax_pct = int(round(current_sales_tax_rate(conflicts, day) * 100))
     summary = "; ".join(parts[:10])
+    if compact:
+        return f"{summary} | tax={tax_pct}% treas={market.treasury_gold}g M1={market.total_money_supply_gold}g"
     return f"{summary} | sales_tax={tax_pct}%, treasury={market.treasury_gold}g, M1={market.total_money_supply_gold}g"
 
 
@@ -2401,13 +2501,19 @@ def run_eatery_wholesale_orders(
         # Also allow degraded shops/worn gear to order 1 maintenance item on the 2h supply cycle
         maintenance_only: set[str] = set()
         if buyer.shop_condition < 50 and all(buyer.inventory.get(r, 0) < 1 for r in SHOP_REPAIR_ITEMS):
+            # v2.30: Pick cheapest, then highest-stock repair supplier instead of always oak_planks first.
+            rep_opts: list[tuple[int, int, str]] = []
             for r in SHOP_REPAIR_ITEMS:
                 if r not in needed_inputs and _PRODUCER_BY_ITEM.get(r) != buyer.id:
                     r_sup = villagers.get(_PRODUCER_BY_ITEM[r]) if r in _PRODUCER_BY_ITEM else None
                     if r_sup is not None and r_sup.inventory.get(r, 0) >= 2:
-                        needed_inputs.append(r)
-                        maintenance_only.add(r)
-                        break
+                        rp = market.prices[r].current_price if r in market.prices else BASE_ITEM_PRICES.get(r, 20)
+                        rep_opts.append((rp, -r_sup.inventory.get(r, 0), r))
+            if rep_opts:
+                rep_opts.sort()
+                chosen_r = rep_opts[0][2]
+                needed_inputs.append(chosen_r)
+                maintenance_only.add(chosen_r)
         if buyer.clothing_wear < 45 and buyer.inventory.get("linen_cloaks", 0) < 1 and buyer.id != "elena-tailor":
             if "linen_cloaks" not in needed_inputs:
                 needed_inputs.append("linen_cloaks")
@@ -2538,6 +2644,7 @@ def run_eatery_wholesale_orders(
             buyer.gold = new_b_gold
             sup.gold = new_s_gold
             collect_sales_tax(market, sup, total_cost, conflicts, day)
+            _record_recent_resale(market, sup.id, buyer.id, inp, day, game_minute)
             buyer.reputation = clamp_need(buyer.reputation + 1)
             sup.reputation = clamp_need(sup.reputation + 1)
             is_grant = steward_policy_code == "ARTISAN_APPRENTICE_GRANT"
@@ -3079,6 +3186,7 @@ def contribute_to_project(
     cname = friendly_entity_name(contributor_id, {vid: v.name for vid, v in villagers.items()})
     if cname not in project.contributors:
         project.contributors.append(cname)
+    project.contributor_points[cname] = project.contributor_points.get(cname, 0) + points_added
     if contributor_id in villagers:
         villagers[contributor_id].reputation = clamp_need(villagers[contributor_id].reputation + 3)
         award_craft_xp(villagers[contributor_id], 2, day=day, all_villagers=villagers)
@@ -3131,17 +3239,29 @@ def contribute_to_project(
             if v.needs.hunger > 20 and v.needs.energy > 20 and v.emotion_valence >= 10 and v.name in project.contributors:
                 v.mood = "proud"
         if market is not None and market.treasury_gold >= 22:
+            # v2.30: Proportional Guild Project completion bonus split by `contributor_points` (keeping 18g floor).
             contrib_vs = [v for v in villagers.values() if v.name in project.contributors]
-            contrib_vs.sort(key=lambda x: (x.gold, x.id))
-            # v2.23/v2.28 REAL-V227-02: Cap completion bonus at 2 lowest-gold contributors (8g max) AND keep 18g Treasury floor.
-            for cv in contrib_vs[:2]:
-                if market.treasury_gold < 22:
-                    break
-                market.treasury_gold -= 4
-                cv.gold += 4
-                if cv.id == contributor_id:
-                    # v2.17 BUG-V216-01: Keep returned new_gold in sync so callers writing `v.gold = new_g` don't erase the +4g bonus!
-                    new_gold += 4
+            avail_pool = max(0, market.treasury_gold - 18)
+            max_pool = 16 if market.treasury_gold >= 70 else 8
+            pool = min(max_pool, avail_pool)
+            if contrib_vs and pool > 0:
+                weights = [max(1, int(project.contributor_points.get(cv.name, 1))) for cv in contrib_vs]
+                total_w = sum(weights)
+                shares = [(pool * w) // total_w for w in weights]
+                rem = pool - sum(shares)
+                order = sorted(
+                    range(len(contrib_vs)),
+                    key=lambda i: (-((pool * weights[i]) % total_w), -weights[i], contrib_vs[i].gold, contrib_vs[i].id),
+                )
+                for idx_r in order[:rem]:
+                    shares[idx_r] += 1
+                for cv, bonus in zip(contrib_vs, shares, strict=True):
+                    if bonus <= 0 or market.treasury_gold - bonus < 18:
+                        continue
+                    market.treasury_gold -= bonus
+                    cv.gold += bonus
+                    if cv.id == contributor_id:
+                        new_gold += bonus
         # v2.11 BUG-V210-01: Scope grudge thaw (+4) to contributors so genuine rivalries endure realistically!
         contributor_ids = {v.id for v in villagers.values() if v.name in project.contributors}
         if "Rowan" in project.contributors:
@@ -3259,20 +3379,24 @@ def rotate_caravan_demand(market: MarketState, day: int) -> tuple[list[str], lis
     return booms, gluts
 
 
+FINISHED_CRAFT_EXPORT_IDS: frozenset[str] = frozenset({"starlight_almanac", "glazed_lanterns", "linen_cloaks"})
+
+
 def caravan_export_unit_price(item_id: str, seller_tier: str, market: MarketState) -> int:
-    """v2.29: Outside-world Caravan buying price (export) reflecting BOOM/GLUT & mastery quality."""
+    """v2.29/v2.30: Outside-world Caravan buying price (export) reflecting BOOM/GLUT, finished-craft premium & mastery."""
     base = BASE_ITEM_PRICES.get(item_id, 14)
-    demand_mult = 1.35 if item_id in market.caravan_boom_items else (0.80 if item_id in market.caravan_glut_items else 1.00)
+    demand_mult = 1.48 if item_id in market.caravan_boom_items else (0.88 if item_id in market.caravan_glut_items else 1.12)
+    craft_mult = 1.10 if item_id in FINISHED_CRAFT_EXPORT_IDS else 1.00
     tier_mult = 1.15 if seller_tier == "GRANDMASTER" else (1.08 if seller_tier == "MASTER" else 1.00)
-    return max(2, int(round(base * demand_mult * tier_mult)))
+    return max(2, int(round(base * demand_mult * craft_mult * tier_mult)))
 
 
 def caravan_import_unit_price(item_id: str, market: MarketState, *, is_emergency: bool = False) -> int:
-    """v2.29: Outside-world Caravan selling price (import) with 1.25x base spread + optional emergency markup."""
+    """v2.29/v2.30: Outside-world Caravan selling price (import) with 1.45x base spread + optional emergency markup."""
     base = BASE_ITEM_PRICES.get(item_id, 14)
     demand_mult = 1.10 if item_id in market.caravan_boom_items else (0.90 if item_id in market.caravan_glut_items else 1.00)
     emerg_mult = 1.20 if is_emergency else 1.00
-    return max(2, int(round(base * 1.25 * demand_mult * emerg_mult)))
+    return max(2, int(round(base * 1.45 * demand_mult * emerg_mult)))
 
 
 def execute_caravan_exports(
@@ -3298,7 +3422,7 @@ def execute_caravan_exports(
     if market.caravan_season_day != day:
         rotate_caravan_demand(market, day)
 
-    budget = 170 if steward_policy_code == "HARVEST_FESTIVAL_SPIRIT" else 140
+    budget = 230 if steward_policy_code == "HARVEST_FESTIVAL_SPIRIT" else 190
     gross_total = 0
     duty_total = 0
     notes: list[str] = []
@@ -4070,18 +4194,18 @@ def apply_daily_fiscal_policy_and_sinks(
     levy_collected = 0
     stipends_paid = 0
     stipend_recipients: list[str] = []
-    # Only collect daily wealth tax when Treasury isn't already overflowing (< 160g) so liquidity stays circulating.
-    if market.treasury_gold < 160:
+    # v2.30: Collect daily progressive wealth tax when Treasury < 180g (150/280/450/700g -> 2/5/9/14g).
+    if market.treasury_gold < 180:
         for vid in sorted(villagers.keys()):
             v = villagers[vid]
-            if v.gold >= 1000:
-                tax = 12
-            elif v.gold >= 700:
-                tax = 6
-            elif v.gold >= 400:
-                tax = 3
-            elif v.gold >= 200:
-                tax = 1
+            if v.gold >= 700:
+                tax = 14
+            elif v.gold >= 450:
+                tax = 9
+            elif v.gold >= 280:
+                tax = 5
+            elif v.gold >= 150:
+                tax = 2
             else:
                 continue
             v.gold -= tax

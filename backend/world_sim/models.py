@@ -247,6 +247,7 @@ class MarketState(BaseModel):
     caravan_boom_items: list[str] = Field(alias="caravanBoomItems", default_factory=list, max_length=4)
     caravan_glut_items: list[str] = Field(alias="caravanGlutItems", default_factory=list, max_length=4)
     caravan_season_day: int = Field(alias="caravanSeasonDay", default=0, ge=0)
+    recent_resales: dict[str, int] = Field(alias="recentResales", default_factory=dict)
     active_modifiers: list[str] = Field(alias="activeModifiers", default_factory=list, max_length=12)
 
     model_config = ConfigDict(populate_by_name=True)
@@ -668,6 +669,7 @@ class CooperativeProject(BaseModel):
     required_items: list[str] = Field(alias="requiredItems", default_factory=list)
     lead_builder_id: str = Field(alias="leadBuilderId", min_length=1, max_length=64)
     contributors: list[str] = Field(default_factory=list)
+    contributor_points: dict[str, int] = Field(alias="contributorPoints", default_factory=dict)
     status: Literal["ACTIVE", "COMPLETED"] = "ACTIVE"
     completed_day: int | None = Field(alias="completedDay", default=None)
     reward_buff: str = Field(alias="rewardBuff", default="+4 village civic pride & trade harmony")

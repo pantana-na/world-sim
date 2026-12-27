@@ -65,9 +65,9 @@ def test_caravan_exports_treasury_duty_fiscal_sinks_and_exact_ledger() -> None:
     ok, actual, expected = verify_gold_ledger_invariant(vs, player_gold, mkt)
     assert ok and actual == INITIAL_WORLD_GOLD + gross
 
-    # v2.29: Lighter progressive wealth tax (1g >= 200, 3g >= 400) + Steward stipend + ZERO artificial sink
-    vs["bram-blacksmith"].gold = 450  # 3g levy
-    vs["clara-baker"].gold = 220      # 1g levy
+    # v2.30: Progressive wealth tax (150/280/450/700 -> 2/5/9/14g) + Steward stipend + ZERO artificial sink
+    vs["bram-blacksmith"].gold = 450  # 9g levy
+    vs["clara-baker"].gold = 220      # 2g levy
     vs["owen-librarian"].gold = 20
     mkt.treasury_gold = 30
     initial_check = compute_total_money_supply(vs, player_gold, mkt)
@@ -78,7 +78,7 @@ def test_caravan_exports_treasury_duty_fiscal_sinks_and_exact_ledger() -> None:
         steward_policy_code="FAIR_TRADE_REBATE",
         player_gold=player_gold,
     )
-    assert res["levyCollected"] == 4
+    assert res["levyCollected"] == 11
     assert res["stipendsPaid"] == 4
     assert res["externalSink"] == 0
     assert compute_total_money_supply(vs, player_gold, mkt) == initial_check

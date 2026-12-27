@@ -150,13 +150,13 @@ def test_b3_upper_levy_tiers_pragmatic_rival_wholesale_and_relaxed_loans() -> No
     vs, mkt = _fresh_world()
     for v in vs.values():
         v.gold = 50
-    vs["nora-innkeeper"].gold = 1050  # v2.29: 12g wealth tax (>= 1000)
-    vs["priya-potter"].gold = 820     # v2.29: 6g wealth tax (>= 700)
+    vs["nora-innkeeper"].gold = 1050  # v2.30: 14g wealth tax (>= 700)
+    vs["priya-potter"].gold = 820     # v2.30: 14g wealth tax (>= 700)
     mkt.treasury_gold = 20
     res = apply_daily_fiscal_policy_and_sinks(market=mkt, villagers=vs, day=5, player_gold=100)
-    assert res["levyCollected"] == 18
+    assert res["levyCollected"] == 28
     assert res["externalSink"] == 0
-    assert mkt.treasury_gold == 38
+    assert mkt.treasury_gold == 48
 
     # Pragmatic rival wholesale: 1 order allowed to non-hostile rival (aff=-20, trust=10) with gold < 80
     # (Use Darius buying his craft input `iron_hinges` from Bram in v2.29 any-producer wholesale)

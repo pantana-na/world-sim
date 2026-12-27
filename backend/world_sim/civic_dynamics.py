@@ -191,7 +191,10 @@ def classify_conflict_binding_policy(
     if conflict.category == "RESOURCE":
         return "SHARED_RESOURCE_QUOTA", affected, expires_day
 
-    # PRICING category
+    # PRICING category — never impose a village-wide PRICE_CAP/PRICE_FLOOR on private debt/loan rows with no items
+    title_low = conflict.title.lower()
+    if "loan" in title_low or "debt" in title_low or "grace" in low or not affected:
+        return ("STALL_TOLL_SHARE" if ("toll" in low and "toll-free" not in low) else "COMPROMISE_MODERATE"), affected, expires_day
     if "toll" in low and "toll-free" not in low:
         return "STALL_TOLL_SHARE", affected, expires_day
     if any(k in low for k in ("cap", "discount", "toll-free", "relief", "lower", "fair", "shopkeeper", "consumer", "inn")):
@@ -1176,7 +1179,8 @@ def evaluate_trade_relationship_policy(
             multiplier += 0.15
             reason = f"+15% low-credibility caution surcharge (reputation {player_reputation}/100)"
 
-    # v2.26 (5A): Apply active, unexpired typed binding conflict policies (stacked delta capped at ±20%)
+    # v2.26/v2.30 (B1): Apply active, unexpired typed binding conflict policies strictly to affected items
+    # (never let an item-less private loan/debt dispute clamp every item in the village).
     policy_delta = 0.0
     for c in conflicts:
         if not is_policy_active(c, day):
@@ -1184,11 +1188,15 @@ def evaluate_trade_relationship_policy(
         p_code, affected_items, _expires = resolve_policy_fields(c)
         if p_code is None:
             continue
-        applies_to_item = (not affected_items and c.category in ("PRICING", "RESOURCE")) or (item_id in affected_items)
-        if p_code == "PRICE_CAP" and (applies_to_item or c.category == "PRICING"):
+        is_debt_row = "loan" in c.title.lower() or "debt" in c.title.lower()
+        named_items = affected_items or extract_mentioned_item_ids(f"{c.title} {c.description}")
+        applies_to_item = (item_id in named_items) or (
+            not named_items and not is_debt_row and p_code in ("SHARED_RESOURCE_QUOTA", "COMPROMISE_MODERATE") and c.category == "RESOURCE"
+        )
+        if p_code == "PRICE_CAP" and applies_to_item:
             policy_delta -= 0.10
             reason = reason or f"Council policy ({p_code}): {(c.policy_effect or '')[:60]}"
-        elif p_code == "PRICE_FLOOR" and (applies_to_item or c.category == "PRICING"):
+        elif p_code == "PRICE_FLOOR" and applies_to_item:
             policy_delta += 0.10
             reason = reason or f"Council policy ({p_code}): {(c.policy_effect or '')[:60]}"
         elif p_code == "SHARED_RESOURCE_QUOTA" and applies_to_item:
@@ -1200,7 +1208,7 @@ def evaluate_trade_relationship_policy(
     multiplier += max(-MAX_STACKED_POLICY_DELTA, min(MAX_STACKED_POLICY_DELTA, policy_delta))
 
     adjusted_price = max(2, int(round(base_unit_price * multiplier)))
-    # v2.29: Hard PRICE_CAP (1.20x base) and PRICE_FLOOR (0.95x base) clamps on local trades.
+    # v2.29/v2.30: Hard PRICE_CAP (1.20x base) and PRICE_FLOOR (0.95x base) clamps on local trades (item-scoped).
     if base_item_price is not None and base_item_price > 0:
         has_cap = False
         has_floor = False
@@ -1208,10 +1216,14 @@ def evaluate_trade_relationship_policy(
             if not is_policy_active(c, day):
                 continue
             p_code, affected_items, _expires = resolve_policy_fields(c)
-            applies = (not affected_items and c.category in ("PRICING", "RESOURCE")) or (item_id in affected_items)
-            if p_code == "PRICE_CAP" and (applies or c.category == "PRICING"):
+            if p_code not in ("PRICE_CAP", "PRICE_FLOOR"):
+                continue
+            named_items = affected_items or extract_mentioned_item_ids(f"{c.title} {c.description}")
+            if item_id not in named_items:
+                continue
+            if p_code == "PRICE_CAP":
                 has_cap = True
-            elif p_code == "PRICE_FLOOR" and (applies or c.category == "PRICING"):
+            elif p_code == "PRICE_FLOOR":
                 has_floor = True
         if has_cap:
             adjusted_price = min(adjusted_price, max(2, int(round(base_item_price * 1.20))))

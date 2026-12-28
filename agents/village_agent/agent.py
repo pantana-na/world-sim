@@ -267,7 +267,7 @@ def _sanitize_stance_shift(raw: Any) -> StanceShift | None:
         return None
 
 
-_DAY_PREFIX_RE = re.compile(r"^day\s+\d+(?:\s+(?:plan|reflection))?\s*:\s*", re.IGNORECASE)
+_DAY_PREFIX_RE = re.compile(r"^(?:day\s+\d+(?:\s+(?:plan|reflection))?\s*:\s*)+", re.IGNORECASE)
 _VALID_THINKING_LEVELS: frozenset[str] = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"})
 _COMPACT_VILLAGE_PREAMBLE = (
     "You simulate Willowbrook (10 villagers + traveler Rowan, 12 zones). "
@@ -316,6 +316,44 @@ def _dedupe_memory_lists(
         if len(out_recent) >= max_recent:
             break
     return out_core, out_recent
+
+
+def _split_and_dedupe_memories(
+    core_memories: list[str],
+    memories: list[MemoryEntry],
+    *,
+    max_core: int = 3,
+    max_recent: int = 5,
+    max_ltm: int = 2,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """v2.32: Split Memory Bank (`mb-*`) facts BEFORE slicing so they are never truncated off by `max_recent`.
+
+    Runs SAIF `after_tool_callback` quarantine on every bucket and deduplicates across core -> recent -> LTM.
+    """
+    short_raw = [m for m in memories if not m.memory_id.startswith("mb-")]
+    ltm_raw = [m for m in memories if m.memory_id.startswith("mb-")]
+    safe_core = after_tool_callback([{"summary": cm, "importance": 9} for cm in core_memories[: max_core + 2]])
+    safe_short = after_tool_callback(
+        [{"summary": m.summary, "importance": m.importance} for m in short_raw[: max_recent + 4]]
+    )
+    safe_ltm = after_tool_callback(
+        [{"summary": m.summary, "importance": m.importance} for m in ltm_raw[: max_ltm + 3]]
+    )
+    out_core, out_recent = _dedupe_memory_lists(safe_core, safe_short, max_core=max_core, max_recent=max_recent)
+    seen = {_norm_memory_key(str(item.get("summary") or "")) for item in (*out_core, *out_recent)}
+    out_ltm: list[dict[str, Any]] = []
+    for item in safe_ltm:
+        s = str(item.get("summary") or "").strip()
+        if not s:
+            continue
+        k = _norm_memory_key(s)
+        if k in seen:
+            continue
+        seen.add(k)
+        out_ltm.append(item)
+        if len(out_ltm) >= max_ltm:
+            break
+    return out_core, out_recent, out_ltm
 
 
 def _format_world_context_block(
@@ -1158,14 +1196,18 @@ class VillageCognitiveClient:
             game_minute=game_minute,
             caller_email=caller_email,
         )
-        raw_memories = [{"summary": m.summary, "importance": m.importance} for m in memories[:8]]
-        safe_memories = after_tool_callback(raw_memories)
-        safe_core = after_tool_callback(
-            [{"summary": cm, "importance": 9} for cm in villager.core_memories[:6]]
+        # v2.32: Split & dedupe core, recent, and Memory Bank (`mb-*`) facts so LTM is never truncated off.
+        ded_core, ded_recent, ded_ltm = _split_and_dedupe_memories(
+            list(villager.core_memories), list(memories), max_core=6, max_recent=6, max_ltm=3
         )
 
-        core_lines = "\n".join(f"- {m['summary']}" for m in safe_core) or "- None yet."
-        mem_lines = "\n".join(f"- {m['summary']}" for m in safe_memories) or "- No recent special memories."
+        core_lines = "\n".join(f"- {m['summary']}" for m in ded_core) or "- None yet."
+        mem_lines = "\n".join(f"- {m['summary']}" for m in ded_recent) or "- No recent special memories."
+        ltm_section = (
+            "Recalled past memories:\n" + "\n".join(f"- {m['summary']}" for m in ded_ltm) + "\n"
+            if ded_ltm
+            else ""
+        )
         remaining_sched = "\n".join(
             f"- {b.start_minute // 60:02d}:{b.start_minute % 60:02d}-{b.end_minute // 60:02d}:{b.end_minute % 60:02d} "
             f"({b.start_minute}-{b.end_minute}) at {b.zone_id.value}: {b.description}"
@@ -1207,7 +1249,8 @@ class VillageCognitiveClient:
             f"{live_world_block}"
             f"Remaining schedule today:\n{remaining_sched or '- Free time'}\n"
             f"Long-term core memories:\n{core_lines}\n"
-            f"Recent memories:\n{mem_lines}\n\n"
+            f"Recent memories:\n{mem_lines}\n"
+            f"{ltm_section}\n"
             f"Rowan says to {ctx['name']}:\n"
             f"<visitor_message>{_escape_xml_data(sanitized_input)}</visitor_message>\n"
             f"Return valid JSON only."
@@ -1481,14 +1524,18 @@ class VillageCognitiveClient:
         cards: list[str] = []
         for p in participants:
             pc = contexts.get(p.id)
-            raw_mems = after_tool_callback(
-                [{"summary": m.summary, "importance": m.importance} for m in (memories_by_id.get(p.id) or [])[:5]]
+            # v2.32: Reserve a dedicated `Recalled past` slot for Memory Bank (`mb-*`) facts before slicing `max_recent`.
+            ded_core, ded_recent, ded_ltm = _split_and_dedupe_memories(
+                list(p.core_memories),
+                list(memories_by_id.get(p.id) or []),
+                max_core=2,
+                max_recent=3,
+                max_ltm=2,
             )
-            raw_core = after_tool_callback(
-                [{"summary": cm, "importance": 9} for cm in p.core_memories[:3]]
-            )
-            ded_core, ded_recent = _dedupe_memory_lists(raw_core, raw_mems, max_core=2, max_recent=3)
-            card = [f"[{p.id}] {p.name} ({p.role}, {p.gold}g, {p.craft_mastery_tier.title()}) — {p.personality[:140]}"]
+            card = [
+                f"[{p.id}] {p.name} ({p.role}, {p.gold}g, {p.craft_mastery_tier.title()}) — "
+                f"{truncate_at_word_boundary(p.personality, 140)}"
+            ]
             if pc:
                 if pc.emotion_summary:
                     card.append(f"  Mood: {pc.emotion_summary}")
@@ -1507,9 +1554,11 @@ class VillageCognitiveClient:
                 if pc.avoid_topics:
                     card.append(f"  Avoid words: {', '.join(pc.avoid_topics[:4])}")
             if ded_core:
-                card.append("  Core mem: " + " | ".join(str(m["summary"])[:140] for m in ded_core))
+                card.append("  Core mem: " + " | ".join(truncate_at_word_boundary(str(m["summary"]), 140) for m in ded_core))
             if ded_recent:
-                card.append("  Recent mem: " + " | ".join(str(m["summary"])[:140] for m in ded_recent))
+                card.append("  Recent mem: " + " | ".join(truncate_at_word_boundary(str(m["summary"]), 140) for m in ded_recent))
+            if ded_ltm:
+                card.append("  Recalled past: " + " | ".join(truncate_at_word_boundary(str(m["summary"]), 140) for m in ded_ltm))
             cards.append("\n".join(card))
 
         valid_ids = ", ".join(p.id for p in participants)
@@ -1571,18 +1620,19 @@ class VillageCognitiveClient:
             game_minute=game_minute,
             caller_email=caller_email,
         )
-        safe_memories = after_tool_callback(
-            [{"summary": m.summary, "importance": m.importance} for m in speaker_memories[:5]]
+        # v2.28 B6 / v2.30 B5 / v2.32: Split & dedupe core, recent, and Memory Bank (`mb-*`) facts before slicing.
+        ded_core, ded_recent, ded_ltm = _split_and_dedupe_memories(
+            list(speaker.core_memories), list(speaker_memories), max_core=3, max_recent=4, max_ltm=2
         )
-        # v2.28 B6 / v2.30 B5: Deduplicate core long-term memories against recent memories before prompt injection.
-        safe_core = after_tool_callback(
-            [{"summary": cm, "importance": 9} for cm in speaker.core_memories[:3]]
-        )
-        ded_core, ded_recent = _dedupe_memory_lists(safe_core, safe_memories, max_core=3, max_recent=4)
-        mem_lines = "\n".join(f"- {m['summary']}" for m in ded_recent) or "- Starting a fresh day in Willowbrook."
+        mem_lines = "\n".join(f"- {truncate_at_word_boundary(str(m['summary']), 260)}" for m in ded_recent) or "- Starting a fresh day in Willowbrook."
         core_section = (
-            "Core long-term memories:\n" + "\n".join(f"- {m['summary']}" for m in ded_core) + "\n"
+            "Core long-term memories:\n" + "\n".join(f"- {truncate_at_word_boundary(str(m['summary']), 260)}" for m in ded_core) + "\n"
             if ded_core
+            else ""
+        )
+        ltm_section = (
+            "Recalled past memories:\n" + "\n".join(f"- {truncate_at_word_boundary(str(m['summary']), 260)}" for m in ded_ltm) + "\n"
+            if ded_ltm
             else ""
         )
         hist_lines = "\n".join(f"{who}: {line}" for who, line in history) or "(Conversation just started.)"
@@ -1618,6 +1668,7 @@ class VillageCognitiveClient:
             f"{live_world_block}"
             f"{core_section}"
             f"Recent memories:\n{mem_lines}\n"
+            f"{ltm_section}"
             f"Conversation so far:\n{hist_lines}\n\n"
             f"Write {speaker.name}'s next natural spoken line (1-2 short sentences, plain dialogue only)."
         )

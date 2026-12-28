@@ -122,7 +122,12 @@ from world_sim.market_and_conflicts import (
     summarize_conflicts_for_villager,
     summarize_market_for_prompt,
 )
-from world_sim.memory_bank import MemoryBankClient, build_default_memory_bank_client
+from world_sim.memory_bank import (
+    MemoryBankClient,
+    build_default_memory_bank_client,
+    build_npc_chat_ltm_fact,
+    normalize_memory_dedupe_key,
+)
 from world_sim.models import (
     MAX_DIALOGUE_TURNS,
     ActivityType,
@@ -2565,7 +2570,7 @@ class VillageSimulation:
                     )
                     self._schedule_memory_bank_ingest(
                         villager_id=vid,
-                        text=f"Day {new_day} reflection: {safe_ref}",
+                        text=safe_ref,
                         day=new_day,
                         game_minute=0,
                         source="replan",
@@ -2691,11 +2696,12 @@ class VillageSimulation:
                     ltm_facts = await self.recall_long_term_memories(
                         v_state.id,
                         f"{other_name} {conflict_hint}".strip(),
-                        top_k=2,
+                        top_k=3,
                     )
-                    seen_m = {m.summary.lower()[:80] for m in memories}
+                    seen_m = {normalize_memory_dedupe_key(m.summary) for m in memories}
                     for idx_mb, fact in enumerate(ltm_facts):
-                        if fact.lower()[:80] not in seen_m:
+                        fk = normalize_memory_dedupe_key(fact)
+                        if fk and fk not in seen_m:
                             memories.append(
                                 MemoryEntry(
                                     memoryId=f"mb-npc-{idx_mb}",
@@ -2707,7 +2713,7 @@ class VillageSimulation:
                                     gameMinute=cur_min,
                                 )
                             )
-                            seen_m.add(fact.lower()[:80])
+                            seen_m.add(fk)
                 return memories
 
             async def _record_turn(
@@ -3331,6 +3337,10 @@ class VillageSimulation:
                         and (
                             abs(outcome.affinity_delta) >= 5
                             or abs(outcome.trust_delta) >= 5
+                            or abs(outcome.v1_to_v2_affinity_delta or 0) >= 5
+                            or abs(outcome.v2_to_v1_affinity_delta or 0) >= 5
+                            or abs(outcome.v1_to_v2_trust_delta or 0) >= 5
+                            or abs(outcome.v2_to_v1_trust_delta or 0) >= 5
                             or outcome.tension_delta != 0
                             or outcome.proposed_conflict is not None
                             or outcome.proposed_event is not None
@@ -3339,9 +3349,29 @@ class VillageSimulation:
                         )
                     )
                     if is_high_impact:
+                        name_by_id = {vid: v.name for vid, v in self.villagers.items()}
+                        conflict_titles = {c.conflict_id: c.title for c in self.conflicts}
+                        ltm_fact = build_npc_chat_ltm_fact(
+                            participant_id=participant_id,
+                            other_names=[name_by_id.get(oid, oid) for oid in active_ids if oid != participant_id],
+                            zone_name=zone_name,
+                            v1_id=v1_id,
+                            v2_id=v2_id,
+                            v1_name=name_by_id.get(v1_id, v1_id),
+                            v2_name=name_by_id.get(v2_id, v2_id),
+                            outcome=outcome,
+                            trade_note=trade_note,
+                            adaptation_notes=(
+                                [note for a_vid, note in adaptation_notes if a_vid == participant_id]
+                                or [note for _, note in adaptation_notes]
+                            ),
+                            conflict_titles=conflict_titles,
+                            name_by_id=name_by_id,
+                            fallback_digest=safe_summary,
+                        )
                         self._schedule_memory_bank_ingest(
                             villager_id=participant_id,
-                            text=safe_summary,
+                            text=ltm_fact,
                             day=cur_day,
                             game_minute=cur_min,
                             source="high_impact_npc_chat",
@@ -4081,9 +4111,10 @@ class VillageSimulation:
         memories = select_weighted_memories(raw_memories, current_day=cur_day, current_minute=cur_min, limit=8)
         if self.memory_bank.enabled:
             ltm_facts = await self.recall_long_term_memories(villager_id, f"Rowan {message[:160]}", top_k=3)
-            seen_m = {m.summary.lower()[:80] for m in memories}
+            seen_m = {normalize_memory_dedupe_key(m.summary) for m in memories}
             for idx_mb, fact in enumerate(ltm_facts):
-                if fact.lower()[:80] not in seen_m:
+                fk = normalize_memory_dedupe_key(fact)
+                if fk and fk not in seen_m:
                     memories.append(
                         MemoryEntry(
                             memoryId=f"mb-pchat-{idx_mb}",
@@ -4095,7 +4126,7 @@ class VillageSimulation:
                             gameMinute=cur_min,
                         )
                     )
-                    seen_m.add(fact.lower()[:80])
+                    seen_m.add(fk)
         sanitized_message, reaction, memory_summary = await self.cognitive.generate_player_reaction(
             villager=villager_copy,
             player_message=message,

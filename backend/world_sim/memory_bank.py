@@ -29,18 +29,29 @@ from agents.village_agent.guardrails import (
     inspect_for_memory_poisoning,
 )
 from world_sim.config_loader import MemoryBankConfig, load_memory_bank_config
+from world_sim.models import NpcConversationOutcome
+from world_sim.text_utils import normalize_plain_text, truncate_at_word_boundary
 
 logger = logging.getLogger("world_sim.memory_bank")
 
 _UNTRUSTED_TAG_RE = re.compile(r"</?untrusted_content>", re.IGNORECASE)
+_DAY_PREFIX_RE = re.compile(r"^(?:Day\s+\d+(?:\s+(?:plan|reflection))?\s*:\s*)+", re.IGNORECASE)
+_FIRST_DAY_RE = re.compile(r"^Day\s+(\d+)\b", re.IGNORECASE)
 _CIRCUIT_OPEN_SEC = 60.0
 _CIRCUIT_FAILURE_THRESHOLD = 5
 _CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
 
-def sanitize_memory_fact_for_ingest(text: str, *, day: int) -> str | None:
-    """Apply SAIF memory-poisoning hygiene (strip tags/PII/URLs) and stamp in-game `Day N:` prefix.
+def normalize_memory_dedupe_key(text: str) -> str:
+    """Normalize a memory string (stripping repeated `Day N [plan|reflection]:` prefixes) for dedupe."""
+    stripped = _DAY_PREFIX_RE.sub("", normalize_plain_text(text or ""))
+    return stripped.lower()[:90]
 
+
+def sanitize_memory_fact_for_ingest(text: str, *, day: int) -> str | None:
+    """Apply SAIF memory-poisoning hygiene (strip tags/PII/URLs) and stamp canonical `Day N:` prefix.
+
+    Collapses accidental repeated prefixes such as `Day 3 reflection: Day 3 plan: ...` into `Day 3: ...`.
     Returns `None` if the text is empty or blocked by `inspect_for_memory_poisoning`.
     """
     raw = _UNTRUSTED_TAG_RE.sub("", text or "").strip()
@@ -54,9 +65,90 @@ def sanitize_memory_fact_for_ingest(text: str, *, day: int) -> str | None:
     scrubbed = after_model_callback(checked).sanitized_text.strip()
     if not scrubbed:
         return None
-    if not re.match(r"^Day\s+\d+\b", scrubbed):
-        scrubbed = f"Day {max(1, int(day))}: {scrubbed}"
-    return scrubbed[:1200]
+    # v2.32: Collapse repeated/plan/reflection prefixes into one canonical `Day N:` stamp.
+    first_m = _FIRST_DAY_RE.match(scrubbed)
+    stamp_day = int(first_m.group(1)) if first_m else max(1, int(day))
+    body = _DAY_PREFIX_RE.sub("", scrubbed).strip()
+    if not body:
+        return None
+    return f"Day {stamp_day}: {body}"[:1200]
+
+
+def _ensure_period(text: str) -> str:
+    s = normalize_plain_text(text)
+    if not s:
+        return ""
+    return s if s[-1] in ".!?…" else f"{s}."
+
+
+def build_npc_chat_ltm_fact(
+    *,
+    participant_id: str,
+    other_names: list[str],
+    zone_name: str,
+    v1_id: str,
+    v2_id: str,
+    v1_name: str,
+    v2_name: str,
+    outcome: NpcConversationOutcome | None,
+    trade_note: str | None = None,
+    adaptation_notes: list[str] | None = None,
+    conflict_titles: dict[str, str] | None = None,
+    name_by_id: dict[str, str] | None = None,
+    fallback_digest: str = "",
+) -> str:
+    """v2.32: Build a concise third-person episodic fact for Memory Bank instead of raw truncated chat quotes."""
+    others_str = ", ".join(other_names) if other_names else "neighbors"
+    clauses: list[str] = [f"Spoke with {others_str} at {zone_name}."]
+    if trade_note and trade_note.strip():
+        clauses.append(_ensure_period(truncate_at_word_boundary(trade_note.strip(), 140)))
+    if outcome is not None:
+        if participant_id == v1_id and (
+            outcome.v1_to_v2_affinity_delta is not None or outcome.v1_to_v2_trust_delta is not None
+        ):
+            aff = int(outcome.v1_to_v2_affinity_delta or 0)
+            trust = int(outcome.v1_to_v2_trust_delta or 0)
+        elif participant_id == v2_id and (
+            outcome.v2_to_v1_affinity_delta is not None or outcome.v2_to_v1_trust_delta is not None
+        ):
+            aff = int(outcome.v2_to_v1_affinity_delta or 0)
+            trust = int(outcome.v2_to_v1_trust_delta or 0)
+        else:
+            aff = int(outcome.affinity_delta or 0)
+            trust = int(outcome.trust_delta or 0)
+        if abs(aff) >= 5 or abs(trust) >= 5:
+            tone = "warmed" if (aff > 0 or (aff == 0 and trust > 0)) else "strained"
+            parts = [p for p in (f"affinity {aff:+d}" if aff else "", f"trust {trust:+d}" if trust else "") if p]
+            clauses.append(f"Standing {tone} ({', '.join(parts)}).")
+        if outcome.tension_delta != 0:
+            ctitle = (conflict_titles or {}).get(outcome.conflict_id or "")
+            verb = "rose" if outcome.tension_delta > 0 else "eased"
+            if ctitle:
+                clauses.append(f"Tension over '{ctitle}' {verb} ({outcome.tension_delta:+d}).")
+            else:
+                clauses.append(f"Dispute tension {verb} ({outcome.tension_delta:+d}).")
+        for nm, ss in ((v1_name, outcome.v1_stance_shift), (v2_name, outcome.v2_stance_shift)):
+            if ss is not None:
+                ctitle = (conflict_titles or {}).get(ss.conflict_id) or ss.conflict_id
+                clauses.append(f"{nm} shifted stance on '{ctitle}' to {ss.new_side}.")
+        bu = (
+            outcome.v1_belief_update
+            if participant_id == v1_id
+            else (outcome.v2_belief_update if participant_id == v2_id else None)
+        )
+        if bu is not None and bu.claim.strip():
+            status = "verified" if bu.verified else ("debunked" if bu.debunked else "unverified")
+            src = (name_by_id or {}).get(bu.source, bu.source)
+            clauses.append(_ensure_period(f"Heard {status} claim from {src}: {truncate_at_word_boundary(bu.claim, 100)}"))
+        if outcome.proposed_conflict is not None:
+            clauses.append(f"New dispute emerged: '{outcome.proposed_conflict.title}'.")
+        if outcome.proposed_event is not None:
+            clauses.append(f"Proposed event: '{outcome.proposed_event.title}'.")
+    if adaptation_notes:
+        clauses.append(_ensure_period(truncate_at_word_boundary(adaptation_notes[0].strip(), 110)))
+    if len(clauses) == 1 and fallback_digest.strip():
+        clauses.append(_ensure_period(truncate_at_word_boundary(fallback_digest.strip(), 220)))
+    return truncate_at_word_boundary(" ".join(c for c in clauses if c), 380)
 
 
 def normalize_reasoning_engine_parent(

@@ -4481,18 +4481,57 @@ class VillageSimulation:
                 delta_trust=12,
                 gossip=f"Rowan completed errand: {quest.title}",
             )
+            mended_pair: dict[str, Any] | None = None
+            if (
+                quest.quest_id.startswith("quest-peace-")
+                and quest.giver_id != quest.target_villager_id
+                and quest.giver_id in self.villagers
+                and quest.target_villager_id in self.villagers
+            ):
+                # v2.33: Broker Peace quests directly mend the estranged pair's bond (+18 affinity / +10 trust).
+                giver_v = self.villagers[quest.giver_id]
+                target_name = target_v.name if target_v is not None else quest.target_villager_id
+                item_label = ITEM_BY_ID[quest.required_item_id].name if quest.required_item_id in ITEM_BY_ID else quest.required_item_id
+                pair_edge = adjust_relationship(
+                    self.relationships,
+                    quest.giver_id,
+                    quest.target_villager_id,
+                    delta_affinity=18,
+                    delta_trust=10,
+                    gossip=f"Rowan brokered peace between {giver_v.name} and {target_name} with {item_label}",
+                )
+                apply_valence_boost(giver_v, 10)
+                if target_v is not None:
+                    target_v.known_gossip = [
+                        *target_v.known_gossip,
+                        f"Rowan helped mend my rift with {giver_v.name} using {item_label}.",
+                    ][-8:]
+                giver_v.known_gossip = [
+                    *giver_v.known_gossip,
+                    f"Rowan helped mend my rift with {target_name} using {item_label}.",
+                ][-8:]
+                mended_pair = {
+                    "giverId": quest.giver_id,
+                    "targetId": quest.target_villager_id,
+                    "affinity": pair_edge.affinity,
+                    "trust": pair_edge.trust,
+                    "label": pair_edge.label,
+                }
             self.player_avatar.reputation = min(100, self.player_avatar.reputation + 6)
             q_copy = quest.model_copy(deep=True)
             inv_copy = dict(self.player_avatar.inventory)
             snap = self.get_snapshot(for_save=True)
         await self._save_snapshot_async(snap)
         await self._notify_snapshot(snap)
-        return {
+        resp_payload: dict[str, Any] = {
             "quest": q_copy.model_dump(mode="json", by_alias=True),
             "playerInventory": inv_copy,
             "affinity": edge.affinity,
             "relationshipLabel": edge.label,
         }
+        if mended_pair is not None:
+            resp_payload["mendedPair"] = mended_pair
+        return resp_payload
 
     async def post_bulletin_async(
         self,

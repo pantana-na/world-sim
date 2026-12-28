@@ -650,9 +650,11 @@ def recompute_market_prices(
         elif supply >= 11:
             mult -= 0.12
 
-        # Demand pressure from recent transactions + v2.29 unmet demand (stockouts, embargoes, walkaways)
+        # Demand pressure from recent transactions + v2.29/v2.33 supply-aware unmet demand
+        # (cannot sustain a scarcity markup when shelves are already full: halve at supply >= 11, zero at >= 16).
         mult += min(0.45, entry.recent_demand * 0.08)
-        mult += min(0.50, entry.unmet_demand * 0.12)
+        unmet_scale = 0.0 if supply >= 16 else (0.5 if supply >= 11 else 1.0)
+        mult += min(0.50, entry.unmet_demand * 0.12) * unmet_scale
 
         # Weather & event shocks
         if is_stormy and iid in ("chamomile_tea", "hearth_stew", "wild_berries", "linen_cloaks", "oak_planks"):
@@ -3141,6 +3143,108 @@ def maybe_spawn_followup_guild_project(
     return None
 
 
+def _finalize_completed_project(
+    *,
+    project: CooperativeProject,
+    villagers: dict[str, VillagerState],
+    relationships: list[RelationshipEdge],
+    active_events: list[WorldEvent],
+    bulletin_board: list[BulletinPost],
+    day: int,
+    game_minute: int,
+    market: MarketState | None = None,
+    contributor_id: str | None = None,
+) -> int:
+    """v2.33: Mark a Guild Project COMPLETED and award festival, bulletin, rep, mood, Treasury bonus & grudge thaw.
+
+    Shared by `contribute_to_project` and `execute_caravan_imports` (Treasury landmark import).
+    Returns the Treasury bonus gold paid to `contributor_id` (0 if none or non-villager).
+    """
+    project.status = "COMPLETED"
+    project.completed_day = day
+    credits = ", ".join(project.contributors[:5]) or "the Village Treasury"
+    credits_board = ", ".join(project.contributors[:6]) or "the Village Treasury"
+    active_events.append(
+        WorldEvent(
+            eventId=_new_id(f"evt-proj-d{day}"),
+            title=truncate_clean(f"Grand Opening: {project.title}", 100),
+            description=truncate_clean(
+                f"Willowbrook celebrates completing {project.title} thanks to {credits}!",
+                240,
+            ),
+            kind="FESTIVAL",
+            zoneId=ZoneId.TOWN_SQUARE,
+            day=day,
+            startMinute=game_minute,
+            endMinute=min(1440, game_minute + 90),
+            createdBy="village-guild",
+            active=True,
+        )
+    )
+    bulletin_board.append(
+        BulletinPost(
+            postId=f"post-project-{project.project_id[-6:]}-d{day}",
+            author="Willowbrook Guild Council",
+            title=truncate_clean(f"🏗️ Landmark Completed: {project.title}!", 80),
+            body=truncate_clean(
+                f"Contributors ({credits_board}) completed {project.title}! {project.reward_buff}.",
+                280,
+            ),
+            zoneId=ZoneId.TOWN_SQUARE,
+            day=day,
+            gameMinute=game_minute,
+            readBy=[],
+        )
+    )
+    if len(bulletin_board) > 20:
+        del bulletin_board[:-20]
+    for v in villagers.values():
+        v.reputation = clamp_need(v.reputation + 4)
+        apply_valence_boost(v, 8)
+        if v.needs.hunger > 20 and v.needs.energy > 20 and v.emotion_valence >= 10 and v.name in project.contributors:
+            v.mood = "proud"
+    contributor_bonus = 0
+    if market is not None and market.treasury_gold >= 22:
+        # v2.30: Proportional Guild Project completion bonus split by `contributor_points` (keeping 18g floor).
+        contrib_vs = [v for v in villagers.values() if v.name in project.contributors]
+        avail_pool = max(0, market.treasury_gold - 18)
+        max_pool = 16 if market.treasury_gold >= 70 else 8
+        pool = min(max_pool, avail_pool)
+        if contrib_vs and pool > 0:
+            weights = [max(1, int(project.contributor_points.get(cv.name, 1))) for cv in contrib_vs]
+            total_w = sum(weights)
+            shares = [(pool * w) // total_w for w in weights]
+            rem = pool - sum(shares)
+            order = sorted(
+                range(len(contrib_vs)),
+                key=lambda i: (-((pool * weights[i]) % total_w), -weights[i], contrib_vs[i].gold, contrib_vs[i].id),
+            )
+            for idx_r in order[:rem]:
+                shares[idx_r] += 1
+            for cv, bonus in zip(contrib_vs, shares, strict=True):
+                if bonus <= 0 or market.treasury_gold - bonus < 18:
+                    continue
+                market.treasury_gold -= bonus
+                cv.gold += bonus
+                if contributor_id is not None and cv.id == contributor_id:
+                    contributor_bonus += bonus
+    # v2.11 BUG-V210-01: Scope grudge thaw (+4) to contributors so genuine rivalries endure realistically!
+    contributor_ids = {v.id for v in villagers.values() if v.name in project.contributors}
+    if "Rowan" in project.contributors:
+        contributor_ids.add("player")
+    for edge in relationships:
+        if edge.affinity < 0 and (edge.source_id in contributor_ids or edge.target_id in contributor_ids):
+            adjust_relationship(
+                relationships,
+                edge.source_id,
+                edge.target_id,
+                delta_affinity=4,
+                delta_trust=3,
+                gossip=f"Shared guild pride completing {project.title}",
+            )
+    return contributor_bonus
+
+
 def contribute_to_project(
     *,
     project: CooperativeProject,
@@ -3217,86 +3321,17 @@ def contribute_to_project(
     just_completed = False
     if project.progress_points >= project.target_points:
         just_completed = True
-        project.status = "COMPLETED"
-        project.completed_day = day
-        # Dedication Festival + bounded village-wide reputation (+4), mood (+10) & grudge thaw!
-        active_events.append(
-            WorldEvent(
-                eventId=_new_id(f"evt-proj-d{day}"),
-                title=truncate_clean(f"Grand Opening: {project.title}", 100),
-                description=truncate_clean(
-                    f"Willowbrook celebrates completing {project.title} thanks to {', '.join(project.contributors[:5])}!",
-                    240,
-                ),
-                kind="FESTIVAL",
-                zoneId=ZoneId.TOWN_SQUARE,
-                day=day,
-                startMinute=game_minute,
-                endMinute=min(1440, game_minute + 90),
-                createdBy="village-guild",
-                active=True,
-            )
+        new_gold += _finalize_completed_project(
+            project=project,
+            villagers=villagers,
+            relationships=relationships,
+            active_events=active_events,
+            bulletin_board=bulletin_board,
+            day=day,
+            game_minute=game_minute,
+            market=market,
+            contributor_id=contributor_id,
         )
-        bulletin_board.append(
-            BulletinPost(
-                postId=f"post-project-{project.project_id[-6:]}-d{day}",
-                author="Willowbrook Guild Council",
-                title=truncate_clean(f"🏗️ Landmark Completed: {project.title}!", 80),
-                body=truncate_clean(
-                    f"Contributors ({', '.join(project.contributors[:6])}) completed {project.title}! {project.reward_buff}.",
-                    280,
-                ),
-                zoneId=ZoneId.TOWN_SQUARE,
-                day=day,
-                gameMinute=game_minute,
-                readBy=[],
-            )
-        )
-        if len(bulletin_board) > 20:
-            del bulletin_board[:-20]
-        for v in villagers.values():
-            v.reputation = clamp_need(v.reputation + 4)
-            apply_valence_boost(v, 8)
-            if v.needs.hunger > 20 and v.needs.energy > 20 and v.emotion_valence >= 10 and v.name in project.contributors:
-                v.mood = "proud"
-        if market is not None and market.treasury_gold >= 22:
-            # v2.30: Proportional Guild Project completion bonus split by `contributor_points` (keeping 18g floor).
-            contrib_vs = [v for v in villagers.values() if v.name in project.contributors]
-            avail_pool = max(0, market.treasury_gold - 18)
-            max_pool = 16 if market.treasury_gold >= 70 else 8
-            pool = min(max_pool, avail_pool)
-            if contrib_vs and pool > 0:
-                weights = [max(1, int(project.contributor_points.get(cv.name, 1))) for cv in contrib_vs]
-                total_w = sum(weights)
-                shares = [(pool * w) // total_w for w in weights]
-                rem = pool - sum(shares)
-                order = sorted(
-                    range(len(contrib_vs)),
-                    key=lambda i: (-((pool * weights[i]) % total_w), -weights[i], contrib_vs[i].gold, contrib_vs[i].id),
-                )
-                for idx_r in order[:rem]:
-                    shares[idx_r] += 1
-                for cv, bonus in zip(contrib_vs, shares, strict=True):
-                    if bonus <= 0 or market.treasury_gold - bonus < 18:
-                        continue
-                    market.treasury_gold -= bonus
-                    cv.gold += bonus
-                    if cv.id == contributor_id:
-                        new_gold += bonus
-        # v2.11 BUG-V210-01: Scope grudge thaw (+4) to contributors so genuine rivalries endure realistically!
-        contributor_ids = {v.id for v in villagers.values() if v.name in project.contributors}
-        if "Rowan" in project.contributors:
-            contributor_ids.add("player")
-        for edge in relationships:
-            if edge.affinity < 0 and (edge.source_id in contributor_ids or edge.target_id in contributor_ids):
-                adjust_relationship(
-                    relationships,
-                    edge.source_id,
-                    edge.target_id,
-                    delta_affinity=4,
-                    delta_trust=3,
-                    gossip=f"Shared guild pride completing {project.title}",
-                )
 
     return new_gold, {
         "project": project.model_dump(mode="json", by_alias=True),
@@ -3542,6 +3577,8 @@ def execute_caravan_imports(
     relationships: list[RelationshipEdge],
     alliances: list[AlliancePact] | None = None,
     projects: list[CooperativeProject] | None = None,
+    active_events: list[WorldEvent] | None = None,
+    bulletin_board: list[BulletinPost] | None = None,
     day: int,
     game_minute: int,
     steward_policy_code: str | None = None,
@@ -3588,7 +3625,21 @@ def execute_caravan_imports(
         )
         market.trade_ledger = [*market.trade_ledger, tx][-40:]
         gross_imports += ship_cost
-        notes.append(f"Treasury landmark import ({ship_cost}g)")
+        done_suffix = ""
+        if proj.status == "ACTIVE" and proj.progress_points >= proj.target_points:
+            _finalize_completed_project(
+                project=proj,
+                villagers=villagers,
+                relationships=relationships,
+                active_events=active_events if active_events is not None else [],
+                bulletin_board=bulletin_board if bulletin_board is not None else [],
+                day=day,
+                game_minute=game_minute,
+                market=market,
+                contributor_id="village-treasury",
+            )
+            done_suffix = " — completed!"
+        notes.append(f"Treasury landmark import ({ship_cost}g){done_suffix}")
 
     # B. Villager imports (price-competitive, local shortage, or embargoed — v2.31: physical wagon load cap of 7 items)
     max_villager_imports = 7
@@ -3721,6 +3772,8 @@ def maybe_spawn_traveling_caravan(
             relationships=relationships or [],
             alliances=alliances,
             projects=projects,
+            active_events=active_events,
+            bulletin_board=bulletin_board,
             day=day,
             game_minute=game_minute,
             steward_policy_code=steward_policy_code,

@@ -110,7 +110,7 @@ async def test_cognitive_client_player_reply_guardrail_isolation_and_circuit_bre
         ),
         generate_fn=fake_ok_gen,
     )
-    sanitized, reply, mem = await client.generate_player_reply(
+    sanitized, reaction, mem = await client.generate_player_reaction(
         villager=clara,
         player_message="What is baking today? Email me at bob@example.com",
         memories=[MemoryEntry(memoryId="m1", villagerId=clara.id, summary="Tariq dropped off wheat.")],
@@ -119,6 +119,7 @@ async def test_cognitive_client_player_reply_guardrail_isolation_and_circuit_bre
         game_minute=420,
         caller_email="player@example.com",
     )
+    reply = reaction.reply
     assert "bob@example.com" not in sanitized
     assert "[REDACTED_EMAIL]" in sanitized
     assert "sourdough" in reply
@@ -132,7 +133,7 @@ async def test_cognitive_client_player_reply_guardrail_isolation_and_circuit_bre
     monkeypatch.setattr("agents.village_agent.agent.after_model_callback", blocked_after_model)
     for _ in range(4):
         with pytest.raises(GuardrailBlockedError):
-            await client.generate_player_reply(
+            await client.generate_player_reaction(
                 villager=clara,
                 player_message="Hello Clara!",
                 memories=[],
@@ -161,7 +162,7 @@ async def test_circuit_breaker_half_open_single_probe_and_degraded_status(monkey
     )
     for _ in range(2):
         with pytest.raises(CognitiveDegradedError):
-            await failing_client.generate_player_reply(
+            await failing_client.generate_player_reaction(
                 villager=clara,
                 player_message="Hello!",
                 memories=[],

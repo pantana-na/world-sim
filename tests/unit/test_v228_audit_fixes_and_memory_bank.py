@@ -82,9 +82,9 @@ def test_b1_state_diff_tracker_reprimes_across_run_id_and_reset_gates_ticks() ->
 def test_b2_gradual_conflict_erosion_no_instant_cliff_and_ally_halving() -> None:
     vs, mkt = _fresh_world()
     rels: list[RelationshipEdge] = []
-    # Pair 1: trust=50 (unprotected) -> max -10 on ESCALATING, max -14 on OPEN_CONFLICT
+    # Pair 1: trust=50 (unprotected) -> max -6 on ESCALATING, max -8 on OPEN_CONFLICT (v2.31 softened from -10/-14)
     adjust_relationship(rels, "clara-baker", "tariq-farmer", delta_affinity=85, delta_trust=20)
-    # Pair 2: trust=90 + alliance (protected) -> max -5 on ESCALATING, max -7 on OPEN_CONFLICT
+    # Pair 2: trust=90 + alliance (protected) -> max -3 on ESCALATING, max -4 on OPEN_CONFLICT (v2.31 softened from -5/-7)
     adjust_relationship(rels, "elena-tailor", "mei-herbalist", delta_affinity=85, delta_trust=60)
     alliances = [
         AlliancePact(
@@ -124,8 +124,8 @@ def test_b2_gradual_conflict_erosion_no_instant_cliff_and_ally_halving() -> None
     )
     e1_after = next(r.affinity for r in rels if {r.source_id, r.target_id} == {"clara-baker", "tariq-farmer"})
     e2_after = next(r.affinity for r in rels if {r.source_id, r.target_id} == {"elena-tailor", "mei-herbalist"})
-    assert e1_before - e1_after == 10
-    assert e2_before - e2_after == 5
+    assert e1_before - e1_after == 6
+    assert e2_before - e2_after == 3
 
     # Now OPEN_CONFLICT (tension=95)
     c_esc.tension = 95
@@ -142,8 +142,8 @@ def test_b2_gradual_conflict_erosion_no_instant_cliff_and_ally_halving() -> None
     )
     e1_open = next(r.affinity for r in rels if {r.source_id, r.target_id} == {"clara-baker", "tariq-farmer"})
     e2_open = next(r.affinity for r in rels if {r.source_id, r.target_id} == {"elena-tailor", "mei-herbalist"})
-    assert e1_after - e1_open == 14
-    assert e2_after - e2_open == 7
+    assert e1_after - e1_open == 8
+    assert e2_after - e2_open == 4
 
 
 def test_b3_upper_levy_tiers_pragmatic_rival_wholesale_and_relaxed_loans() -> None:
@@ -393,7 +393,7 @@ def test_v228_doubled_npc_conversation_turns_and_live_fallback(monkeypatch: pyte
     monkeypatch.delenv("GEMINI_LIVE_FALLBACK_LOCATION", raising=False)
     svc = GeminiLiveProxyService(project="demo-proj")
     assert svc.primary_model == "gemini-3.8-live" and svc.primary_location == "asia-south1"
-    assert svc.fallback_model == "gemini-3.8-live" and svc.fallback_location == "eu"
+    assert svc.fallback_model == "gemini-3.8-live" and svc.fallback_location == "us-central1"
 
     # Explicit empty fallback disables fallback without falling back to default
     tried: list[tuple[str, str]] = []

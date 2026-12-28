@@ -36,6 +36,7 @@ from world_sim.civic_dynamics import (
     maybe_run_autonomous_town_vote,
     run_village_steward_election,
     sync_conflict_crisis_and_consequences,
+    thaw_peaceful_rivalries,
 )
 from world_sim.config_loader import load_reset_default_speed
 from world_sim.living_world import (
@@ -183,7 +184,7 @@ NPC_CONVERSATION_TURNS = 4
 MAX_CACHED_DIALOGUE = 40
 MAX_CACHED_MEMORIES_PER_VILLAGER = 40
 REPO_IO_TIMEOUT_SEC = 5.0
-RESET_IO_TIMEOUT_SEC = 25.0
+RESET_IO_TIMEOUT_SEC = 60.0
 
 PLAYER_DAILY_ACTION_LIMITS: dict[str, int] = {
     "conflict_side": 1,
@@ -260,6 +261,7 @@ class VillageSimulation:
         self._shutting_down: bool = False
         self._resetting: bool = False
         self._pending_econ_memories: list[tuple[str, str, int, str]] = []
+        self._last_freshness_hook_by_villager: dict[str, str] = {}
         self._season_refresh_keep_active: bool = False
         self.vmap = build_village_map()
 
@@ -558,15 +560,19 @@ class VillageSimulation:
             t.text for t in self._recent_dialogue if t.speaker_id == villager.id
         ][-8:]
         avoid_topics = extract_overused_topics(recent_own_lines, limit=5)
+        seed_salt = sum(ord(ch) for ch in f"{villager.id}:{counterpart_id or ''}")
         freshness_hook = pick_freshness_hook(
             villager=villager,
             weather=self.weather,
             active_events=self.active_events,
             bulletin_board=self.bulletin_board,
             quests=self.quests,
-            turn_seed=len(self._recent_dialogue) + self.day + self.game_minute,
+            turn_seed=len(self._recent_dialogue) + self.day * 7 + self.game_minute + seed_salt,
             current_day=self.day,
+            exclude_hook=self._last_freshness_hook_by_villager.get(villager.id),
         )
+        if compact and counterpart_id is not None:
+            self._last_freshness_hook_by_villager[villager.id] = freshness_hook
         emotion_summary = (
             f"mood={villager.mood}, valence={villager.emotion_valence:+d}/100"
             + (f" ({', '.join(villager.emotion_drivers[:3])})" if villager.emotion_drivers else "")
@@ -1350,6 +1356,7 @@ class VillageSimulation:
         self._emergent_conflicts_by_day = {}
         self._day_dialogue_count = 0
         self._last_autonomous_vote_day = None
+        self._last_freshness_hook_by_villager.clear()
 
     def reset_world(self) -> WorldSnapshot:
         prev_snap = self.get_snapshot()
@@ -1649,11 +1656,16 @@ class VillageSimulation:
                 "overheardQuotes": recent_quotes,
             },
         )
+        avg_w_mid = (
+            sum(v.gold for v in self.villagers.values()) / max(1, len(self.villagers))
+            if self.villagers
+            else 85.0
+        )
         for v in self.villagers.values():
             v.daily_action_day = self.day
             v.daily_action_counts = {}
             prune_stale_beliefs(v, self.day, max_age_days=3)
-            evaluate_villager_wants(v, self.conflicts, self.day)
+            evaluate_villager_wants(v, self.conflicts, self.day, avg_wallet=avg_w_mid)
         apply_daily_upkeep_and_shocks(
             villagers=self.villagers,
             weather_condition=self.weather.condition,
@@ -1777,6 +1789,19 @@ class VillageSimulation:
                     emergents = [c for c in self.conflicts if c.scope == "EMERGENT"][-3:]
                     self.conflicts = [*resolved_majors[-2:], *active_majors, fresh_one, *emergents]
                     self._last_reset_conflict_titles = set(list(prior)[-25:]) | {fresh_one.title}
+
+        # v2.31: Thaw peaceful rivalries (+2/day) & refresh holistic emotions at midnight so stale Season N-1 drivers clear immediately.
+        thaw_peaceful_rivalries(self.relationships, self.conflicts)
+        med_after = self._median_villager_gold_locked()
+        for v in self.villagers.values():
+            evaluate_villager_wants(v, self.conflicts, self.day, avg_wallet=avg_w_mid)
+            compute_holistic_emotion(
+                villager=v,
+                conflicts=self.conflicts,
+                relationships=self.relationships,
+                weather_condition=self.weather.condition.value,
+                villager_median_gold=med_after,
+            )
 
     def step_deterministic(self, ticks: int = 1, persist: bool = True) -> list[tuple[str, str]]:
         """Advance clock, schedules, living-world systems, and tile movement synchronously."""
@@ -1931,7 +1956,12 @@ class VillageSimulation:
                             ),
                             all_villagers=self.villagers,
                         )
-                    evaluate_villager_wants(villager, self.conflicts, self.day)
+                    evaluate_villager_wants(
+                        villager,
+                        self.conflicts,
+                        self.day,
+                        avg_wallet=sum(vv.gold for vv in self.villagers.values()) / max(1, len(self.villagers)),
+                    )
                     same_zone_others = [o for o in by_zone.get(villager.current_zone, []) if o.id != villager.id]
                     compute_holistic_emotion(
                         villager=villager,
@@ -2770,15 +2800,38 @@ class VillageSimulation:
                     )
                 )
                 mems_by_id = {p.id: ml for p, ml in zip(p_copies, mems_list, strict=True)}
+                target_t: int | None = None
                 if len(p_copies) == 2:
                     lo_t = NPC_CONVERSATION_MIN_TURNS
                     hi_t = NPC_CONVERSATION_MAX_TURNS if turns <= NPC_CONVERSATION_MAX_TURNS else min(MAX_DIALOGUE_TURNS, turns)
                     if turns > NPC_CONVERSATION_MAX_TURNS:
                         lo_t = max(NPC_CONVERSATION_MIN_TURNS, hi_t - 2)
+                    # v2.31: Deterministic context-driven target length hint (3/4/5) for genuine natural variety.
+                    edge_pair = self._find_relationship_edge(p_copies[0].id, p_copies[1].id)
+                    pair_aff = edge_pair.affinity if edge_pair else 15
+                    opposing_active = any(
+                        c.status in ("ACTIVE", "ESCALATING")
+                        and (
+                            (p_copies[0].id in c.side_a_ids and p_copies[1].id in c.side_b_ids)
+                            or (p_copies[0].id in c.side_b_ids and p_copies[1].id in c.side_a_ids)
+                        )
+                        for c in self.conflicts
+                    )
+                    jitter = (cur_day * 13 + cur_min + sum(ord(ch) for ch in conv_id)) % 5
+                    if pair_aff <= -35 or min(p_copies[0].needs.energy, p_copies[1].needs.energy) < 35:
+                        target_t = 3
+                    elif opposing_active or pair_aff >= 70 or jitter == 4:
+                        target_t = 5 if jitter != 0 else 4
+                    elif jitter == 0:
+                        target_t = 3
+                    else:
+                        target_t = 4
                 elif len(p_copies) == 3:
                     lo_t, hi_t = 5, min(MAX_DIALOGUE_TURNS, max(7, turns))
+                    target_t = 6
                 else:
                     lo_t, hi_t = 6, min(MAX_DIALOGUE_TURNS, max(8, turns))
+                    target_t = 7
                 script_turns = await script_fn(
                     participants=p_copies,
                     contexts=p_ctxs,
@@ -2787,6 +2840,7 @@ class VillageSimulation:
                     game_minute=cur_min,
                     min_turns=lo_t,
                     max_turns=hi_t,
+                    target_turns=target_t,
                     zone_name=zone_label,
                 )
                 if script_turns:

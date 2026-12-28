@@ -766,16 +766,16 @@ def compute_holistic_emotion(
     elif weather_condition in ("RAIN", "THUNDERSTORM"):
         target -= 12
 
-    # 1b. v2.14 Relative wealth-standing & inequality pressure (Req 8)
+    # 1b. v2.14/v2.31 Relative wealth-standing & inequality pressure (rebalanced to avoid chronic anger spiral)
     med_g = float(villager_median_gold) if villager_median_gold and villager_median_gold > 0 else 85.0
     if villager.gold <= 20 or villager.gold < med_g * 0.30:
-        target -= 18
+        target -= 12
         drivers.append(f"Severe financial strain ({villager.gold}g)")
     elif villager.gold < 35 or villager.gold < med_g * 0.50:
-        target -= 10
+        target -= 7
         drivers.append(f"Tight on coins ({villager.gold}g)")
     elif villager.gold >= 150 or villager.gold >= med_g * 1.75:
-        target += 8
+        target += 10
         drivers.append(f"Financially secure ({villager.gold}g)")
 
     if nearby_villager_golds and villager.gold < 50:
@@ -785,10 +785,13 @@ def compute_holistic_emotion(
                 drivers.append(f"Wealth gap envy near {friendly_entity_name(other_id)}")
                 break
 
-    # 1c. v2.29 Physical workshop condition & clothing wear pressure
+    # 1c. v2.29/v2.31 Physical workshop condition, clothing wear & mastery pride
     if villager.shop_condition < 50:
         target -= 10
         drivers.append(f"Shop needs repair ({villager.shop_condition}%)")
+    elif villager.shop_condition >= 75 and villager.craft_mastery_tier in ("MASTER", "GRANDMASTER"):
+        target += 6
+        drivers.append(f"{villager.craft_mastery_tier.title()} craft pride")
     if villager.clothing_wear < 40:
         target -= 6
         drivers.append(f"Worn cloak/gear ({villager.clothing_wear}%)")
@@ -796,7 +799,7 @@ def compute_holistic_emotion(
     # 2. Objective progress & frustration
     frustrated_wants = [w for w in villager.wants if w.status == "FRUSTRATED"]
     if frustrated_wants:
-        target -= 18 * min(2, len(frustrated_wants))
+        target -= min(20, 12 * len(frustrated_wants))
         drivers.append(f"Frustrated: {frustrated_wants[0].title[:38]}")
     elif villager.wants:
         avg_sat = sum(w.satisfaction for w in villager.wants) / len(villager.wants)
@@ -814,30 +817,31 @@ def compute_holistic_emotion(
                 worst_conflict = c
     if worst_conflict is not None:
         if worst_conflict.tension >= OPEN_CONFLICT_TENSION_THRESHOLD:
-            target -= 34
+            target -= 22
             drivers.append(f"OPEN CONFLICT: {worst_conflict.title[:30]}")
         elif worst_conflict.tension >= 75:
-            target -= 20
+            target -= 12
             drivers.append(f"Escalating feud: {worst_conflict.title[:30]}")
         elif worst_conflict.tension >= 55:
-            target -= 8
+            target -= 5
 
-    # 4. Nearby Rival / Hostile or Friend / Close Friend presence
+    # 4. Nearby Rival / Hostile or Friend / Close Friend presence (v2.31: cap total negative social drag at -24)
     nearby = nearby_villager_ids or []
     near_hostile = False
     near_rival = False
     near_close_friend = False
+    social_neg_drag = 0
     for other_id in nearby:
         if other_id == villager.id:
             continue
         aff = lookup_directed_affinity(relationships, villager.id, other_id)
         if aff <= HOSTILE_AFFINITY_THRESHOLD:
             near_hostile = True
-            target -= 26
+            social_neg_drag += 22
             drivers.append(f"Hostile enemy nearby ({friendly_entity_name(other_id)})")
         elif aff <= RIVAL_AFFINITY_THRESHOLD:
             near_rival = True
-            target -= 14
+            social_neg_drag += 12
             drivers.append(f"Rival nearby ({friendly_entity_name(other_id)})")
         elif aff >= CLOSE_FRIEND_DISCOUNT_THRESHOLD:
             near_close_friend = True
@@ -845,6 +849,7 @@ def compute_holistic_emotion(
             drivers.append(f"With close friend {friendly_entity_name(other_id)}")
         elif aff >= 35:
             target += 8
+    target -= min(24, social_neg_drag)
 
     target = max(-90, min(90, target))
     # Mean-reverting smooth blend + instantaneous event impulse (eliminates -100 runaway!)
@@ -855,7 +860,7 @@ def compute_holistic_emotion(
         # v2.14 BUG-V213-03: Never show mood='exhausted' with positive emotionValence!
         blended = min(blended, -12)
     elif near_hostile and worst_conflict and worst_conflict.tension >= OPEN_CONFLICT_TENSION_THRESHOLD:
-        blended = min(blended, -35)
+        blended = min(blended, -28)
     valence = max(-100, min(100, blended))
 
     # Map valence + dominant driver into grounded, balanced emotional spectrum
@@ -1282,13 +1287,13 @@ def sync_conflict_crisis_and_consequences(
         conseqs: list[str] = []
         if c.is_open_conflict:
             conseqs.append("🚨 OPEN CONFLICT: Faction-wide trade embargo active between Side A and Side B")
-            # v2.26 (6A): Only display +25% Crisis Supply Shock on categories that actually raise market prices!
+            # v2.26/v2.30 (6A/B4): Crisis Supply Shock is strictly scoped to disputed goods.
             if c.category in ("PRICING", "RESOURCE"):
-                scope_lbl = "all goods" if c.category == "PRICING" else "disputed goods"
+                scope_lbl = "disputed goods"
                 conseqs.append(f"📈 +25% Crisis Supply Shock on {scope_lbl}")
                 market_mods.append(f"🚨 Crisis Shock (+25% {scope_lbl}): {c.title[:34]}")
-            # v2.28 BUG-V227-02: Gradual erosion instead of instant cliff-clamp (max -14/check toward -4,
-            # halved to -7 for active allies or trust >= 80), then -1/check down to -22 floor.
+            # v2.28/v2.31: Gradual erosion toward -4 (max -8/check, halved to -4 for allies or trust >= 80),
+            # then -1/check down to -22 floor so opposing factions fray without locking 79% of the cast as rivals.
             for a in c.side_a_ids:
                 for b in c.side_b_ids:
                     if a == b:
@@ -1296,7 +1301,7 @@ def sync_conflict_crisis_and_consequences(
                     edge = _find_edge(relationships, a, b)
                     if edge is None or edge.affinity > -4:
                         cur_a = edge.affinity if edge else 15
-                        max_step = 7 if _is_protected_bond(a, b, edge) else 14
+                        max_step = 4 if _is_protected_bond(a, b, edge) else 8
                         drop = min(max_step, cur_a - (-4))
                         adjust_relationship(
                             relationships,
@@ -1339,7 +1344,7 @@ def sync_conflict_crisis_and_consequences(
                         continue
                     edge = _find_edge(relationships, a, b)
                     if edge is not None and edge.affinity >= 30:
-                        max_step = 5 if _is_protected_bond(a, b, edge) else 10
+                        max_step = 3 if _is_protected_bond(a, b, edge) else 6
                         drop = min(max_step, edge.affinity - 24)
                         adjust_relationship(
                             relationships,
@@ -1441,6 +1446,40 @@ def sync_conflict_crisis_and_consequences(
 
     market.active_modifiers = market_mods[:12]
     return spawned_events
+
+
+def thaw_peaceful_rivalries(
+    relationships: list[RelationshipEdge],
+    conflicts: list[VillageConflict],
+) -> int:
+    """v2.31: Gently thaw RIVAL (-34..-10) pairs (+2 affinity/day) when they share NO active opposing conflict."""
+    opposing_pairs: set[frozenset[str]] = set()
+    for c in conflicts:
+        if c.status not in ("ACTIVE", "ESCALATING"):
+            continue
+        for a in c.side_a_ids:
+            for b in c.side_b_ids:
+                if a != b:
+                    opposing_pairs.add(frozenset((a, b)))
+    thawed = 0
+    for edge in relationships:
+        if edge.source_id == "player" or edge.target_id == "player":
+            continue
+        if frozenset((edge.source_id, edge.target_id)) in opposing_pairs:
+            continue
+        if HOSTILE_AFFINITY_THRESHOLD < edge.affinity <= RIVAL_AFFINITY_THRESHOLD:
+            step = min(2, (RIVAL_AFFINITY_THRESHOLD + 2) - edge.affinity)
+            if step > 0:
+                adjust_relationship(
+                    relationships,
+                    edge.source_id,
+                    edge.target_id,
+                    delta_affinity=step,
+                    delta_trust=0,
+                    count_interaction=False,
+                )
+                thawed += 1
+    return thawed
 
 
 # =============================================================================
@@ -1699,10 +1738,10 @@ def execute_conflict_lobbying_or_town_vote(
                     )
                 else:
                     cur_aff = _affinity_between(relationships, a, b)
-                    # v2.26 REAL-V225-01: Softened opposing post-vote swing (-5, thaw +8 when <= -40)
-                    delta_a = 8 if cur_aff <= -40 else -5
+                    # v2.26/v2.31: Softened opposing post-vote swing (-2, thaw +6 when already <= -20)
+                    delta_a = 6 if cur_aff <= -20 else -2
                     adjust_relationship(
-                        relationships, a, b, delta_affinity=delta_a, delta_trust=-3 if delta_a < 0 else 4, gossip=f"Council vote settled {conflict.title}"
+                        relationships, a, b, delta_affinity=delta_a, delta_trust=-1 if delta_a < 0 else 3, gossip=f"Council vote settled {conflict.title}"
                     )
             else:
                 delta = 4 if winner == "compromise" else -2

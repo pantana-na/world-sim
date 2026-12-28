@@ -23,6 +23,14 @@ import {
   parseThreadIdParticipants,
   searchConversationThreads,
 } from './state/conversationThreads';
+import {
+  credibilityTier,
+  dedupeGossip,
+  filterAndSortMemories,
+  formatChatMemoryTitle,
+  memoryKindLabel,
+  type MemoryFilterMode,
+} from './state/mindFormat';
 import { formatRelationshipView } from './state/relationshipFormat';
 import {
   formatGameClock,
@@ -76,6 +84,10 @@ export function App() {
   const [villagerSubTab, setVillagerSubTab] = useState<VillagerSubTab>('plan');
   const [villageSubTab, setVillageSubTab] = useState<VillageSubTab>('market');
   const [showAllMemories, setShowAllMemories] = useState<boolean>(false);
+  const [memoryFilter, setMemoryFilter] = useState<MemoryFilterMode>('highlights');
+  const [expandedChatMemIds, setExpandedChatMemIds] = useState<Record<string, boolean>>({});
+  const [showAllBeliefs, setShowAllBeliefs] = useState<boolean>(false);
+  const [showGossip, setShowGossip] = useState<boolean>(false);
   const [focusedThreadId, setFocusedThreadId] = useState<string | null>(null);
   const [participantFilter, setParticipantFilter] = useState<string>('all');
   const [chatSearchQuery, setChatSearchQuery] = useState<string>('');
@@ -466,7 +478,7 @@ export function App() {
     if (!vid) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      fetch(`/api/v1/villagers/${vid}/memories?limit=8`, { signal: controller.signal })
+      fetch(`/api/v1/villagers/${vid}/memories?limit=25`, { signal: controller.signal })
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
           if (!controller.signal.aborted && data && Array.isArray(data.memories)) {
@@ -479,7 +491,7 @@ export function App() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [state.selectedVillagerId, latestRelevantTurnId, state.resetGeneration]);
+  }, [state.selectedVillagerId, latestRelevantTurnId, state.snapshot?.day, state.resetGeneration]);
 
   // v2.26 BUG-V225-07: Clear transient conversation/live UI whenever a new run snapshot replaces the world
   // (including resets triggered from another browser tab or the agent API).
@@ -2734,70 +2746,276 @@ export function App() {
                     </>
                   )}
 
-                  {villagerSubTab === 'mind' && (
-                    <>
-                      {(selectedVillager.coreInterests?.length ?? 0) > 0 && (
-                        <div className="schedule-strip">
-                          <h3>Core Interests</h3>
-                          <ul>
-                            {selectedVillager.coreInterests!.map((ci, i) => (
-                              <li key={i} className="sched-item">
-                                {ci}
-                              </li>
-                            ))}
-                          </ul>
+                  {villagerSubTab === 'mind' && (() => {
+                    const vid = selectedVillager.id;
+                    const repScore = selectedVillager.reputation ?? 50;
+                    const myAlliances = (state.snapshot?.alliances ?? []).filter((a) =>
+                      a.memberIds.includes(vid),
+                    );
+                    const myStances = (state.snapshot?.conflicts ?? [])
+                      .filter(
+                        (c) =>
+                          (c.status === 'ACTIVE' || c.status === 'ESCALATING') &&
+                          (c.sideAIds.includes(vid) || c.sideBIds.includes(vid)),
+                      )
+                      .slice(0, 3);
+                    const myCredits = (state.snapshot?.tradeCredits ?? []).filter(
+                      (tc) => tc.status === 'ACTIVE' && (tc.buyerId === vid || tc.sellerId === vid),
+                    );
+                    const myLoans = (state.snapshot?.communityLoans ?? []).filter(
+                      (ln) => ln.status === 'ACTIVE' && (ln.borrowerId === vid || ln.lenderId === vid),
+                    );
+                    const coreList = [...(selectedVillager.coreMemories ?? [])].reverse().slice(0, 4);
+                    const filteredMems = filterAndSortMemories(
+                      memories,
+                      selectedVillager.coreMemories,
+                      memoryFilter,
+                    );
+                    const visibleMems = showAllMemories ? filteredMems : filteredMems.slice(0, 5);
+                    const sortedBeliefs = [...(selectedVillager.beliefs ?? [])].sort(
+                      (a, b) => b.day - a.day || b.confidence - a.confidence,
+                    );
+                    const visibleBeliefs = showAllBeliefs ? sortedBeliefs : sortedBeliefs.slice(0, 4);
+                    const gossipItems = dedupeGossip(selectedVillager.knownGossip, 3);
+
+                    return (
+                      <div className="mind-panel">
+                        {/* 1. Compact Identity, Standing & Active Stances */}
+                        <div className="mind-chips">
+                          <span className="sched-item" title="Village credibility & reputation">
+                            ⭐ {repScore}/100 · {credibilityTier(repScore)}
+                          </span>
+                          {(selectedVillager.coreInterests ?? []).map((ci, i) => (
+                            <span key={`ci-${i}`} className="sched-item" title="Core interest">
+                              ✦ {ci}
+                            </span>
+                          ))}
+                          {myAlliances.map((al) => (
+                            <span
+                              key={al.allianceId}
+                              className="sched-item"
+                              title={`Coalition with ${al.memberIds.map((m) => villagerNameById.get(m) ?? m).join(', ')}`}
+                            >
+                              🛡️ {al.name}
+                            </span>
+                          ))}
+                          {myStances.map((cf) => {
+                            const sideLbl = cf.sideAIds.includes(vid) ? cf.sideALabel : cf.sideBLabel;
+                            return (
+                              <span
+                                key={cf.conflictId}
+                                className={cf.isOpenConflict ? 'sched-item hostile' : 'sched-item rival'}
+                                title={`${cf.title} — backing: ${sideLbl} (tension ${cf.tension}/100)`}
+                              >
+                                ⚔️ {cf.title.slice(0, 26)}
+                                {cf.title.length > 26 ? '…' : ''} ({cf.tension}%)
+                              </span>
+                            );
+                          })}
                         </div>
-                      )}
-                      {(selectedVillager.beliefs?.length ?? 0) > 0 && (
-                        <div className="schedule-strip">
-                          <h3>Fresh Beliefs &amp; Rumors</h3>
-                          <ul>
-                            {selectedVillager.beliefs!.slice(-3).map((b) => (
-                              <li key={b.beliefId} className="sched-item">
-                                <span
-                                  className={
-                                    b.debunked
-                                      ? 'belief-tag debunked'
-                                      : b.verified
-                                        ? 'belief-tag verified'
-                                        : 'belief-tag rumor'
-                                  }
+
+                        {/* 2. Active Trade Credit Tabs & Community Loans */}
+                        {(myCredits.length > 0 || myLoans.length > 0) && (
+                          <div className="schedule-strip">
+                            <h3>Active Tabs &amp; Loans</h3>
+                            <ul className="mind-compact-list">
+                              {myCredits.map((tc) => {
+                                const isDebtor = tc.buyerId === vid;
+                                const other = villagerNameById.get(isDebtor ? tc.sellerId : tc.buyerId) ?? (isDebtor ? tc.sellerId : tc.buyerId);
+                                const itemSpec = itemNameById.get(tc.itemId);
+                                return (
+                                  <li key={tc.creditId} className={isDebtor ? 'sched-item rival' : 'sched-item'}>
+                                    🧾 {isDebtor ? `Owes ${other}` : `${other} owes`} <strong>{tc.amountGold}g</strong>{' '}
+                                    <span className="muted">
+                                      ({tc.quantity}× {itemSpec?.name ?? tc.itemId} · due D{tc.dueDay})
+                                    </span>
+                                  </li>
+                                );
+                              })}
+                              {myLoans.map((ln) => {
+                                const isBorrower = ln.borrowerId === vid;
+                                const other = villagerNameById.get(isBorrower ? ln.lenderId : ln.borrowerId) ?? (isBorrower ? ln.lenderId : ln.borrowerId);
+                                return (
+                                  <li key={ln.loanId} className={isBorrower ? 'sched-item rival' : 'sched-item'}>
+                                    🤝 {isBorrower ? `Loan from ${other}` : `Lent to ${other}`}:{' '}
+                                    <strong>{ln.amountGold + (ln.interestGold ?? 0)}g</strong>{' '}
+                                    <span className="muted">(D{ln.issuedDay})</span>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </div>
+                        )}
+
+                        {/* 3. Pinned Core Long-Term Memories */}
+                        {coreList.length > 0 && (
+                          <div className="schedule-strip">
+                            <h3>Core Memories</h3>
+                            <ul className="mind-compact-list">
+                              {coreList.map((cm, idx) => (
+                                <li key={`cm-${idx}`} className="sched-item">
+                                  🧠 {cm}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        {/* 4. Upgraded Memory Highlights (filterable, hides routine chitchat by default) */}
+                        <div className="memories mind-memories">
+                          <div className="row-between">
+                            <h3>Memory Highlights</h3>
+                            <div className="mind-filter-row" role="group" aria-label="Memory filter">
+                              {(['highlights', 'all', 'chats'] as const).map((mode) => (
+                                <button
+                                  key={mode}
+                                  type="button"
+                                  className={memoryFilter === mode ? 'btn-xs active' : 'btn-xs'}
+                                  onClick={() => {
+                                    setMemoryFilter(mode);
+                                    setShowAllMemories(false);
+                                  }}
                                 >
-                                  {b.debunked ? 'Debunked' : b.verified ? 'Verified' : 'Rumor'}
-                                </span>{' '}
-                                {b.claim}
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-                      <div className="memories">
-                        <div className="row-between">
-                          <h3>Memory Highlights</h3>
-                          {memories.length > 3 && (
+                                  {mode === 'highlights' ? 'Highlights' : mode === 'all' ? 'All' : 'Chats'}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          {filteredMems.length === 0 ? (
+                            <p className="muted">
+                              {memoryFilter === 'highlights'
+                                ? 'No major milestones yet (switch to All or Chats to see routine talk).'
+                                : 'No memories in this view yet.'}
+                            </p>
+                          ) : (
+                            <ul>
+                              {visibleMems.map((m) => {
+                                const isChat = m.kind === 'CONVERSATION';
+                                const chatFmt = isChat ? formatChatMemoryTitle(m.summary, selectedVillager.name) : null;
+                                const isExpanded = Boolean(expandedChatMemIds[m.memoryId]);
+                                const kindCls =
+                                  m.kind === 'REFLECTION'
+                                    ? 'belief-tag verified'
+                                    : m.kind === 'OBSERVATION'
+                                      ? 'belief-tag rumor'
+                                      : 'mem-kind-chat';
+                                return (
+                                  <li key={m.memoryId} className="mind-mem-row">
+                                    <span className={kindCls}>{memoryKindLabel(m.kind)}</span>{' '}
+                                    <span className="mem-meta">
+                                      D{m.gameDay} {formatGameClock(m.gameMinute)}
+                                    </span>{' '}
+                                    <span className="mem-imp" title={`Importance ${m.importance}/10`}>
+                                      ★{m.importance}
+                                    </span>{' '}
+                                    {isChat && chatFmt ? (
+                                      <>
+                                        <span>{chatFmt.headline}</span>{' '}
+                                        {chatFmt.snippet !== chatFmt.headline && (
+                                          <button
+                                            type="button"
+                                            className="btn-link"
+                                            onClick={() =>
+                                              setExpandedChatMemIds((prev) => ({
+                                                ...prev,
+                                                [m.memoryId]: !prev[m.memoryId],
+                                              }))
+                                            }
+                                          >
+                                            {isExpanded ? 'hide' : 'quote'}
+                                          </button>
+                                        )}
+                                        {isExpanded && <div className="mind-sub">{chatFmt.snippet}</div>}
+                                      </>
+                                    ) : (
+                                      <span>{m.summary}</span>
+                                    )}
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+                          {filteredMems.length > 5 && (
                             <button
                               type="button"
                               className="btn-link"
                               onClick={() => setShowAllMemories((prev) => !prev)}
                             >
-                              {showAllMemories ? 'Show less' : `Show all (${memories.length})`}
+                              {showAllMemories ? 'Show less' : `Show all (${filteredMems.length})`}
                             </button>
                           )}
                         </div>
-                        {memories.length === 0 ? (
-                          <p className="muted">No episodic memories recorded yet.</p>
-                        ) : (
-                          <ul>
-                            {(showAllMemories ? memories : memories.slice(0, 3)).map((m) => (
-                              <li key={m.memoryId}>
-                                <span className="mem-meta">D{m.gameDay}</span> {m.summary}
-                              </li>
-                            ))}
-                          </ul>
+
+                        {/* 5. Upgraded Fresh Beliefs & Rumors (source, confidence, age) */}
+                        {sortedBeliefs.length > 0 && (
+                          <div className="schedule-strip">
+                            <div className="row-between">
+                              <h3>Fresh Beliefs &amp; Rumors ({sortedBeliefs.length})</h3>
+                              {sortedBeliefs.length > 4 && (
+                                <button
+                                  type="button"
+                                  className="btn-link"
+                                  onClick={() => setShowAllBeliefs((prev) => !prev)}
+                                >
+                                  {showAllBeliefs ? 'Show less' : `Show all`}
+                                </button>
+                              )}
+                            </div>
+                            <ul className="mind-compact-list">
+                              {visibleBeliefs.map((b) => {
+                                const srcName = villagerNameById.get(b.source) ?? b.source;
+                                const pct = Math.round((b.confidence ?? 0.5) * 100);
+                                return (
+                                  <li key={b.beliefId} className="sched-item">
+                                    <span
+                                      className={
+                                        b.debunked
+                                          ? 'belief-tag debunked'
+                                          : b.verified
+                                            ? 'belief-tag verified'
+                                            : 'belief-tag rumor'
+                                      }
+                                    >
+                                      {b.debunked ? 'Debunked' : b.verified ? 'Verified' : 'Rumor'}
+                                    </span>{' '}
+                                    {b.claim}
+                                    <div className="mind-sub">
+                                      from {srcName} · {pct}% conf · D{b.day}
+                                    </div>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </div>
+                        )}
+
+                        {/* 6. Collapsible Recent Notes & Gossip */}
+                        {gossipItems.length > 0 && (
+                          <div className="schedule-strip">
+                            <div className="row-between">
+                              <h3>Recent Notes &amp; Gossip ({gossipItems.length})</h3>
+                              <button
+                                type="button"
+                                className="btn-link"
+                                onClick={() => setShowGossip((prev) => !prev)}
+                              >
+                                {showGossip ? 'Hide' : 'Show'}
+                              </button>
+                            </div>
+                            {showGossip && (
+                              <ul className="mind-compact-list">
+                                {gossipItems.map((g, idx) => (
+                                  <li key={`g-${idx}`} className="sched-item">
+                                    {g}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
                         )}
                       </div>
-                    </>
-                  )}
+                    );
+                  })()}
                 </section>
               )}
             </>

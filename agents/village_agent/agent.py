@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -766,12 +765,6 @@ VILLAGE_LORE_SYSTEM_CONTEXT = (
 )
 
 
-def compute_context_cache_key(villager_id: str) -> str:
-    """Deterministic cache key for shared village lore + persona context."""
-    digest = hashlib.sha256(f"{VILLAGE_LORE_SYSTEM_CONTEXT}:{villager_id}".encode()).hexdigest()[:16]
-    return f"willowbrook-lore-{villager_id}-{digest}"
-
-
 def _escape_xml_data(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -800,54 +793,6 @@ def build_read_only_village_context(
         "nearby_villagers": nearby_names,
         "time": f"Day {game_day}, {hour:02d}:{minute:02d}",
     }
-
-
-def build_adk_village_orchestrator(model_id: str | None = None) -> Any:
-    """Construct the official Google ADK 2.0 Village Orchestrator + read-only subagents when google-adk is installed."""
-    from google.adk.agents import LlmAgent  # type: ignore[import-untyped]
-
-    resolved_model = model_id or ModelRuntimeConfig.from_env().model_id
-
-    def get_village_context(villager_id: str, game_minute: int, caller_email: str) -> dict[str, Any]:
-        """Read-only lookup of a villager's zone and persona metadata. Never mutates world state."""
-        return {
-            "villager_id": villager_id,
-            "game_minute": game_minute % 1440,
-            "caller_email": caller_email,
-            "zones": [z.value for z in ZONE_BY_ID],
-        }
-
-    def get_recent_memories(villager_id: str, limit: int = 5) -> list[dict[str, Any]]:
-        """Read-only lookup returning bounded sanitized episodic memories (max 10)."""
-        return [{"villager_id": villager_id, "limit": max(1, min(limit, 10))}]
-
-    daily_planner_agent = LlmAgent(
-        name="daily_planner_agent",
-        model=resolved_model,
-        instruction=f"{VILLAGE_LORE_SYSTEM_CONTEXT} Plan time-blocked daily village routines.",
-        tools=[get_village_context],
-    )
-    dialogue_agent = LlmAgent(
-        name="dialogue_agent",
-        model=resolved_model,
-        instruction=f"{VILLAGE_LORE_SYSTEM_CONTEXT} Conduct natural multi-turn NPC-to-NPC and Player-to-NPC dialogue.",
-        tools=[get_village_context, get_recent_memories],
-    )
-    memory_reflector_agent = LlmAgent(
-        name="memory_reflector_agent",
-        model=resolved_model,
-        instruction=f"{VILLAGE_LORE_SYSTEM_CONTEXT} Summarize conversations into concise episodic memories.",
-        tools=[get_recent_memories],
-    )
-    return LlmAgent(
-        name="village_orchestrator_agent",
-        model=resolved_model,
-        instruction=(
-            f"{VILLAGE_LORE_SYSTEM_CONTEXT} Route across PLAN_DAILY_ROUTINE, NPC_TO_NPC_DIALOGUE, "
-            "PLAYER_TO_NPC_DIALOGUE, REFLECT_AND_SUMMARIZE, or OTHERS."
-        ),
-        sub_agents=[daily_planner_agent, dialogue_agent, memory_reflector_agent],
-    )
 
 
 _LAST_USAGE_TLS = threading.local()
@@ -1291,28 +1236,6 @@ class VillageCognitiveClient:
         )
         return sanitized_input, reaction, memory_summary
 
-    async def generate_player_reply(
-        self,
-        villager: VillagerState,
-        player_message: str,
-        memories: list[MemoryEntry],
-        nearby_names: list[str],
-        game_day: int,
-        game_minute: int,
-        caller_email: str,
-    ) -> tuple[str, str, str]:
-        """Backwards-compatible wrapper returning (sanitized_input, reply, memory_summary)."""
-        sanitized_input, reaction, memory_summary = await self.generate_player_reaction(
-            villager=villager,
-            player_message=player_message,
-            memories=memories,
-            nearby_names=nearby_names,
-            game_day=game_day,
-            game_minute=game_minute,
-            caller_email=caller_email,
-        )
-        return sanitized_input, reaction.reply, memory_summary
-
     async def evaluate_npc_conversation_outcome(
         self,
         v1: VillagerState,
@@ -1326,7 +1249,26 @@ class VillageCognitiveClient:
         if not history:
             return NpcConversationOutcome()
         hist_lines = "\n".join(f"{who}: {line}" for who, line in history)
-        live_world_block = _format_world_context_block(world_context, mode="evaluate")
+        # v2.31: Filter market pulse in `evaluate` to items referenced in transcript (+ BOOM/GLUT) to save ~10-14k tok/d.
+        eval_ctx = world_context
+        if world_context is not None and world_context.market_summary and "|" in world_context.market_summary:
+            items_part, tail_part = world_context.market_summary.rsplit("|", 1)
+            hist_low = hist_lines.lower()
+            kept = [
+                seg.strip()
+                for seg in items_part.split(";")
+                if seg.strip()
+                and (
+                    "BOOM" in seg
+                    or "GLUT" in seg
+                    or any(w in hist_low for w in seg.split("(")[0].lower().split() if len(w) >= 4)
+                )
+            ]
+            filtered_mkt = ("; ".join(kept[:6]) + " |" + tail_part) if kept else tail_part.strip()
+            eval_ctx = world_context.model_copy(
+                update={"market_summary": filtered_mkt, "active_conflicts": world_context.active_conflicts[:3]}
+            )
+        live_world_block = _format_world_context_block(eval_ctx, mode="evaluate")
         system_prompt = (
             f"{_COMPACT_VILLAGE_PREAMBLE} Intent: {CanonicalIntent.REFLECT_AND_SUMMARIZE.value}\n"
             "Evaluate this 2-villager conversation into concise JSON. OMIT null/false/unchanged/0-delta optional keys!\n"
@@ -1391,7 +1333,7 @@ class VillageCognitiveClient:
             '"sideAIds": ["<id>"], "sideBIds": ["<id>"], "tension": <40..55>}], '
             '"villagerGoals": {"<villager_id>": {"coreInterests": ["...", "..."], '
             '"coreGoalTitle": "...", "coreGoalCategory": "WEALTH|CRAFT|SOCIAL|PEACE|SUPPLY", '
-            '"targetGold": <120..180 or null>, "targetItemId": "<itemId or null>"}}}. '
+            '"targetGold": <100..150 or null>, "targetItemId": "<itemId or null>"}}}. '
             "Valid itemIds: wild_berries, rosemary_sourdough, river_trout, chamomile_tea, hearth_stew, oak_planks, starlight_almanac, glazed_lanterns, linen_cloaks, iron_hinges."
         )
         user_prompt = (
@@ -1493,13 +1435,15 @@ class VillageCognitiveClient:
         game_minute: int,
         min_turns: int = 3,
         max_turns: int = 5,
+        target_turns: int | None = None,
         zone_name: str = "Willowbrook",
     ) -> list[tuple[str, str]] | None:
-        """v2.30 (T1): Generate an entire multi-turn NPC conversation in ONE LLM call (ends naturally in min..max turns)."""
+        """v2.30/v2.31 (T1): Generate an entire multi-turn NPC conversation in ONE LLM call (ends naturally in min..max turns)."""
         if len(participants) < 2:
             return None
         lo = max(2, min(min_turns, MAX_DIALOGUE_TURNS))
         hi = max(lo, min(max_turns, MAX_DIALOGUE_TURNS))
+        tgt = max(lo, min(hi, target_turns)) if target_turns is not None else None
         primary_ctx = contexts.get(participants[0].id)
         shared_lines: list[str] = [
             f"Time: Day {game_day} {game_minute // 60:02d}:{game_minute % 60:02d} | Zone: {zone_name}"
@@ -1569,12 +1513,13 @@ class VillageCognitiveClient:
             cards.append("\n".join(card))
 
         valid_ids = ", ".join(p.id for p in participants)
+        tgt_hint = f"Aim for about {tgt} turns (strictly within {lo}–{hi}). " if tgt is not None else f"Length: between {lo} and {hi} turns total. "
         system_prompt = (
             f"{_COMPACT_VILLAGE_PREAMBLE} Intent: {CanonicalIntent.NPC_TO_NPC_DIALOGUE.value}\n"
             f"Write a natural spoken conversation among the listed villagers as JSON ONLY: "
             '{"turns":[{"speakerId":"<id>","text":"<1-2 short natural spoken sentences>"}]}.\n'
-            f"Length: between {lo} and {hi} turns total. Vary length naturally across conversations — end cleanly once the "
-            f"point, deal, rumor, or disagreement reaches a natural closing beat (do NOT always pad to {hi} and do NOT cut off mid-thought). "
+            f"{tgt_hint}End cleanly once the point, deal, rumor, or disagreement reaches a natural closing beat. "
+            "The FINAL turn MUST be a natural closing remark, agreement, farewell, or blunt dismissal — NEVER end the last turn with a dangling question. "
             "Never repeat the same speakerId twice in a row. "
             "Ground lines in live prices (with exact shopkeeper), gold, tabs/loans, goals, conflicts, and relationships. "
             "Match exact tone: HOSTILE/EMBARGOED -> terse/blunt/refuse warmth; RIVAL/opposing -> press grievance or haggle sharply; "

@@ -367,6 +367,7 @@ export interface CommunityLoan {
   lenderId: string;
   borrowerId: string;
   amountGold: number;
+  interestGold?: number;
   issuedDay: number;
   repaidDay?: number | null;
   status: 'ACTIVE' | 'REPAID' | 'DEFAULTED';

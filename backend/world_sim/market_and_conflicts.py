@@ -613,7 +613,7 @@ def recompute_market_prices(
     m1 = compute_total_money_supply(villagers, player_gold, market)
     market.total_money_supply_gold = m1
     m1_target = 1150.0
-    monetary_mult = max(0.50, min(2.50, 1.0 + ((m1 - m1_target) / m1_target) * 0.75))
+    monetary_mult = max(0.50, min(2.50, 1.0 + ((m1 - m1_target) / m1_target) * 1.10))
 
     ratios: list[float] = []
     for spec in ITEM_CATALOG:
@@ -1179,6 +1179,17 @@ def maybe_npc_market_trade(
         seller.gold = new_s_gold
         collect_sales_tax(market, seller, unit_price, conflicts, day)
         _record_recent_resale(market, seller.id, buyer.id, item_id, day, game_minute)
+        # v2.31: Smooth cash retail trades gently warm non-hostile neighbors (+1 aff/+1 trust below 55) so commerce offsets friction.
+        cur_pair_aff = lookup_directed_affinity(relationships, seller.id, buyer.id)
+        if -35 < cur_pair_aff < 55:
+            adjust_relationship(
+                relationships,
+                seller.id,
+                buyer.id,
+                delta_affinity=1,
+                delta_trust=1,
+                count_interaction=False,
+            )
         is_grant = steward_policy_code == "ARTISAN_APPRENTICE_GRANT"
         award_craft_xp(seller, 2 if is_grant else 1, day=day, is_apprentice_grant=is_grant, all_villagers=all_villagers)
 
@@ -1738,25 +1749,34 @@ def evaluate_villager_wants(
     villager: VillagerState,
     conflicts: list[VillageConflict],
     day: int,
+    *,
+    avg_wallet: float | None = None,
 ) -> None:
     """Update `CORE` & `EMERGENT` wants dynamically: auto-graduate wealth milestones & spawn low-cash goals."""
     for want in villager.wants:
         if want.target_gold is not None and want.target_gold > 0:
-            ratio = min(100, int((villager.gold / want.target_gold) * 100))
+            # v2.31: Scale frustration threshold against actual village average wallet so low-Gini economies
+            # don't leave half the village permanently FRUSTRATED chasing 145g when avg cash is ~60g.
+            # Never inflate eff_target above want.target_gold (e.g., 60g emergent cash goals).
+            eff_target = (
+                min(want.target_gold, max(75, int(round(avg_wallet * 1.45))))
+                if (avg_wallet is not None and avg_wallet > 0)
+                else want.target_gold
+            )
+            ratio = min(100, int((villager.gold / eff_target) * 100))
             want.satisfaction = clamp_need(ratio)
-            if villager.gold >= want.target_gold:
-                if want.tier == "CORE":
-                    # Graduate persistent CORE milestone to next realistic tier!
-                    next_target = want.target_gold + 50
-                    want.target_gold = next_target
-                    want.title = f"Grow savings to {next_target}g for {villager.role.lower()} expansion"
-                    want.status = "ACTIVE"
-                    want.satisfaction = clamp_need(int((villager.gold / next_target) * 100))
-                    villager.needs.inspiration = clamp_need(villager.needs.inspiration + 12)
-                else:
-                    want.status = "SATISFIED"
-                    want.satisfaction = 100
-                    villager.needs.inspiration = clamp_need(villager.needs.inspiration + 8)
+            if want.tier == "CORE" and villager.gold >= want.target_gold:
+                # Graduate persistent CORE milestone only when the real stored target is reached
+                next_target = want.target_gold + 50
+                want.target_gold = next_target
+                want.title = f"Grow savings to {next_target}g for {villager.role.lower()} expansion"
+                want.status = "ACTIVE"
+                want.satisfaction = clamp_need(int((villager.gold / next_target) * 100))
+                villager.needs.inspiration = clamp_need(villager.needs.inspiration + 12)
+            elif want.tier != "CORE" and villager.gold >= eff_target:
+                want.status = "SATISFIED"
+                want.satisfaction = 100
+                villager.needs.inspiration = clamp_need(villager.needs.inspiration + 8)
             elif ratio < 35:
                 want.status = "FRUSTRATED"
             else:
@@ -1787,10 +1807,11 @@ def evaluate_villager_wants(
         w for w in villager.wants if not (w.tier == "EMERGENT" and w.status == "SATISFIED")
     ]
 
-    # Deterministic EMERGENT trigger: low cash (< 40g) spawns urgent earning goal
+    # Deterministic EMERGENT trigger: low cash (< min(40, 0.5*avg_wallet)) spawns urgent earning goal
     emergent_active = [w for w in villager.wants if w.tier == "EMERGENT" and w.status != "SATISFIED"]
     has_cash_goal = any("Raise cash" in w.title and w.status != "SATISFIED" for w in villager.wants)
-    if villager.gold < 40 and not has_cash_goal and len(emergent_active) < 2:
+    low_cash_thresh = min(40, max(20, int(round(avg_wallet * 0.50)))) if (avg_wallet is not None and avg_wallet > 0) else 40
+    if villager.gold < low_cash_thresh and not has_cash_goal and len(emergent_active) < 2:
         villager.wants = [
             *villager.wants,
             VillagerWant(
@@ -3379,7 +3400,7 @@ def rotate_caravan_demand(market: MarketState, day: int) -> tuple[list[str], lis
     return booms, gluts
 
 
-FINISHED_CRAFT_EXPORT_IDS: frozenset[str] = frozenset({"starlight_almanac", "glazed_lanterns", "linen_cloaks"})
+FINISHED_CRAFT_EXPORT_IDS: frozenset[str] = frozenset({"starlight_almanac", "glazed_lanterns", "linen_cloaks", "river_trout"})
 
 
 def caravan_export_unit_price(item_id: str, seller_tier: str, market: MarketState) -> int:
@@ -3395,7 +3416,7 @@ def caravan_import_unit_price(item_id: str, market: MarketState, *, is_emergency
     """v2.29/v2.30: Outside-world Caravan selling price (import) with 1.45x base spread + optional emergency markup."""
     base = BASE_ITEM_PRICES.get(item_id, 14)
     demand_mult = 1.10 if item_id in market.caravan_boom_items else (0.90 if item_id in market.caravan_glut_items else 1.00)
-    emerg_mult = 1.20 if is_emergency else 1.00
+    emerg_mult = 1.25 if is_emergency else 1.00
     return max(2, int(round(base * 1.45 * demand_mult * emerg_mult)))
 
 
@@ -3422,7 +3443,8 @@ def execute_caravan_exports(
     if market.caravan_season_day != day:
         rotate_caravan_demand(market, day)
 
-    budget = 230 if steward_policy_code == "HARVEST_FESTIVAL_SPIRIT" else 190
+    # v2.31: Raise Caravan export budget (190->250g, 300g festival) so exports aren't artificially throttled below imports.
+    budget = 300 if steward_policy_code == "HARVEST_FESTIVAL_SPIRIT" else 250
     gross_total = 0
     duty_total = 0
     notes: list[str] = []
@@ -3472,7 +3494,8 @@ def execute_caravan_exports(
             unit_price = exp_price
         if unit_price > budget:
             continue
-        max_sell = min(2, qty_held - min_keep, budget // unit_price)
+        max_units = 3 if qty_held >= 6 else 2
+        max_sell = min(max_units, qty_held - min_keep, budget // unit_price)
         if max_sell <= 0:
             continue
         gross = unit_price * max_sell
@@ -3567,8 +3590,12 @@ def execute_caravan_imports(
         gross_imports += ship_cost
         notes.append(f"Treasury landmark import ({ship_cost}g)")
 
-    # B. Villager imports (price-competitive, local shortage, or embargoed by local producer)
+    # B. Villager imports (price-competitive, local shortage, or embargoed — v2.31: physical wagon load cap of 7 items)
+    max_villager_imports = 7
+    villager_imports_done = 0
     for buyer in sorted(villagers.values(), key=lambda v: (-v.gold, v.id)):
+        if villager_imports_done >= max_villager_imports:
+            break
         best: tuple[int, str, int, int, bool] | None = None
         for spec in ITEM_CATALOG:
             iid = spec.item_id
@@ -3596,10 +3623,11 @@ def execute_caravan_imports(
                     day=day,
                 )
                 embargoed = not ok_loc
-            is_emergency = embargoed or (local_shortage and urg >= 75)
+            is_emergency = (embargoed and urg >= 60) or (local_shortage and urg >= 75)
             imp_price = caravan_import_unit_price(iid, market, is_emergency=is_emergency)
             price_competitive = local_price >= imp_price
-            if not (price_competitive or embargoed or (local_shortage and urg >= 60)):
+            # v2.31: Require urg >= 60 for embargo bypasses (genuine need) so casual wants don't drain M1.
+            if not (price_competitive or (embargoed and urg >= 60) or (local_shortage and urg >= 60)):
                 continue
             # 15% import tariff (waived to 0% for scarce essentials under FAIR_TRADE_REBATE)
             waived = steward_policy_code == "FAIR_TRADE_REBATE" and village_sup <= 2
@@ -3621,6 +3649,7 @@ def execute_caravan_imports(
         market.total_external_imports_gold += imp_price
         market.total_volume_gold += imp_price
         gross_imports += imp_price
+        villager_imports_done += 1
         reason_tag = " (embargo bypass)" if embargoed else ""
         tx = TradeTransaction(
             txId=_new_id("tx-imp"),

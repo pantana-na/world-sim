@@ -215,14 +215,16 @@ def pick_freshness_hook(
     quests: list[VillageQuest],
     turn_seed: int,
     current_day: int | None = None,
+    exclude_hook: str | None = None,
 ) -> str:
     """Select a grounded, rotating conversation curiosity hook from live Willowbrook state."""
     hooks: list[str] = []
     for evt in active_events:
         if evt.active:
-            hooks.append(f"React to the live event '{evt.title}' at {ZONE_BY_ID[evt.zone_id].name}: {evt.description}")
-    if weather.condition != WeatherType.SUNNY:
-        hooks.append(f"Mention the current {weather.condition.value.lower()} weather ({weather.temperature_c}C).")
+            hooks.append(f"React to the live event '{evt.title}' at {ZONE_BY_ID[evt.zone_id].name}: {truncate_clean(evt.description, 100)}")
+    # v2.31: Only surface weather hooks during active THUNDERSTORM (matches dialogue prompt rule).
+    if weather.condition == WeatherType.THUNDERSTORM:
+        hooks.append(f"Mention the disruptive thunderstorm ({weather.temperature_c}C).")
     for belief in villager.beliefs[-3:]:
         status = "debunked" if belief.debunked else ("verified" if belief.verified else "unverified rumor")
         hooks.append(f"Ask about or react to this {status}: '{belief.claim}' (from {friendly_entity_name(belief.source)}).")
@@ -233,7 +235,7 @@ def pick_freshness_hook(
     )
     if fresh_bulletins:
         latest = fresh_bulletins[-1]
-        hooks.append(f"Bring up the Town Square bulletin '{latest.title}': {latest.body[:90]}")
+        hooks.append(f"Bring up the Town Square bulletin '{latest.title}': {truncate_clean(latest.body, 90)}")
     open_q = [q for q in quests if q.status in ("OPEN", "ACTIVE")]
     if open_q:
         q = open_q[turn_seed % len(open_q)]
@@ -244,6 +246,10 @@ def pick_freshness_hook(
         hooks.append(f"Mention your current craft stock ({qty} {ITEM_BY_ID[sig].name}) or offer a trade.")
     if not hooks:
         return "Share a fresh observation about your craft, the village quarter, or a neighbor's plans."
+    if exclude_hook and len(hooks) > 1:
+        filtered = [h for h in hooks if h != exclude_hook]
+        if filtered:
+            hooks = filtered
     return hooks[turn_seed % len(hooks)]
 
 
@@ -766,6 +772,7 @@ def adjust_relationship(
     delta_affinity: int,
     delta_trust: int,
     gossip: str | None = None,
+    count_interaction: bool = True,
 ) -> RelationshipEdge:
     """Update or create the canonical relationship edge symmetrically between `a` and `b`."""
     if a == b:
@@ -790,7 +797,8 @@ def adjust_relationship(
             edge.forward_grudge_hidden = False
             edge.reverse_grudge_hidden = False
             _sync_edge_summary(edge)
-            edge.interactions += 1
+            if count_interaction:
+                edge.interactions += 1
             if gossip:
                 edge.last_gossip = gossip[:200]
             return edge
@@ -804,7 +812,7 @@ def adjust_relationship(
         trust=new_trust,
         label=relationship_label(new_aff),
         hostilityTier=hostility_tier_for_affinity(new_aff),  # type: ignore[arg-type]
-        interactions=1,
+        interactions=1 if count_interaction else 0,
         lastGossip=gossip[:200] if gossip else None,
     )
     edges.append(created)

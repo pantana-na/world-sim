@@ -44,7 +44,7 @@ DEFAULT_LIVE_MODEL = "gemini-3.8-live"
 DEFAULT_LIVE_LOCATION = "asia-south1"
 # Cross-region failover using the same live-verified model (gemini-live-2.5-flash-native-audio @ global returns 1008).
 DEFAULT_LIVE_FALLBACK_MODEL = "gemini-3.8-live"
-DEFAULT_LIVE_FALLBACK_LOCATION = "eu"
+DEFAULT_LIVE_FALLBACK_LOCATION = "us-central1"
 
 LIVE_INPUT_SAMPLE_RATE = 16000
 LIVE_OUTPUT_SAMPLE_RATE = 24000

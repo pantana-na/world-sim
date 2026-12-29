@@ -32,7 +32,7 @@ def test_bug_v216_01_guild_completion_bonus_conserves_exact_gold_for_finishing_c
     vs = {v.id: v for v in create_initial_villagers()}
     seed_villager_economy_and_wants(vs)
     mkt = create_initial_market(vs)
-    mkt.treasury_gold = 12
+    mkt.treasury_gold = 30  # >= 18g floor + 8g bonus (v2.28)
     player_gold = INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values()) - mkt.treasury_gold
 
     elena = vs["elena-tailor"]
@@ -65,11 +65,11 @@ def test_bug_v216_01_guild_completion_bonus_conserves_exact_gold_for_finishing_c
         market=mkt,
     )
     assert msg is not None and proj.status == "COMPLETED"
-    assert elena.gold == 24  # Received her +4g bonus without being overwritten!
+    assert elena.gold == 25  # v2.30 proportional bonus: Elena 2 pts vs Bram 1 pt of 8g pool -> +5g (not overwritten!)
     assert compute_total_money_supply(vs, player_gold, mkt) == initial
 
     # 2. Gold (15g) contribution completion where finishing villager IS in lowest-3 contributors
-    mkt.treasury_gold = 12
+    mkt.treasury_gold = 30  # >= 18g floor + 8g bonus (v2.28)
     initial2 = compute_total_money_supply(vs, player_gold, mkt)
     for v in vs.values():
         v.inventory = {}
@@ -142,16 +142,17 @@ def test_v217_energy_16_override_and_stipend_thresholds() -> None:
     detoured, _ = maybe_apply_need_detour(priya, 600)
     assert detoured is True
 
-    # Lowered stipend threshold (12g) fires FAIR_TRADE_REBATE stipend (4g)
+    # v2.29: Stipend preserves 18g Treasury reserve (fires at treasury >= 22g)
     seed_villager_economy_and_wants(vs)
     mkt = create_initial_market(vs)
-    mkt.treasury_gold = 12
+    mkt.treasury_gold = 22
     vs["owen-librarian"].gold = 25
     res = apply_daily_fiscal_policy_and_sinks(
         market=mkt, villagers=vs, day=5, steward_policy_code="FAIR_TRADE_REBATE", player_gold=100
     )
     assert res["stipendsPaid"] == 4
     assert vs["owen-librarian"].gold == 29
+    assert mkt.treasury_gold == 18
 
 
 @settings(max_examples=30)

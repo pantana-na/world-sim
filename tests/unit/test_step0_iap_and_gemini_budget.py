@@ -106,19 +106,19 @@ def test_real_es256_iap_jwt_verification_and_jwk_caching() -> None:
 
 
 def test_gemini_4_output_token_budget_default_and_clamping(monkeypatch) -> None:
-    """BUG-00B regression guard: default 1024 tokens accommodates Gemini 4 LOW thinking headroom."""
+    """BUG-00B regression guard: default 1536 tokens accommodates Gemini 4 LOW thinking headroom."""
     monkeypatch.delenv("MODEL_MAX_OUTPUT_TOKENS", raising=False)
     cfg = ModelRuntimeConfig.from_env()
-    assert cfg.max_output_tokens == 1024
+    assert cfg.max_output_tokens == 1536
 
     monkeypatch.setenv("MODEL_MAX_OUTPUT_TOKENS", "50")
     assert ModelRuntimeConfig.from_env().max_output_tokens == 256
 
     monkeypatch.setenv("MODEL_MAX_OUTPUT_TOKENS", "9999")
-    assert ModelRuntimeConfig.from_env().max_output_tokens == 2048
+    assert ModelRuntimeConfig.from_env().max_output_tokens == 4096
 
     monkeypatch.setenv("MODEL_MAX_OUTPUT_TOKENS", "not-an-int")
-    assert ModelRuntimeConfig.from_env().max_output_tokens == 1024
+    assert ModelRuntimeConfig.from_env().max_output_tokens == 1536
 
 
 def test_map_roofs_never_occlude_walkable_tiles_and_targets_avoid_doors() -> None:

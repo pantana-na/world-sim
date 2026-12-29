@@ -147,6 +147,7 @@ def test_unilateral_embargo_trade_meal_and_bulletin_authorship() -> None:
 
 def test_asymmetric_overdue_loan_and_autonomous_vote_resentment_and_prompt() -> None:
     vs = {v.id: v for v in create_initial_villagers()}
+    vs["owen-librarian"].gold = 40  # Below v2.27 auto-repay threshold max(50, repay + 25)
     rels: list[RelationshipEdge] = []
     adjust_relationship(rels, "mei-herbalist", "owen-librarian", delta_affinity=15, delta_trust=20)
     base_aff = lookup_directed_affinity(rels, "mei-herbalist", "owen-librarian")
@@ -294,9 +295,9 @@ def test_bug_v214_01b_and_02_exhaustion_override_hustle_guard_tiered_eating_and_
 
 
 async def test_bug_v214_01_03_04_timeout_queue_wait_memory_resilience_and_resume_upsert(monkeypatch: Any) -> None:
-    # BUG-V214-01: default timeout_sec is 12.0 and queueWaitMs is separated from apiLatencyMs
+    # BUG-V214-01 / v2.30 B7: default timeout_sec is 18.0 and queueWaitMs is separated from apiLatencyMs
     cfg = ModelRuntimeConfig(model_id="gemini-4-hydrogen", location="global", thinking_level="LOW", project_id="p")
-    assert cfg.timeout_sec == 12.0
+    assert cfg.timeout_sec == 18.0
 
     recorded: list[dict[str, Any]] = []
     cfg1 = ModelRuntimeConfig(

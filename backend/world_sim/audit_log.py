@@ -333,6 +333,19 @@ class SqliteAuditStore:
             for r in rows
         ]
 
+    def get_last_seq(self, run_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM audit_events WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            return int(row["max_seq"]) if row else 0
+
+    def reserve_resume_seq(self, run_id: str, buffer: int = 64) -> int:
+        """v2.27 BUG-V226-06: Advance resume sequence seed by a small buffer to avoid handoff collisions."""
+        base = self.get_last_seq(run_id)
+        return base + max(0, int(buffer)) if base > 0 else 0
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -393,6 +406,62 @@ class FirestoreAuditStore:
             timeout=AUDIT_FIRESTORE_TIMEOUT_SEC,
         )
 
+    def get_last_seq(self, run_id: str) -> int:
+        from google.cloud import firestore
+
+        best = 0
+        try:
+            q = (
+                self._run_doc(run_id)
+                .collection("events")
+                .order_by("seq", direction=firestore.Query.DESCENDING)
+                .limit(1)
+            )
+            for doc in q.stream(timeout=AUDIT_FIRESTORE_TIMEOUT_SEC):
+                data = doc.to_dict() or {}
+                best = max(best, int(data.get("seq") or 0))
+        except Exception:
+            best = 0
+        try:
+            rdoc = self._run_doc(run_id).get(timeout=AUDIT_FIRESTORE_TIMEOUT_SEC)
+            if rdoc.exists:
+                rdata = rdoc.to_dict() or {}
+                best = max(best, int(rdata.get("lastSeq") or 0), int(rdata.get("eventCount") or 0))
+        except Exception as exc:
+            logger.debug("Audit get_last_seq run doc read skipped for %s: %s", run_id, exc)
+        return best
+
+    def reserve_resume_seq(self, run_id: str, buffer: int = 64) -> int:
+        """v2.27 BUG-V226-06: Atomically reserve a sequence offset on resume so overlapping Cloud Run containers
+        during deploy handoff never emit duplicate seq numbers while the old instance flushes shutdown events."""
+        from google.cloud import firestore
+
+        buf = max(0, int(buffer))
+        doc_ref = self._run_doc(run_id)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> int:
+            snap = doc_ref.get(transaction=transaction, timeout=AUDIT_FIRESTORE_TIMEOUT_SEC)
+            cur = 0
+            if snap.exists:
+                data = snap.to_dict() or {}
+                cur = max(int(data.get("lastSeq") or 0), int(data.get("eventCount") or 0))
+            if cur <= 0:
+                return 0
+            reserved = cur + buf
+            transaction.set(doc_ref, {"lastSeq": reserved}, merge=True)
+            return reserved
+
+        try:
+            txn = self._client.transaction()
+            reserved = int(_txn(txn))
+            if reserved > 0:
+                return reserved
+        except Exception as exc:
+            logger.debug("Audit reserve_resume_seq txn skipped for %s: %s", run_id, exc)
+        base = self.get_last_seq(run_id)
+        return base + buf if base > 0 else 0
+
     def write_events_batch(self, events: list[AuditEventRecord]) -> None:
         from google.cloud import firestore
 
@@ -432,6 +501,7 @@ class FirestoreAuditStore:
                     "lastEventAt": last.recorded_at,
                     "lastDay": last.day,
                     "lastGameMinute": last.game_minute,
+                    "lastSeq": max(x.seq for x in items),
                     "eventCount": firestore.Increment(len(items)),
                     "llmCallCount": firestore.Increment(sum(1 for x in items if x.category == "llm_call")),
                     "dialogueCount": firestore.Increment(sum(1 for x in items if x.category == "dialogue")),
@@ -455,6 +525,7 @@ class StateDiffTracker:
         self._seen_chronicle_days: set[int] = set()
         self._seen_alliance_ids: set[str] = set()
         self._loan_status: dict[str, str] = {}
+        self._credit_status: dict[str, str] = {}
         self._project_status: dict[str, tuple[str, int]] = {}
         self._conflict_state: dict[str, tuple[Any, ...]] = {}
         self._rel_state: dict[str, tuple[int, int, str, str, int | None, int | None, int | None, int | None, bool, bool]] = {}
@@ -462,17 +533,20 @@ class StateDiffTracker:
         self._weather_cond: str | None = None
         self._steward_key: tuple[str, int] | None = None
         self._fair_day: int | None = None
+        self._run_id: str | None = None
         self._initialized = False
 
     def prime(self, snap: WorldSnapshot) -> None:
         """Seed tracker baselines from an initial snapshot without emitting spurious diffs."""
         self.reset()
+        self._run_id = snap.run_id
         self._seen_tx_ids = {t.tx_id for t in snap.market.trade_ledger}
         self._seen_bulletin_ids = {p.post_id for p in snap.bulletin_board}
         self._seen_event_ids = {e.event_id for e in snap.active_events}
         self._seen_chronicle_days = {c.day for c in snap.chronicle}
         self._seen_alliance_ids = {a.alliance_id for a in snap.alliances}
         self._loan_status = {ln.loan_id: ln.status for ln in snap.community_loans}
+        self._credit_status = {cr.credit_id: cr.status for cr in snap.trade_credits}
         self._project_status = {p.project_id: (p.status, p.progress_points) for p in snap.projects}
         for c in snap.conflicts:
             self._conflict_state[c.conflict_id] = (
@@ -506,7 +580,8 @@ class StateDiffTracker:
 
     def diff(self, snap: WorldSnapshot) -> list[tuple[str, str, list[str], str, dict[str, Any]]]:
         """Return `(category, event_type, actor_ids, summary, payload)` tuples for state changes."""
-        if not self._initialized:
+        # v2.28 BUG-V227-01: Never diff across run boundaries (prevents phantom +113 Day 1 reset spikes).
+        if not self._initialized or (self._run_id is not None and snap.run_id and snap.run_id != self._run_id):
             self.prime(snap)
             return []
         events: list[tuple[str, str, list[str], str, dict[str, Any]]] = []
@@ -737,6 +812,21 @@ class StateDiffTracker:
                     )
                 )
 
+        # Trade Credits ("on tab", v2.29)
+        for cr in snap.trade_credits:
+            prev_cs = self._credit_status.get(cr.credit_id)
+            if prev_cs != cr.status:
+                self._credit_status[cr.credit_id] = cr.status
+                events.append(
+                    (
+                        "trade",
+                        "credit_issued" if prev_cs is None else f"credit_{cr.status.lower()}",
+                        [cr.seller_id, cr.buyer_id],
+                        f"Credit {cr.credit_id}: {cr.buyer_id} owes {cr.seller_id} {cr.amount_gold}g ({cr.status})",
+                        cr.model_dump(mode="json", by_alias=True),
+                    )
+                )
+
         # Projects
         for pr in snap.projects:
             cur_ps = (pr.status, pr.progress_points)
@@ -806,8 +896,12 @@ def build_compact_state_payload(snap: WorldSnapshot) -> dict[str, Any]:
             "inflationIndex": snap.market.inflation_index,
             "treasuryGold": snap.market.treasury_gold,
             "totalExternalExportsGold": snap.market.total_external_exports_gold,
+            "totalExternalImportsGold": snap.market.total_external_imports_gold,
             "totalExternalSinksGold": snap.market.total_external_sinks_gold,
+            "totalTaxCollectedGold": snap.market.total_tax_collected_gold,
             "totalMoneySupplyGold": snap.market.total_money_supply_gold,
+            "caravanBoomItems": list(snap.market.caravan_boom_items),
+            "caravanGlutItems": list(snap.market.caravan_glut_items),
             "activeModifiers": list(snap.market.active_modifiers),
             "prices": {
                 k: {
@@ -815,6 +909,8 @@ def build_compact_state_payload(snap: WorldSnapshot) -> dict[str, Any]:
                     "current": v.current_price,
                     "supply": v.village_supply,
                     "demand": v.recent_demand,
+                    "unmet": v.unmet_demand,
+                    "caravan": v.caravan_demand_tag,
                     "trend": v.trend,
                 }
                 for k, v in snap.market.prices.items()
@@ -835,6 +931,8 @@ def build_compact_state_payload(snap: WorldSnapshot) -> dict[str, Any]:
                 "reputation": v.reputation,
                 "craftXp": v.craft_xp,
                 "craftMasteryTier": v.craft_mastery_tier,
+                "shopCondition": v.shop_condition,
+                "clothingWear": v.clothing_wear,
                 "needs": v.needs.model_dump(mode="json", by_alias=True),
                 "inventory": dict(v.inventory),
                 "wants": [w.model_dump(mode="json", by_alias=True) for w in v.wants],
@@ -852,6 +950,10 @@ def build_compact_state_payload(snap: WorldSnapshot) -> dict[str, Any]:
                 "t": r.target_id,
                 "aff": r.affinity,
                 "trust": r.trust,
+                "fa": r.forward_affinity if r.forward_affinity is not None else r.affinity,
+                "ra": r.reverse_affinity if r.reverse_affinity is not None else r.affinity,
+                "fh": bool(r.forward_grudge_hidden),
+                "rh": bool(r.reverse_grudge_hidden),
                 "label": r.label,
                 "tier": r.hostility_tier,
                 "n": r.interactions,
@@ -861,6 +963,7 @@ def build_compact_state_payload(snap: WorldSnapshot) -> dict[str, Any]:
         "alliances": [a.model_dump(mode="json", by_alias=True) for a in snap.alliances],
         "steward": snap.steward.model_dump(mode="json", by_alias=True) if snap.steward else None,
         "communityLoans": [ln.model_dump(mode="json", by_alias=True) for ln in snap.community_loans],
+        "tradeCredits": [cr.model_dump(mode="json", by_alias=True) for cr in snap.trade_credits],
         "projects": [
             {
                 "id": p.project_id,
@@ -969,6 +1072,17 @@ class DetailedAuditLogger:
     ) -> None:
         if not self.enabled:
             return
+        if resumed and self._store is not None:
+            reserver = getattr(self._store, "reserve_resume_seq", None)
+            getter = getattr(self._store, "get_last_seq", None)
+            if callable(reserver) or callable(getter):
+                with self._seq_lock:
+                    if snap.run_id not in self._seq_by_run:
+                        try:
+                            seed = reserver(snap.run_id) if callable(reserver) else getter(snap.run_id)  # type: ignore[misc]
+                            self._seq_by_run[snap.run_id] = max(0, int(seed))
+                        except Exception as exc:
+                            self._warn_throttled("Audit resume seq reservation failed safely: %s", exc)
         self.update_clock(
             run_id=snap.run_id,
             world_id=snap.world_id,
@@ -1035,7 +1149,9 @@ class DetailedAuditLogger:
             "inflationIndex": snap.market.inflation_index,
             "treasuryGold": snap.market.treasury_gold,
             "totalExternalExportsGold": snap.market.total_external_exports_gold,
+            "totalExternalImportsGold": snap.market.total_external_imports_gold,
             "totalExternalSinksGold": snap.market.total_external_sinks_gold,
+            "totalTaxCollectedGold": snap.market.total_tax_collected_gold,
             "totalMoneySupplyGold": snap.market.total_money_supply_gold,
             "minWallet": wallets[0] if wallets else 0,
             "maxWallet": wallets[-1] if wallets else 0,

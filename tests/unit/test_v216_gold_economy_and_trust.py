@@ -17,7 +17,6 @@ from world_sim.living_world import (
     relationship_archetype,
 )
 from world_sim.market_and_conflicts import (
-    GOLD_SUPPLY_SOFT_CAP,
     INITIAL_TREASURY_GOLD,
     INITIAL_WORLD_GOLD,
     apply_conflict_tension_delta,
@@ -66,12 +65,11 @@ def test_caravan_exports_treasury_duty_fiscal_sinks_and_exact_ledger() -> None:
     ok, actual, expected = verify_gold_ledger_invariant(vs, player_gold, mkt)
     assert ok and actual == INITIAL_WORLD_GOLD + gross
 
-    # Progressive levy + Steward stipend + external sink preserve exact ledger invariant
-    vs["bram-blacksmith"].gold += 140
-    mkt.total_external_exports_gold += 140
+    # v2.30: Progressive wealth tax (150/280/450/700 -> 2/5/9/14g) + Steward stipend + ZERO artificial sink
+    vs["bram-blacksmith"].gold = 450  # 9g levy
+    vs["clara-baker"].gold = 220      # 2g levy
     vs["owen-librarian"].gold = 20
-    mkt.treasury_gold += 30
-    mkt.total_external_exports_gold += 30
+    mkt.treasury_gold = 30
     initial_check = compute_total_money_supply(vs, player_gold, mkt)
     res = apply_daily_fiscal_policy_and_sinks(
         market=mkt,
@@ -80,13 +78,14 @@ def test_caravan_exports_treasury_duty_fiscal_sinks_and_exact_ledger() -> None:
         steward_policy_code="FAIR_TRADE_REBATE",
         player_gold=player_gold,
     )
-    assert res["levyCollected"] >= 4
+    assert res["levyCollected"] == 11
     assert res["stipendsPaid"] == 4
-    assert res["externalSink"] >= 6
-    assert compute_total_money_supply(vs, player_gold, mkt) == initial_check - res["externalSink"]
+    assert res["externalSink"] == 0
+    assert compute_total_money_supply(vs, player_gold, mkt) == initial_check
 
-    # Hard cap prevents exporting past GOLD_SUPPLY_SOFT_CAP
-    vs["clara-baker"].gold = GOLD_SUPPLY_SOFT_CAP
+    # Price-specie flow: when local prices rise above Caravan export price, Caravan stops exporting (no M1 cap!)
+    for entry in mkt.prices.values():
+        entry.current_price = entry.base_price * 3
     gross2, _, _ = execute_caravan_exports(market=mkt, villagers=vs, day=8, game_minute=720, player_gold=player_gold)
     assert gross2 == 0
 
@@ -103,15 +102,15 @@ def test_monetary_coupling_on_inflation_index_and_treasury_prizes() -> None:
     recompute_market_prices(mkt_high, vs, WeatherState(), [], player_gold=INITIAL_WORLD_GOLD - sum(v.gold for v in vs.values()) - INITIAL_TREASURY_GOLD)
     assert mkt_high.inflation_index > idx_base
 
-    # Harvest Fair & Artisan Champion draw prizes from Treasury without changing M1
+    # Harvest Fair & Artisan Champion draw prizes from Treasury (preserving 18g floor) without changing M1
     mkt_prize = create_initial_market(vs)
-    mkt_prize.treasury_gold = 30
+    mkt_prize.treasury_gold = 48  # 30g above 18g floor -> 2*8=16g Fair, then 10g Artisan -> 22g left
     pre_m1 = sum(v.gold for v in vs.values()) + mkt_prize.treasury_gold
     run_seasonal_harvest_fair(villagers=vs, active_events=[], bulletin_board=[], day=7, game_minute=840, market=mkt_prize)
-    assert mkt_prize.treasury_gold == 14  # 30 - 2*8
+    assert mkt_prize.treasury_gold == 32  # 48 - 2*8
     assert sum(v.gold for v in vs.values()) + mkt_prize.treasury_gold == pre_m1
     maybe_award_seasonal_craft_champion(villagers=vs, market=mkt_prize, bulletin_board=[], day=10, game_minute=1080)
-    assert mkt_prize.treasury_gold == 4  # 14 - 10
+    assert mkt_prize.treasury_gold == 22  # 32 - 10 (keeps >= 18g floor)
     assert sum(v.gold for v in vs.values()) + mkt_prize.treasury_gold == pre_m1
 
 
@@ -130,18 +129,24 @@ def test_trust_decoupling_archetypes_gates_and_directed_rumor_debunk() -> None:
     )
     assert ok_grudge is True
 
-    # Low-trust rival (affinity -20, trust 25) is STILL boycotted
-    rels_low = [RelationshipEdge(sourceId="bram-blacksmith", targetId="clara-baker", affinity=-20, trust=25)]
+    # v2.26 REAL-V225-01: Neutral-trust rival (affinity -20, trust 25) pays +20% surcharge; trust < 25 is boycotted
+    rels_mid = [RelationshipEdge(sourceId="bram-blacksmith", targetId="clara-baker", affinity=-20, trust=25)]
+    ok_mid, price_mid, reason_mid = evaluate_trade_relationship_policy(
+        buyer_id="clara-baker", seller_id="bram-blacksmith", item_id="iron_hinges", base_unit_price=20, conflicts=[], relationships=rels_mid
+    )
+    assert ok_mid is True and price_mid == 24 and reason_mid is not None
+
+    rels_low = [RelationshipEdge(sourceId="bram-blacksmith", targetId="clara-baker", affinity=-20, trust=20)]
     ok_low, _, reason = evaluate_trade_relationship_policy(
         buyer_id="clara-baker", seller_id="bram-blacksmith", item_id="iron_hinges", base_unit_price=22, conflicts=[], relationships=rels_low
     )
     assert ok_low is False and reason is not None and "Boycott" in reason
 
-    # Micro-loan requires BOTH affinity >= 20 AND lender -> borrower trust >= 40
+    # v2.28: Micro-loan requires non-hostile affinity >= -10 AND lender -> borrower trust >= 25
     vs = {v.id: v for v in create_initial_villagers()}
     vs["owen-librarian"].gold = 20
     vs["mei-herbalist"].gold = 140
-    wary_rels = [RelationshipEdge(sourceId="mei-herbalist", targetId="owen-librarian", affinity=55, trust=30)]
+    wary_rels = [RelationshipEdge(sourceId="mei-herbalist", targetId="owen-librarian", affinity=55, trust=20)]
     loans: list[CommunityLoan] = []
     assert maybe_issue_or_repay_community_loan(villagers=vs, relationships=wary_rels, loans=loans, day=3) is None
     wary_rels[0].trust = 55
@@ -232,9 +237,12 @@ def test_bug_v215_01_02_03_04_fixes() -> None:
     )
     apply_conflict_tension_delta(c, delta=4, day=5)
     assert c.status == "COMPROMISED" and c.tension == 30  # Same-day truce blocked minor drift
+    # v2.25 BUG-V224-02: Extended truce shield protects COMPROMISED for 4 days (days 5..8) against minor drift
     apply_conflict_tension_delta(c, delta=8, day=6)
+    assert c.status == "COMPROMISED" and c.tension == 30
+    apply_conflict_tension_delta(c, delta=8, day=9)
     assert c.status == "COMPROMISED" and c.tension == 38  # Below 45 hysteresis -> stays COMPROMISED
-    apply_conflict_tension_delta(c, delta=10, day=6)
+    apply_conflict_tension_delta(c, delta=10, day=9)
     assert c.status == "ACTIVE" and c.tension == 48
 
     # BUG-V215-04: StateDiffTracker emits diff when forward/reverse shift in opposite directions keeping average equal

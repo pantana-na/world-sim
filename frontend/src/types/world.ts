@@ -17,6 +17,7 @@ export type ActivityType =
   | 'WALKING'
   | 'WORKING'
   | 'EATING'
+  | 'SHOPPING'
   | 'SOCIALIZING'
   | 'REFLECTING'
   | 'IDLE';
@@ -104,9 +105,12 @@ export interface BulletinPost {
 export interface ChronicleEdition {
   day: number;
   headline: string;
+  subheadline?: string | null;
   summary: string;
   highlights: string[];
   weatherSummary: string;
+  dialogueCount?: number | null;
+  style?: 'STANDARD' | 'TABLOID';
   createdAt: string;
 }
 
@@ -153,6 +157,8 @@ export interface MarketPriceEntry {
   maxPrice: number;
   villageSupply: number;
   recentDemand: number;
+  unmetDemand?: number;
+  caravanDemandTag?: 'BOOM' | 'GLUT' | 'NORMAL';
   trend: 'RISING' | 'FALLING' | 'STABLE';
 }
 
@@ -166,7 +172,7 @@ export interface TradeTransaction {
   quantity: number;
   unitPrice: number;
   totalGold: number;
-  kind: 'NPC_TRADE' | 'MEAL' | 'PLAYER_BUY' | 'PLAYER_SELL' | 'WHOLESALE' | 'BARTER' | 'EXPORT';
+  kind: 'NPC_TRADE' | 'MEAL' | 'PLAYER_BUY' | 'PLAYER_SELL' | 'WHOLESALE' | 'BARTER' | 'EXPORT' | 'IMPORT' | 'CREDIT';
   note?: string | null;
 }
 
@@ -177,8 +183,12 @@ export interface MarketState {
   inflationIndex: number;
   treasuryGold?: number;
   totalExternalExportsGold?: number;
+  totalExternalImportsGold?: number;
   totalExternalSinksGold?: number;
+  totalTaxCollectedGold?: number;
   totalMoneySupplyGold?: number;
+  caravanBoomItems?: string[];
+  caravanGlutItems?: string[];
   activeModifiers?: string[];
 }
 
@@ -199,6 +209,17 @@ export interface VillageConflict {
   playerSide?: 'side_a' | 'side_b' | 'mediator' | null;
   winningSide?: 'side_a' | 'side_b' | 'compromise' | null;
   policyEffect?: string | null;
+  policyCode?:
+    | 'PRICE_CAP'
+    | 'PRICE_FLOOR'
+    | 'STALL_TOLL_SHARE'
+    | 'SHARED_RESOURCE_QUOTA'
+    | 'PEACE_ACCORD_TRUCE'
+    | 'RUMOR_ACCOUNTABILITY'
+    | 'COMPROMISE_MODERATE'
+    | null;
+  policyAffectedItems?: string[];
+  policyExpiresDay?: number | null;
   activeConsequences?: string[];
   voteTallies?: Record<string, number>;
   votesByVillager?: Record<string, string>;
@@ -270,7 +291,10 @@ export interface VillagerState {
   gold?: number;
   reputation?: number;
   craftXp?: number;
+  seasonCraftXp?: number;
   craftMasteryTier?: 'APPRENTICE' | 'JOURNEYMAN' | 'MASTER' | 'GRANDMASTER';
+  shopCondition?: number;
+  clothingWear?: number;
   inventory?: Record<string, number>;
   knownGossip?: string[];
   beliefs?: VillagerBelief[];
@@ -285,7 +309,9 @@ export interface DialogueTurn {
   speakerId: string;
   speakerName: string;
   listenerId: string;
+  groupParticipants?: string[] | null;
   text: string;
+  gameDay?: number;
   gameMinute: number;
   createdAt: string;
   degraded: boolean;
@@ -341,9 +367,10 @@ export interface CommunityLoan {
   lenderId: string;
   borrowerId: string;
   amountGold: number;
+  interestGold?: number;
   issuedDay: number;
   repaidDay?: number | null;
-  status: 'ACTIVE' | 'REPAID';
+  status: 'ACTIVE' | 'REPAID' | 'DEFAULTED';
 }
 
 export interface HarvestFairResult {
@@ -357,6 +384,8 @@ export interface HarvestFairResult {
 
 export interface WorldSnapshot {
   worldId: string;
+  runId?: string;
+  savedSeq?: number;
   day: number;
   gameMinute: number;
   speed: 0 | 1 | 2 | 4;
@@ -378,7 +407,22 @@ export interface WorldSnapshot {
   alliances?: AlliancePact[];
   steward?: StewardTerm | null;
   communityLoans?: CommunityLoan[];
+  tradeCredits?: Array<{
+    creditId: string;
+    sellerId: string;
+    buyerId: string;
+    itemId: string;
+    quantity: number;
+    amountGold: number;
+    issuedDay: number;
+    dueDay: number;
+    repaidDay?: number | null;
+    status: 'ACTIVE' | 'REPAID' | 'DEFAULTED';
+  }>;
   harvestFair?: HarvestFairResult | null;
+  artisanChampionId?: string | null;
+  artisanChampionName?: string | null;
+  artisanChampionDay?: number | null;
 }
 
 export interface ZoneMetadata {

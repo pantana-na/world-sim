@@ -58,7 +58,7 @@ def test_bug_v222_02_artisan_excludes_meals_and_penalizes_repeat_winner() -> Non
     priya = vs["priya-potter"]
     bram = vs["bram-blacksmith"]
     mkt = create_initial_market(vs)
-    mkt.treasury_gold = 25
+    mkt.treasury_gold = 35  # >= 18g floor + 10g Artisan prize (v2.28)
 
     # Give Nora 15 MEAL sales (should be ignored!) and Priya 3 WHOLESALE craft sales + higher craft_xp
     for i in range(15):
@@ -78,24 +78,24 @@ def test_bug_v222_02_artisan_excludes_meals_and_penalizes_repeat_winner() -> Non
     priya.craft_xp = 20
     posts: list[BulletinPost] = []
     res1 = maybe_award_seasonal_craft_champion(
-        villagers=vs, market=mkt, bulletin_board=posts, day=5, game_minute=1080
+        villagers=vs, market=mkt, bulletin_board=posts, day=10, game_minute=1080
     )
     assert res1 is not None and "Priya" in res1
-    assert mkt.treasury_gold == 15  # 25 - 10g prize paid!
+    assert mkt.treasury_gold == 25  # 35 - 10g prize paid (keeps >= 18g floor)!
 
-    # Day 10: Bram has nearly equal score to Priya -> repeat-winner penalty (-40) rotates award to Bram!
+    # Day 20: Bram has nearly equal score to Priya -> repeat-winner penalty rotates award to Bram!
     priya.reputation = 65
     bram.reputation = 65
     bram.craft_xp = 20
     for i in range(3):
         mkt.trade_ledger.append(
             TradeTransaction(
-                txId=f"tx-b-{i}", day=9, gameMinute=700 + i, buyerId=nora.id,
+                txId=f"tx-b-{i}", day=19, gameMinute=700 + i, buyerId=nora.id,
                 sellerId=bram.id, itemId="iron_hinges", quantity=1, unitPrice=22, totalGold=22, kind="WHOLESALE",
             )
         )
     res2 = maybe_award_seasonal_craft_champion(
-        villagers=vs, market=mkt, bulletin_board=posts, day=10, game_minute=1080
+        villagers=vs, market=mkt, bulletin_board=posts, day=20, game_minute=1080
     )
     assert res2 is not None and "Bram" in res2
 
@@ -105,26 +105,30 @@ def test_v223_treasury_8g_reserve_guild_cap_2_and_soft_storm_wholesale() -> None
     seed_villager_economy_and_wants(vs)
     mkt = create_initial_market(vs)
 
-    # M1 <= 1400: external sink leaves an 8g civic reserve in Treasury
-    mkt.treasury_gold = 9
+    # v2.29: Zero artificial external sink — Treasury is never burned by M1 road levy
+    mkt.treasury_gold = 19
     res_low = apply_daily_fiscal_policy_and_sinks(market=mkt, villagers=vs, day=2, player_gold=100)
-    assert res_low["externalSink"] == 1
-    assert mkt.treasury_gold == 8
+    assert res_low["externalSink"] == 0
+    assert mkt.treasury_gold == 19
 
-    # At 8g, sink takes 0g while M1 <= 1400
+    # At 18g, Treasury stays 18g
+    mkt.treasury_gold = 18
     res_floor = apply_daily_fiscal_policy_and_sinks(market=mkt, villagers=vs, day=3, player_gold=100)
     assert res_floor["externalSink"] == 0
-    assert mkt.treasury_gold == 8
+    assert mkt.treasury_gold == 18
 
-    # M1 > 1400: reserve is waived and full sink drains Treasury
-    vs["darius-carpenter"].gold = 120  # no levy
+    # High wealth villager (>= 280g) pays 5g wealth tax into Treasury (0 external sink!)
+    vs["darius-carpenter"].gold = 120  # no levy (< 150g)
+    vs["priya-potter"].gold = 400      # 5g wealth tax (v2.30)
     mkt.treasury_gold = 10
     res_high = apply_daily_fiscal_policy_and_sinks(market=mkt, villagers=vs, day=4, player_gold=600)
-    assert res_high["externalSink"] >= 6
-    assert mkt.treasury_gold < 8
+    assert res_high["externalSink"] == 0
+    assert res_high["levyCollected"] == 5
+    assert mkt.treasury_gold == 15
+    assert vs["priya-potter"].gold == 395
 
-    # Guild completion bonus caps at 2 lowest-gold contributors (8g max, not 12g)
-    mkt.treasury_gold = 20
+    # Guild completion bonus caps at 2 lowest-gold contributors (8g max, preserving 18g floor in v2.28)
+    mkt.treasury_gold = 38
     vs["elena-tailor"].gold = 30
     vs["mei-herbalist"].gold = 40
     vs["owen-librarian"].gold = 50
@@ -147,8 +151,8 @@ def test_v223_treasury_8g_reserve_guild_cap_2_and_soft_storm_wholesale() -> None
         active_events=[], bulletin_board=[], day=4, game_minute=720, item_id="linen_cloaks", market=mkt,
     )
     assert proj.status == "COMPLETED"
-    assert mkt.treasury_gold == 12  # 20 - 2*4g (Owen skipped as 3rd lowest!)
-    assert new_g == 34 and vs["mei-herbalist"].gold == 44 and vs["owen-librarian"].gold == 50
+    assert mkt.treasury_gold == 30  # 38 - 8g proportional pool (Elena 2pts -> 4g, Mei 1pt -> 2g, Owen 1pt -> 2g)
+    assert new_g == 34 and vs["mei-herbalist"].gold == 42 and vs["owen-librarian"].gold == 52
 
     # Soft storm-rush bonus (+15): 4 recent orders (-100) makes even a storm-rush supplier yield to a fresh non-storm vendor
     nora = vs["nora-innkeeper"]
@@ -174,5 +178,6 @@ def test_v223_treasury_8g_reserve_guild_cap_2_and_soft_storm_wholesale() -> None
         villagers=vs, market=mkt, conflicts=[], relationships=rels,
         day=5, game_minute=720, weather_condition=WeatherType.THUNDERSTORM,
     )
-    assert len(notes) == 2
-    assert all("Priya" not in n for n in notes)
+    nora_notes = [n for n in notes if n.startswith("Nora ")]
+    assert len(nora_notes) == 2
+    assert all("Priya" not in n for n in nora_notes)

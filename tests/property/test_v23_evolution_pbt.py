@@ -38,7 +38,7 @@ def test_pbt_v23_npc_trade_coin_conservation_and_stock_bounds(golds: list[int], 
     conflicts = create_initial_conflicts()
     rels = create_initial_relationships()
 
-    total_gold_start = sum(v.gold for v in villagers.values())
+    total_gold_start = sum(v.gold for v in villagers.values()) + market.treasury_gold
     vlist = list(villagers.values())
     for step, d in enumerate(days):
         v1 = vlist[step % len(vlist)]
@@ -48,8 +48,8 @@ def test_pbt_v23_npc_trade_coin_conservation_and_stock_bounds(golds: list[int], 
         )
         consume_villager_daily_items(v1)
         evaluate_villager_wants(v1, conflicts, day=d)
-        # Invariant 1: Exact coin conservation
-        assert sum(v.gold for v in villagers.values()) == total_gold_start
+        # Invariant 1: Exact coin conservation (including 5% sales tax transferred to Treasury in v2.29)
+        assert sum(v.gold for v in villagers.values()) + market.treasury_gold == total_gold_start
         # Invariant 2: Non-negative gold and inventory
         for v in villagers.values():
             assert v.gold >= 0

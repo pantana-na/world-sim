@@ -3,12 +3,14 @@ Conflict<->Relationship Coupling, OPEN_CONFLICT Crises, Trade Boycotts/Discounts
 
 from __future__ import annotations
 
+import re
 import secrets
 import uuid
 from typing import Any, Literal
 
 from world_sim.living_world import (
     ITEM_BY_ID,
+    ITEM_CATALOG,
     adjust_directed_relationship,
     adjust_relationship,
     apply_valence_boost,
@@ -26,6 +28,7 @@ from world_sim.models import (
     AlliancePact,
     BulletinPost,
     CooperativeProject,
+    HarvestFairResult,
     MarketState,
     RelationshipEdge,
     ScheduleMutation,
@@ -44,6 +47,222 @@ HOSTILE_AFFINITY_THRESHOLD = -35
 RIVAL_AFFINITY_THRESHOLD = -10
 CLOSE_FRIEND_DISCOUNT_THRESHOLD = 70
 OPEN_CONFLICT_TENSION_THRESHOLD = 90
+POLICY_DURATION_DAYS = 10
+MAX_STACKED_POLICY_DELTA = 0.20
+
+BindingPolicyCode = Literal[
+    "PRICE_CAP",
+    "PRICE_FLOOR",
+    "STALL_TOLL_SHARE",
+    "SHARED_RESOURCE_QUOTA",
+    "PEACE_ACCORD_TRUCE",
+    "RUMOR_ACCOUNTABILITY",
+    "COMPROMISE_MODERATE",
+]
+
+_ITEM_SHORT_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "rosemary_sourdough": ("sourdough", "loaf", "bread", "bakery"),
+    "hearth_stew": ("stew", "hearth", "supper"),
+    "river_trout": ("trout", "fish"),
+    "wild_berries": ("berries", "berry"),
+    "chamomile_tea": ("chamomile", "tea", "herb", "botanical"),
+    "iron_hinges": ("hinges", "hinge", "ironwork", "iron", "forge"),
+    "oak_planks": ("planks", "plank", "timber", "oak", "lumber"),
+    "linen_cloaks": ("cloaks", "cloak", "linen", "textile", "loom"),
+    "glazed_lanterns": ("lanterns", "lantern", "kiln", "pottery", "ceramic"),
+    "starlight_almanac": ("almanac", "book", "archive", "starlight"),
+}
+
+
+_PLACE_NAMES_TO_STRIP: tuple[str, ...] = (
+    "starlight library",
+    "starlight square",
+    "lantern inn",
+    "lantern canopy",
+    "lantern hearth",
+    "ember forge",
+    "loom house",
+    "whispering park",
+    "willow creek",
+    "town square",
+    "harvest granary",
+    "kiln-cart",
+)
+
+_PRICE_RELIEF_KEYWORDS: tuple[str, ...] = (
+    "cap",
+    "discount",
+    "toll-free",
+    "relief",
+    "lower",
+    "fair",
+    "shopkeeper",
+    "consumer",
+    "parity",
+    "grace",
+    "barter",
+    "affordable",
+)
+_PRICE_FLOOR_KEYWORDS: tuple[str, ...] = (
+    "floor",
+    "premium",
+    "markup",
+    "margin",
+    "raise",
+    "protect",
+    "fee",
+    "market-rate",
+    "open market",
+    "enforce",
+    "prompt",
+    "toll",
+)
+
+
+def extract_mentioned_item_ids(text: str) -> list[str]:
+    """Return canonical item IDs referenced in a conflict title/description/label (order-preserving).
+
+    v2.27 BUG-V226-05: Strips Willowbrook landmark/place names (e.g. 'Starlight Library', 'Lantern Inn')
+    and matches short keywords on word boundaries so place names never trigger false item tags.
+    """
+    low_orig = text.lower()
+    stripped = low_orig
+    for place in _PLACE_NAMES_TO_STRIP:
+        stripped = stripped.replace(place, " ")
+    matched: list[str] = []
+    for spec in ITEM_CATALOG:
+        iid = spec.item_id
+        if spec.name.lower() in low_orig or iid.replace("_", " ") in low_orig:
+            matched.append(iid)
+            continue
+        if any(re.search(rf"\b{re.escape(kw)}\b", stripped) for kw in _ITEM_SHORT_KEYWORDS.get(iid, ())):
+            matched.append(iid)
+    return matched
+
+
+def _label_relief_score(label: str) -> int:
+    low = label.lower()
+    score = 0
+    if "toll-free" in low:
+        score += 3
+    elif "toll" in low:
+        score -= 3
+    for kw in _PRICE_RELIEF_KEYWORDS:
+        if kw != "toll-free" and kw in low:
+            score += 2
+    for kw in _PRICE_FLOOR_KEYWORDS:
+        if kw != "toll" and kw in low:
+            score -= 2
+    return score
+
+
+def infer_price_relief_side(conflict: VillageConflict) -> Literal["side_a", "side_b"]:
+    """v2.27 BUG-V226-01: Infer which side favors lower prices / consumer relief from side labels."""
+    sa = _label_relief_score(conflict.side_a_label)
+    sb = _label_relief_score(conflict.side_b_label)
+    if sa > sb:
+        return "side_a"
+    if sb > sa:
+        return "side_b"
+    return "side_b"
+
+
+def classify_conflict_binding_policy(
+    conflict: VillageConflict,
+    winner: Literal["side_a", "side_b", "compromise"],
+    day: int,
+) -> tuple[BindingPolicyCode, list[str], int]:
+    """v2.26: Deterministically map a settled Town Council vote to a typed, expiring binding policy."""
+    winning_label = (
+        conflict.side_a_label
+        if winner == "side_a"
+        else (conflict.side_b_label if winner == "side_b" else "compromise")
+    )
+    affected = extract_mentioned_item_ids(f"{conflict.title} {conflict.description} {winning_label}")
+    expires_day = day + POLICY_DURATION_DAYS
+    if winner == "compromise":
+        return "COMPROMISE_MODERATE", affected, expires_day
+
+    low = winning_label.lower()
+    if conflict.category == "RUMOR":
+        return "RUMOR_ACCOUNTABILITY", affected, expires_day
+    if conflict.category == "ZONING":
+        return "PEACE_ACCORD_TRUCE", affected, expires_day
+    if conflict.category == "RESOURCE":
+        return "SHARED_RESOURCE_QUOTA", affected, expires_day
+
+    # PRICING category — never impose a village-wide PRICE_CAP/PRICE_FLOOR on private debt/loan rows with no items
+    title_low = conflict.title.lower()
+    if "loan" in title_low or "debt" in title_low or "grace" in low or not affected:
+        return ("STALL_TOLL_SHARE" if ("toll" in low and "toll-free" not in low) else "COMPROMISE_MODERATE"), affected, expires_day
+    if "toll" in low and "toll-free" not in low:
+        return "STALL_TOLL_SHARE", affected, expires_day
+    if any(k in low for k in ("cap", "discount", "toll-free", "relief", "lower", "fair", "shopkeeper", "consumer", "inn")):
+        return "PRICE_CAP", affected, expires_day
+    if any(k in low for k in ("floor", "premium", "markup", "artisan", "guild", "margin", "raise", "protect", "fee")):
+        return "PRICE_FLOOR", affected, expires_day
+    return ("PRICE_CAP" if winner == "side_b" else "PRICE_FLOOR"), affected, expires_day
+
+
+def resolve_policy_fields(
+    conflict: VillageConflict,
+) -> tuple[BindingPolicyCode | None, list[str], int | None]:
+    """Return `(policy_code, affected_items, expires_day)`, backfilling legacy resolved conflicts cleanly."""
+    if conflict.status not in ("RESOLVED", "COMPROMISED") or not conflict.policy_effect:
+        return None, [], None
+    if conflict.policy_code is not None:
+        return conflict.policy_code, list(conflict.policy_affected_items), conflict.policy_expires_day
+    base_day = conflict.resolved_day or conflict.created_day
+    expires = conflict.policy_expires_day if conflict.policy_expires_day is not None else (base_day + POLICY_DURATION_DAYS)
+    eff_low = conflict.policy_effect.lower()
+    affected = extract_mentioned_item_ids(f"{conflict.title} {conflict.description} {conflict.policy_effect}")
+    if "cap" in eff_low or "discount" in eff_low or "toll-free" in eff_low:
+        return "PRICE_CAP", affected, expires
+    if "floor" in eff_low or "premium" in eff_low:
+        return "PRICE_FLOOR", affected, expires
+    if conflict.winning_side in ("side_a", "side_b", "compromise"):
+        code, items, _ = classify_conflict_binding_policy(conflict, conflict.winning_side, base_day)
+        return code, items or affected, expires
+    return "COMPROMISE_MODERATE", affected, expires
+
+
+def is_policy_active(conflict: VillageConflict, day: int | None) -> bool:
+    """Return True if a conflict carries a currently active (unexpired) binding policy."""
+    code, _items, expires = resolve_policy_fields(conflict)
+    if code is None:
+        return False
+    if day is not None and expires is not None and day > expires:
+        return False
+    return True
+
+
+def has_active_policy(
+    conflicts: list[VillageConflict],
+    policy_code: BindingPolicyCode,
+    day: int | None,
+) -> bool:
+    """Return True if any conflict has an active binding policy matching `policy_code`."""
+    for c in conflicts:
+        code, _items, expires = resolve_policy_fields(c)
+        if code == policy_code and (day is None or expires is None or day <= expires):
+            return True
+    return False
+
+
+def active_champion_ids(
+    harvest_fair: HarvestFairResult | None,
+    artisan_champion_id: str | None,
+    artisan_champion_day: int | None,
+    day: int,
+) -> set[str]:
+    """v2.26 (1A): Return villager IDs holding an active seasonal champion ribbon (10-day window)."""
+    champs: set[str] = set()
+    if harvest_fair is not None and 0 <= (day - harvest_fair.day) < 10:
+        champs.add(harvest_fair.culinary_champion_id)
+        champs.add(harvest_fair.artisan_champion_id)
+    if artisan_champion_id and artisan_champion_day is not None and 0 <= (day - artisan_champion_day) < 10:
+        champs.add(artisan_champion_id)
+    return champs
 
 NEGATIVE_MOODS: frozenset[str] = frozenset(
     {"hungry", "exhausted", "stressed", "frustrated", "anxious", "bitter", "angry", "defiant", "tense", "guarded", "lonely", "resentful"}
@@ -547,16 +766,16 @@ def compute_holistic_emotion(
     elif weather_condition in ("RAIN", "THUNDERSTORM"):
         target -= 12
 
-    # 1b. v2.14 Relative wealth-standing & inequality pressure (Req 8)
+    # 1b. v2.14/v2.31 Relative wealth-standing & inequality pressure (rebalanced to avoid chronic anger spiral)
     med_g = float(villager_median_gold) if villager_median_gold and villager_median_gold > 0 else 85.0
     if villager.gold <= 20 or villager.gold < med_g * 0.30:
-        target -= 18
+        target -= 12
         drivers.append(f"Severe financial strain ({villager.gold}g)")
     elif villager.gold < 35 or villager.gold < med_g * 0.50:
-        target -= 10
+        target -= 7
         drivers.append(f"Tight on coins ({villager.gold}g)")
     elif villager.gold >= 150 or villager.gold >= med_g * 1.75:
-        target += 8
+        target += 10
         drivers.append(f"Financially secure ({villager.gold}g)")
 
     if nearby_villager_golds and villager.gold < 50:
@@ -566,10 +785,21 @@ def compute_holistic_emotion(
                 drivers.append(f"Wealth gap envy near {friendly_entity_name(other_id)}")
                 break
 
+    # 1c. v2.29/v2.31 Physical workshop condition, clothing wear & mastery pride
+    if villager.shop_condition < 50:
+        target -= 10
+        drivers.append(f"Shop needs repair ({villager.shop_condition}%)")
+    elif villager.shop_condition >= 75 and villager.craft_mastery_tier in ("MASTER", "GRANDMASTER"):
+        target += 6
+        drivers.append(f"{villager.craft_mastery_tier.title()} craft pride")
+    if villager.clothing_wear < 40:
+        target -= 6
+        drivers.append(f"Worn cloak/gear ({villager.clothing_wear}%)")
+
     # 2. Objective progress & frustration
     frustrated_wants = [w for w in villager.wants if w.status == "FRUSTRATED"]
     if frustrated_wants:
-        target -= 18 * min(2, len(frustrated_wants))
+        target -= min(20, 12 * len(frustrated_wants))
         drivers.append(f"Frustrated: {frustrated_wants[0].title[:38]}")
     elif villager.wants:
         avg_sat = sum(w.satisfaction for w in villager.wants) / len(villager.wants)
@@ -587,30 +817,31 @@ def compute_holistic_emotion(
                 worst_conflict = c
     if worst_conflict is not None:
         if worst_conflict.tension >= OPEN_CONFLICT_TENSION_THRESHOLD:
-            target -= 34
+            target -= 22
             drivers.append(f"OPEN CONFLICT: {worst_conflict.title[:30]}")
         elif worst_conflict.tension >= 75:
-            target -= 20
+            target -= 12
             drivers.append(f"Escalating feud: {worst_conflict.title[:30]}")
         elif worst_conflict.tension >= 55:
-            target -= 8
+            target -= 5
 
-    # 4. Nearby Rival / Hostile or Friend / Close Friend presence
+    # 4. Nearby Rival / Hostile or Friend / Close Friend presence (v2.31: cap total negative social drag at -24)
     nearby = nearby_villager_ids or []
     near_hostile = False
     near_rival = False
     near_close_friend = False
+    social_neg_drag = 0
     for other_id in nearby:
         if other_id == villager.id:
             continue
         aff = lookup_directed_affinity(relationships, villager.id, other_id)
         if aff <= HOSTILE_AFFINITY_THRESHOLD:
             near_hostile = True
-            target -= 26
+            social_neg_drag += 22
             drivers.append(f"Hostile enemy nearby ({friendly_entity_name(other_id)})")
         elif aff <= RIVAL_AFFINITY_THRESHOLD:
             near_rival = True
-            target -= 14
+            social_neg_drag += 12
             drivers.append(f"Rival nearby ({friendly_entity_name(other_id)})")
         elif aff >= CLOSE_FRIEND_DISCOUNT_THRESHOLD:
             near_close_friend = True
@@ -618,6 +849,7 @@ def compute_holistic_emotion(
             drivers.append(f"With close friend {friendly_entity_name(other_id)}")
         elif aff >= 35:
             target += 8
+    target -= min(24, social_neg_drag)
 
     target = max(-90, min(90, target))
     # Mean-reverting smooth blend + instantaneous event impulse (eliminates -100 runaway!)
@@ -628,7 +860,7 @@ def compute_holistic_emotion(
         # v2.14 BUG-V213-03: Never show mood='exhausted' with positive emotionValence!
         blended = min(blended, -12)
     elif near_hostile and worst_conflict and worst_conflict.tension >= OPEN_CONFLICT_TENSION_THRESHOLD:
-        blended = min(blended, -35)
+        blended = min(blended, -28)
     valence = max(-100, min(100, blended))
 
     # Map valence + dominant driver into grounded, balanced emotional spectrum
@@ -803,6 +1035,21 @@ def compute_emotion_objective_behavior_detour(
 # 4. Trade Consequences (Boycotts, Hostile Embargoes, Rival Surcharges, Ally Discounts)
 # =============================================================================
 
+def is_item_export_restricted_by_quota(
+    conflicts: list[VillageConflict] | None,
+    item_id: str,
+    day: int | None = None,
+) -> bool:
+    """Return True if an active SHARED_RESOURCE_QUOTA binding council policy covers `item_id` (v2.29)."""
+    for c in conflicts or ():
+        if not is_policy_active(c, day):
+            continue
+        p_code, affected_items, _expires = resolve_policy_fields(c)
+        if p_code == "SHARED_RESOURCE_QUOTA" and (not affected_items or item_id in affected_items):
+            return True
+    return False
+
+
 def evaluate_trade_relationship_policy(
     *,
     buyer_id: str,
@@ -813,18 +1060,26 @@ def evaluate_trade_relationship_policy(
     relationships: list[RelationshipEdge],
     is_player_trade: bool = False,
     alliances: list[AlliancePact] | None = None,
+    player_reputation: int = 50,
+    day: int | None = None,
+    base_item_price: int | None = None,
 ) -> tuple[bool, int, str | None]:
     """Return (allowed, adjusted_unit_price, policy_reason) linking conflicts & directed relationships to market trades."""
-    # v2.15/v2.16: Check seller -> buyer directed affinity & trust (unilateral embargoes + Grudging Respect!).
-    aff = lookup_directed_affinity(relationships, seller_id, buyer_id)
-    seller_trust = lookup_directed_trust(relationships, seller_id, buyer_id)
+    # v2.15/v2.16/v2.26 (6A): Check the NPC's directed view of the counterparty (when Rowan sells to an NPC,
+    # inspect buyer -> player rather than player -> buyer!).
+    if is_player_trade and seller_id == "player":
+        evaluator_id, counterparty_id = buyer_id, seller_id
+    else:
+        evaluator_id, counterparty_id = seller_id, buyer_id
+    aff = lookup_directed_affinity(relationships, evaluator_id, counterparty_id)
+    seller_trust = lookup_directed_trust(relationships, evaluator_id, counterparty_id)
 
     # 1. Hostile breakdown (<= -35): Full shop lockout/embargo for BOTH NPCs and Player!
     if aff <= HOSTILE_AFFINITY_THRESHOLD:
         return (
             False,
             base_unit_price,
-            f"Embargoed! {friendly_entity_name(seller_id)} refuses all trade with hostile {friendly_entity_name(buyer_id)} (affinity {aff}).",
+            f"Embargoed! {friendly_entity_name(evaluator_id)} refuses all trade with hostile {friendly_entity_name(counterparty_id)} (affinity {aff}).",
         )
 
     # 2. Faction-wide OPEN_CONFLICT embargo between opposing sides
@@ -835,6 +1090,22 @@ def evaluate_trade_relationship_policy(
     in_same_coalition = any(
         buyer_id in a.member_ids and seller_id in a.member_ids for a in (alliances or [])
     )
+
+    # 1b. v2.29 Coalition bloc embargo: if every member of seller's alliance views counterparty as rival/hostile
+    #     and at least one member is outright HOSTILE (<= -35), the whole bloc refuses trade.
+    if not in_same_coalition:
+        for pact in alliances or ():
+            if evaluator_id in pact.member_ids and counterparty_id not in pact.member_ids and len(pact.member_ids) >= 2:
+                member_affs = [lookup_directed_affinity(relationships, mid, counterparty_id) for mid in pact.member_ids]
+                if all(a <= RIVAL_AFFINITY_THRESHOLD for a in member_affs) and any(
+                    a <= HOSTILE_AFFINITY_THRESHOLD for a in member_affs
+                ):
+                    return (
+                        False,
+                        base_unit_price,
+                        f"Coalition Embargo ({pact.name}): bloc refuses trade with hostile {friendly_entity_name(counterparty_id)}.",
+                    )
+
     for c in conflicts:
         if c.status == "ESCALATING" and c.tension >= OPEN_CONFLICT_TENSION_THRESHOLD:
             opposing = (buyer_id in c.side_a_ids and seller_id in c.side_b_ids) or (
@@ -848,24 +1119,59 @@ def evaluate_trade_relationship_policy(
                 return (
                     False,
                     base_unit_price,
-                    f"OPEN CONFLICT embargo ({c.title}): {friendly_entity_name(seller_id)} refuses to trade with opposing faction member {friendly_entity_name(buyer_id)}.",
+                    f"OPEN CONFLICT embargo ({c.title}): {friendly_entity_name(evaluator_id)} refuses to trade with opposing faction member {friendly_entity_name(counterparty_id)}.",
                 )
 
-    # 3. NPC-to-NPC Rival Boycott (-10..-34) — bypassed under "Grudging Respect" (trust >= 55) or active coalition!
-    if not is_player_trade and aff <= RIVAL_AFFINITY_THRESHOLD and seller_trust < 55 and not in_same_coalition:
-        return (
-            False,
-            base_unit_price,
-            f"Trade Boycott: {friendly_entity_name(seller_id)} refused to sell to Rival {friendly_entity_name(buyer_id)} (affinity {aff}, trust {seller_trust}).",
-        )
+    # 2b. v2.29 Coalition solidarity tariff (+25%): if an ally of seller is in OPEN_CONFLICT with counterparty
+    coalition_tariff = False
+    coalition_tariff_reason: str | None = None
+    if not in_same_coalition and not open_conflict_surcharge:
+        for pact in alliances or ():
+            if evaluator_id not in pact.member_ids or counterparty_id in pact.member_ids:
+                continue
+            ally_ids = [mid for mid in pact.member_ids if mid != evaluator_id]
+            for c in conflicts:
+                if c.status == "ESCALATING" and c.tension >= OPEN_CONFLICT_TENSION_THRESHOLD:
+                    for aid in ally_ids:
+                        if (counterparty_id in c.side_a_ids and aid in c.side_b_ids) or (
+                            counterparty_id in c.side_b_ids and aid in c.side_a_ids
+                        ):
+                            coalition_tariff = True
+                            coalition_tariff_reason = f"+25% coalition solidarity tariff ({pact.name} vs {c.title})"
+                            break
+                if coalition_tariff:
+                    break
+            if coalition_tariff:
+                break
 
-    # 4. Price adjustments: +30% Player Rival Grudge Surcharge / -15% Close-Friend Ally Discount + Policy Modifiers
+    # 3. NPC-to-NPC Rival Boycott (-10..-34) — v2.26 REAL-V225-01:
+    #    - trust < 25: full lockout (unless allied)
+    #    - 25 <= trust < 55: +20% rival caution surcharge (prevents 20-day total trade paralysis)
+    #    - trust >= 55 (Grudging Respect) or coalition: normal trade
+    rival_caution_surcharge = False
+    if not is_player_trade and aff <= RIVAL_AFFINITY_THRESHOLD and not in_same_coalition:
+        if seller_trust < 25:
+            return (
+                False,
+                base_unit_price,
+                f"Trade Boycott: {friendly_entity_name(seller_id)} refused to sell to Rival {friendly_entity_name(buyer_id)} (affinity {aff}, trust {seller_trust}).",
+            )
+        if seller_trust < 55:
+            rival_caution_surcharge = True
+
+    # 4. Price adjustments: tension/rival surcharges, close-friend discount, Rowan credibility & typed policies
     multiplier = 1.0
     reason: str | None = None
     if open_conflict_surcharge:
         multiplier += 0.15
         bond_lbl = "coalition pact" if in_same_coalition else f"Grudging Respect (trust {seller_trust})"
         reason = f"+15% conflict-tension surcharge ({open_conflict_title}; honored via {bond_lbl})"
+    elif coalition_tariff:
+        multiplier += 0.25
+        reason = coalition_tariff_reason
+    elif rival_caution_surcharge:
+        multiplier += 0.20
+        reason = f"+20% rival caution surcharge (affinity {aff}, trust {seller_trust})"
     if is_player_trade:
         if aff <= RIVAL_AFFINITY_THRESHOLD:
             multiplier += 0.30
@@ -873,21 +1179,61 @@ def evaluate_trade_relationship_policy(
         elif aff >= CLOSE_FRIEND_DISCOUNT_THRESHOLD:
             multiplier -= 0.15
             reason = f"-15% Close-Friend ally discount (affinity {aff})"
+        elif player_reputation < 45 and aff < 20:
+            # v2.26 (4A): Low-credibility stranger caution surcharge
+            multiplier += 0.15
+            reason = f"+15% low-credibility caution surcharge (reputation {player_reputation}/100)"
 
-    # Apply resolved conflict policy price effects
+    # v2.26/v2.30 (B1): Apply active, unexpired typed binding conflict policies strictly to affected items
+    # (never let an item-less private loan/debt dispute clamp every item in the village).
+    policy_delta = 0.0
     for c in conflicts:
-        if c.status in ("RESOLVED", "COMPROMISED") and c.winning_side and c.policy_effect:
-            eff_low = c.policy_effect.lower()
-            if "cap" in eff_low or "discount" in eff_low or "toll-free" in eff_low:
-                if (c.category == "PRICING") or (item_id in eff_low.replace(" ", "_")):
-                    multiplier -= 0.10
-                    reason = reason or f"Council policy: {c.policy_effect[:70]}"
-            elif "floor" in eff_low or "premium" in eff_low:
-                if c.category == "PRICING":
-                    multiplier += 0.10
-                    reason = reason or f"Council policy: {c.policy_effect[:70]}"
+        if not is_policy_active(c, day):
+            continue
+        p_code, affected_items, _expires = resolve_policy_fields(c)
+        if p_code is None:
+            continue
+        is_debt_row = "loan" in c.title.lower() or "debt" in c.title.lower()
+        named_items = affected_items or extract_mentioned_item_ids(f"{c.title} {c.description}")
+        applies_to_item = (item_id in named_items) or (
+            not named_items and not is_debt_row and p_code in ("SHARED_RESOURCE_QUOTA", "COMPROMISE_MODERATE") and c.category == "RESOURCE"
+        )
+        if p_code == "PRICE_CAP" and applies_to_item:
+            policy_delta -= 0.10
+            reason = reason or f"Council policy ({p_code}): {(c.policy_effect or '')[:60]}"
+        elif p_code == "PRICE_FLOOR" and applies_to_item:
+            policy_delta += 0.10
+            reason = reason or f"Council policy ({p_code}): {(c.policy_effect or '')[:60]}"
+        elif p_code == "SHARED_RESOURCE_QUOTA" and applies_to_item:
+            policy_delta -= 0.05
+            reason = reason or f"Council policy ({p_code}): {(c.policy_effect or '')[:60]}"
+        elif p_code == "COMPROMISE_MODERATE" and applies_to_item:
+            policy_delta -= 0.05
+            reason = reason or f"Council policy ({p_code}): {(c.policy_effect or '')[:60]}"
+    multiplier += max(-MAX_STACKED_POLICY_DELTA, min(MAX_STACKED_POLICY_DELTA, policy_delta))
 
     adjusted_price = max(2, int(round(base_unit_price * multiplier)))
+    # v2.29/v2.30: Hard PRICE_CAP (1.20x base) and PRICE_FLOOR (0.95x base) clamps on local trades (item-scoped).
+    if base_item_price is not None and base_item_price > 0:
+        has_cap = False
+        has_floor = False
+        for c in conflicts:
+            if not is_policy_active(c, day):
+                continue
+            p_code, affected_items, _expires = resolve_policy_fields(c)
+            if p_code not in ("PRICE_CAP", "PRICE_FLOOR"):
+                continue
+            named_items = affected_items or extract_mentioned_item_ids(f"{c.title} {c.description}")
+            if item_id not in named_items:
+                continue
+            if p_code == "PRICE_CAP":
+                has_cap = True
+            elif p_code == "PRICE_FLOOR":
+                has_floor = True
+        if has_cap:
+            adjusted_price = min(adjusted_price, max(2, int(round(base_item_price * 1.20))))
+        if has_floor and not has_cap:
+            adjusted_price = max(adjusted_price, max(2, int(round(base_item_price * 0.95))))
     return True, adjusted_price, reason
 
 
@@ -901,10 +1247,17 @@ def sync_conflict_crisis_and_consequences(
     bulletin_board: list[BulletinPost],
     day: int,
     game_minute: int,
+    alliances: list[AlliancePact] | None = None,
 ) -> list[WorldEvent]:
     """Update crisis_level (OPEN_CONFLICT >= 90), active consequences, crisis showdowns & hostile warning bulletins."""
     spawned_events: list[WorldEvent] = []
     market_mods: list[str] = []
+    active_alliances = alliances or []
+
+    def _is_protected_bond(a_id: str, b_id: str, edge_obj: RelationshipEdge | None) -> bool:
+        if edge_obj is not None and edge_obj.trust >= 80:
+            return True
+        return any(a_id in pact.member_ids and b_id in pact.member_ids for pact in active_alliances)
 
     for c in conflicts:
         was_open = c.is_open_conflict
@@ -934,10 +1287,13 @@ def sync_conflict_crisis_and_consequences(
         conseqs: list[str] = []
         if c.is_open_conflict:
             conseqs.append("🚨 OPEN CONFLICT: Faction-wide trade embargo active between Side A and Side B")
-            conseqs.append("📈 +25% Crisis Supply Shock on disputed village goods")
-            market_mods.append(f"🚨 Crisis Shock (+25%): {c.title[:40]}")
-            # v2.14 BUG-V213-02: Gently pull opposing pairs down into RIVAL (-28 floor) rather than slamming
-            # straight past RIVAL to -45 HOSTILE; actual chats, friction, embargoes & debt push across -35!
+            # v2.26/v2.30 (6A/B4): Crisis Supply Shock is strictly scoped to disputed goods.
+            if c.category in ("PRICING", "RESOURCE"):
+                scope_lbl = "disputed goods"
+                conseqs.append(f"📈 +25% Crisis Supply Shock on {scope_lbl}")
+                market_mods.append(f"🚨 Crisis Shock (+25% {scope_lbl}): {c.title[:34]}")
+            # v2.28/v2.31: Gradual erosion toward -4 (max -8/check, halved to -4 for allies or trust >= 80),
+            # then -1/check down to -22 floor so opposing factions fray without locking 79% of the cast as rivals.
             for a in c.side_a_ids:
                 for b in c.side_b_ids:
                     if a == b:
@@ -945,16 +1301,18 @@ def sync_conflict_crisis_and_consequences(
                     edge = _find_edge(relationships, a, b)
                     if edge is None or edge.affinity > -4:
                         cur_a = edge.affinity if edge else 15
+                        max_step = 4 if _is_protected_bond(a, b, edge) else 8
+                        drop = min(max_step, cur_a - (-4))
                         adjust_relationship(
                             relationships,
                             a,
                             b,
-                            delta_affinity=(-4 - cur_a),
-                            delta_trust=-6,
+                            delta_affinity=-drop,
+                            delta_trust=-4,
                             gossip=f"Fractured bond during OPEN CONFLICT: {c.title[:60]}",
                         )
-                    elif edge.affinity > -28:
-                        adjust_relationship(relationships, a, b, delta_affinity=-2, delta_trust=-1)
+                    elif edge.affinity > -22:
+                        adjust_relationship(relationships, a, b, delta_affinity=-1, delta_trust=-1)
             # Auto-spawn Public Showdown event once upon crossing into OPEN_CONFLICT!
             showdown_id = f"evt-crisis-{c.conflict_id}-d{day}"
             if not was_open and not any(e.event_id == showdown_id for e in active_events):
@@ -978,24 +1336,34 @@ def sync_conflict_crisis_and_consequences(
                 spawned_events.append(evt)
         elif c.crisis_level == "ESCALATING":
             conseqs.append("⚠️ Escalating tensions: opposing-faction bonds erode below Friend")
-            # v2.5: Opposing pairs in ESCALATING conflicts cannot stay cozy Friends (>= 35)!
+            # v2.28 BUG-V227-02: Gradual erosion toward 24 (max -10/check, halved to -5 for allies or trust >= 80)
+            # instead of slamming 100 -> 24 (-76) in a single tick.
             for a in c.side_a_ids:
                 for b in c.side_b_ids:
                     if a == b:
                         continue
                     edge = _find_edge(relationships, a, b)
                     if edge is not None and edge.affinity >= 30:
+                        max_step = 3 if _is_protected_bond(a, b, edge) else 6
+                        drop = min(max_step, edge.affinity - 24)
                         adjust_relationship(
                             relationships,
                             a,
                             b,
-                            delta_affinity=24 - edge.affinity,
+                            delta_affinity=-drop,
                             delta_trust=-4,
                             gossip=f"Strained friendship over {c.title[:60]}",
                         )
-        if c.policy_effect and c.status in ("RESOLVED", "COMPROMISED"):
-            conseqs.append(f"🏛️ Binding Policy: {c.policy_effect}")
-            market_mods.append(f"🏛️ Policy: {c.policy_effect[:52]}")
+        if c.policy_effect and c.status in ("RESOLVED", "COMPROMISED") and is_policy_active(c, day):
+            p_code, _p_items, p_exp = resolve_policy_fields(c)
+            if c.policy_code is None and p_code is not None:
+                c.policy_code = p_code
+                c.policy_affected_items = _p_items
+                c.policy_expires_day = p_exp
+            exp_tag = f" (until D{p_exp})" if p_exp is not None else ""
+            code_tag = f"[{p_code}] " if p_code else ""
+            conseqs.append(f"🏛️ Binding Policy {code_tag}: {c.policy_effect}{exp_tag}")
+            market_mods.append(f"🏛️ {code_tag}{c.policy_effect[:36]}{exp_tag}")
         if c.player_side:
             conseqs.append(f"🧭 Rowan stance: {c.player_side.replace('_', ' ').title()}")
         c.active_consequences = conseqs[:8]
@@ -1080,6 +1448,40 @@ def sync_conflict_crisis_and_consequences(
     return spawned_events
 
 
+def thaw_peaceful_rivalries(
+    relationships: list[RelationshipEdge],
+    conflicts: list[VillageConflict],
+) -> int:
+    """v2.31: Gently thaw RIVAL (-34..-10) pairs (+2 affinity/day) when they share NO active opposing conflict."""
+    opposing_pairs: set[frozenset[str]] = set()
+    for c in conflicts:
+        if c.status not in ("ACTIVE", "ESCALATING"):
+            continue
+        for a in c.side_a_ids:
+            for b in c.side_b_ids:
+                if a != b:
+                    opposing_pairs.add(frozenset((a, b)))
+    thawed = 0
+    for edge in relationships:
+        if edge.source_id == "player" or edge.target_id == "player":
+            continue
+        if frozenset((edge.source_id, edge.target_id)) in opposing_pairs:
+            continue
+        if HOSTILE_AFFINITY_THRESHOLD < edge.affinity <= RIVAL_AFFINITY_THRESHOLD:
+            step = min(2, (RIVAL_AFFINITY_THRESHOLD + 2) - edge.affinity)
+            if step > 0:
+                adjust_relationship(
+                    relationships,
+                    edge.source_id,
+                    edge.target_id,
+                    delta_affinity=step,
+                    delta_trust=0,
+                    count_interaction=False,
+                )
+                thawed += 1
+    return thawed
+
+
 # =============================================================================
 # 5. Realistic Back A/B Lobbying + Democratic Town Meeting Majority Vote
 # =============================================================================
@@ -1095,9 +1497,14 @@ def execute_conflict_lobbying_or_town_vote(
     day: int,
     game_minute: int,
     alliances: list[AlliancePact] | None = None,
+    convened_by_player: bool = True,
+    player_reputation: int = 50,
 ) -> dict[str, Any]:
     """Execute realistic political lobbying (`side_a`/`side_b`) or a Democratic Town Meeting Vote (`compromise`)."""
     from world_sim.market_and_conflicts import apply_conflict_tension_delta
+
+    prev_status_before_vote = conflict.status
+    prev_winner_before_vote = conflict.winning_side
 
     if stance in ("side_a", "side_b"):
         prev_side = conflict.player_side
@@ -1237,7 +1644,8 @@ def execute_conflict_lobbying_or_town_vote(
             elif avg_b - avg_a >= 15 and conflict.tension >= 60:
                 choice, reason = "side_b", f"aligned with friends on {conflict.side_b_label}"
             elif conflict.category == "PRICING" and v.gold < 45 and conflict.tension >= 60:
-                choice, reason = "side_b", f"strained purse ({v.gold}g) favors price relief"
+                choice = infer_price_relief_side(conflict)
+                reason = f"strained purse ({v.gold}g) favors price relief"
             else:
                 choice, reason = "compromise", "wants village harmony and balanced trade"
         tallies[choice] += 1
@@ -1277,13 +1685,24 @@ def execute_conflict_lobbying_or_town_vote(
     else:
         winner = "compromise"
         conflict.winning_side = "compromise"
-        # v2.7 BUG-V26-02: Cool formal Town Council compromises cleanly to <= 28 (so 5-5 ties at 100 don't bounce back!)
-        conflict.tension = min(28, max(0, conflict.tension - 20))
+        # v2.7 BUG-V26-02 / v2.25 BUG-V224-02: Cool formal Town Council compromises cleanly to <= 28,
+        # and close repeat-compromise EMERGENT disputes as RESOLVED so they cannot flip-flop for weeks.
+        repeat_emergent_compromise = conflict.scope == "EMERGENT" and (
+            prev_status_before_vote == "COMPROMISED" or prev_winner_before_vote == "compromise"
+        )
+        conflict.tension = 12 if repeat_emergent_compromise else min(28, max(0, conflict.tension - 20))
+        if convened_by_player and player_reputation >= 75:
+            # v2.26 (4A): Trusted Pillar Rowan earns +1 extra peace tension drop on compromise
+            conflict.tension = max(0, conflict.tension - 1)
         conflict.resolution_note = f"Town Council Compromise: {note}"[:200]
-        conflict.status = "COMPROMISED"
+        conflict.status = "RESOLVED" if repeat_emergent_compromise else "COMPROMISED"
         conflict.resolved_day = day
         conflict.policy_effect = f"Balanced compromise adopted ({tallies['compromise']} compromise, {tallies['side_a']}A/{tallies['side_b']}B)"
 
+    p_code, p_items, p_exp = classify_conflict_binding_policy(conflict, winner, day)
+    conflict.policy_code = p_code
+    conflict.policy_affected_items = p_items
+    conflict.policy_expires_day = p_exp
     conflict.is_open_conflict = False
     conflict.crisis_level = "NORMAL"
 
@@ -1319,10 +1738,10 @@ def execute_conflict_lobbying_or_town_vote(
                     )
                 else:
                     cur_aff = _affinity_between(relationships, a, b)
-                    # Cap deep runaway hostility (-45 floor after formal resolution) so resolved conflicts thaw gradually
-                    delta_a = 8 if cur_aff <= -55 else -8
+                    # v2.26/v2.31: Softened opposing post-vote swing (-2, thaw +6 when already <= -20)
+                    delta_a = 6 if cur_aff <= -20 else -2
                     adjust_relationship(
-                        relationships, a, b, delta_affinity=delta_a, delta_trust=-4 if delta_a < 0 else 4, gossip=f"Council vote settled {conflict.title}"
+                        relationships, a, b, delta_affinity=delta_a, delta_trust=-1 if delta_a < 0 else 3, gossip=f"Council vote settled {conflict.title}"
                     )
             else:
                 delta = 4 if winner == "compromise" else -2
@@ -1331,10 +1750,14 @@ def execute_conflict_lobbying_or_town_vote(
                 )
 
     # Update objectives & Holistic Emotion States for every villager (GOOD consequences for winners, BAD for losers!)
+    # v2.25 BUG-V224-01: Only shift Rowan ("player") relationships when Rowan convened the vote or actively lobbied;
+    # autonomous Steward-convened votes must NOT grant passive +100/+100 while Rowan is AFK.
+    player_involved_in_vote = convened_by_player or conflict.player_side in ("side_a", "side_b")
     for vid, v in villagers.items():
         v_choice = raw_vote_choice.get(vid, "compromise")
         if winner == "compromise":
-            adjust_relationship(relationships, "player", vid, delta_affinity=8, delta_trust=6, gossip=f"Convened fair vote on {conflict.title}")
+            if player_involved_in_vote:
+                adjust_relationship(relationships, "player", vid, delta_affinity=8, delta_trust=6, gossip=f"Convened fair vote on {conflict.title}")
             for w in v.wants:
                 w.satisfaction = clamp_need(w.satisfaction + 12)
                 if w.status == "FRUSTRATED" and w.satisfaction >= 50:
@@ -1344,20 +1767,22 @@ def execute_conflict_lobbying_or_town_vote(
             )
         elif v_choice == winner:
             # Winner: objective boost + proud/vindicated emotion + warm bond with player!
-            adjust_relationship(relationships, "player", vid, delta_affinity=10, delta_trust=7, gossip=f"Won Town Council vote on {conflict.title}")
+            if player_involved_in_vote:
+                adjust_relationship(relationships, "player", vid, delta_affinity=10, delta_trust=7, gossip=f"Won Town Council vote on {conflict.title}")
             for w in v.wants:
                 w.satisfaction = clamp_need(w.satisfaction + 25)
                 if w.satisfaction >= 85 and w.tier == "EMERGENT":
                     w.status = "SATISFIED"
                 elif w.status == "FRUSTRATED":
                     w.status = "ACTIVE"
-            v.needs.inspiration = clamp_need(v.needs.inspiration + 15)
+            v.needs.inspiration = clamp_need(v.needs.inspiration + 10)
             compute_holistic_emotion(
                 villager=v, conflicts=[conflict], relationships=relationships, recent_event_valence=38, llm_mood_hint="proud"
             )
         else:
             # Loser: objective frustration setback + bitter/resentful emotion + resentment toward player!
-            adjust_relationship(relationships, "player", vid, delta_affinity=-8, delta_trust=-6, gossip=f"Lost Town Council vote on {conflict.title}")
+            if player_involved_in_vote:
+                adjust_relationship(relationships, "player", vid, delta_affinity=-8, delta_trust=-6, gossip=f"Lost Town Council vote on {conflict.title}")
             for w in v.wants:
                 w.satisfaction = clamp_need(w.satisfaction - 22)
                 if w.satisfaction < 40:
@@ -1404,6 +1829,9 @@ def apply_daily_reputation_equilibrium(
             v.reputation = max(65, v.reputation - 2)
         if hostile_counts.get(vid, 0) >= 1:
             v.reputation = max(20, v.reputation - min(6, hostile_counts[vid] * 3))
+        elif v.reputation < 35:
+            # v2.27 REAL-V226-02: Gentle floor recovery (+1/day toward 35) when a villager has zero hostile edges
+            v.reputation = min(35, v.reputation + 1)
 
 
 _COALITION_NAMES: tuple[str, ...] = (
@@ -1411,6 +1839,72 @@ _COALITION_NAMES: tuple[str, ...] = (
     "Lantern & Hearth Compact",
     "Creekside Mutual Aid Circle",
 )
+
+
+def maybe_dissolve_broken_alliances(
+    *,
+    villagers: dict[str, VillagerState],
+    relationships: list[RelationshipEdge],
+    alliances: list[AlliancePact],
+    bulletin_board: list[BulletinPost],
+    day: int,
+    game_minute: int = 0,
+) -> list[AlliancePact]:
+    """v2.25 BUG-V224-04: Dissolve any AlliancePact whose members have turned hostile or lost trust."""
+    if not alliances:
+        return []
+    dissolved: list[AlliancePact] = []
+    remaining: list[AlliancePact] = []
+    for pact in alliances:
+        members = [m for m in pact.member_ids if m in villagers]
+        broken_pair: tuple[str, str, int, int] | None = None
+        for i in range(len(members)):
+            for j in range(i + 1, len(members)):
+                a, b = members[i], members[j]
+                aff_ab = lookup_directed_affinity(relationships, a, b)
+                aff_ba = lookup_directed_affinity(relationships, b, a)
+                aff_avg = _affinity_between(relationships, a, b)
+                trust_ab = lookup_directed_trust(relationships, a, b)
+                trust_ba = lookup_directed_trust(relationships, b, a)
+                min_aff = min(aff_ab, aff_ba, aff_avg)
+                min_trust = min(trust_ab, trust_ba)
+                if min_aff <= -20 or min_trust <= 20:
+                    broken_pair = (a, b, min_aff, min_trust)
+                    break
+            if broken_pair is not None:
+                break
+        if broken_pair is None and len(members) >= 2:
+            remaining.append(pact)
+            continue
+        dissolved.append(pact)
+        if broken_pair is not None:
+            a, b, min_aff, min_trust = broken_pair
+            na = villagers[a].name
+            nb = villagers[b].name
+            bulletin_board.append(
+                BulletinPost(
+                    postId=_uid(f"post-ally-break-d{day}"),
+                    author="Willowbrook Civic Council",
+                    title=truncate_clean(f"💔 Pact Dissolved: {pact.name}", 80),
+                    body=truncate_clean(
+                        f"{na} and {nb} have formally ended the {pact.name} after bitter fallout "
+                        f"(affinity {min_aff:+d}, trust {min_trust}). Coalition discounts & voting blocs are over.",
+                        280,
+                    ),
+                    zoneId=ZoneId.TOWN_SQUARE,
+                    day=day,
+                    gameMinute=game_minute,
+                    readBy=list(members),
+                )
+            )
+            note = f"{pact.name} collapsed after fallout between {na} and {nb}!"
+            for mid in members:
+                villagers[mid].known_gossip = [*villagers[mid].known_gossip, note][-8:]
+    if dissolved:
+        alliances[:] = remaining
+        if len(bulletin_board) > 20:
+            del bulletin_board[:-20]
+    return dissolved
 
 
 def maybe_form_village_alliances(
@@ -1467,7 +1961,11 @@ def maybe_form_village_alliances(
             members.append(vid)
             break
 
-    pact_name = _COALITION_NAMES[len(alliances) % len(_COALITION_NAMES)]
+    used_names = {p.name for p in alliances}
+    pact_name = next(
+        (nm for nm in _COALITION_NAMES if nm not in used_names),
+        f"Willowbrook Compact #{len(alliances) + 1}",
+    )
     pact = AlliancePact(
         allianceId=_uid(f"ally-d{day}"),
         name=pact_name,
@@ -1508,11 +2006,11 @@ def are_coalition_allies(alliances: list[AlliancePact], a: str, b: str) -> bool:
 # =============================================================================
 
 _STEWARD_POLICY_BY_VILLAGER: dict[str, tuple[Literal["FAIR_TRADE_REBATE", "HARVEST_FESTIVAL_SPIRIT", "ARTISAN_APPRENTICE_GRANT"], str, str]] = {
-    "clara-baker": ("HARVEST_FESTIVAL_SPIRIT", "Warm Hearth & Festival Charter", "+6 village inspiration & social cheer at gatherings"),
-    "nora-innkeeper": ("HARVEST_FESTIVAL_SPIRIT", "Lantern Hospitality Accord", "+6 village inspiration & social cheer at gatherings"),
+    "clara-baker": ("HARVEST_FESTIVAL_SPIRIT", "Warm Hearth & Festival Charter", "+5 village inspiration & social cheer at gatherings"),
+    "nora-innkeeper": ("HARVEST_FESTIVAL_SPIRIT", "Lantern Hospitality Accord", "+5 village inspiration & social cheer at gatherings"),
     "tariq-farmer": ("FAIR_TRADE_REBATE", "Fair Harvest Market Charter", "Balanced seasonal produce supply & fair square pricing"),
     "mateo-fisher": ("FAIR_TRADE_REBATE", "Creek & Market Fair-Trade Charter", "Balanced seasonal river & square trade harmony"),
-    "mei-herbalist": ("HARVEST_FESTIVAL_SPIRIT", "Apothecary Wellness Charter", "+6 village calm, social warmth & herbal cheer"),
+    "mei-herbalist": ("HARVEST_FESTIVAL_SPIRIT", "Apothecary Wellness Charter", "+5 village calm, social warmth & herbal cheer"),
     "owen-librarian": ("ARTISAN_APPRENTICE_GRANT", "Guild Archive & Mastery Grant", "+1 bonus craft XP on every completed artisan sale"),
     "bram-blacksmith": ("ARTISAN_APPRENTICE_GRANT", "Master Forge & Craft Grant", "+1 bonus craft XP on every completed artisan sale"),
     "darius-carpenter": ("ARTISAN_APPRENTICE_GRANT", "Timber Guild Apprenticeship Grant", "+1 bonus craft XP on every completed artisan sale"),
@@ -1531,6 +2029,7 @@ def run_village_steward_election(
     day: int,
     game_minute: int,
     endorsed_candidate_id: str | None = None,
+    player_reputation: int = 50,
 ) -> StewardTerm:
     """v2.11 FEAT-V211-1: Hold a coalition-aware 10-villager election among top 3 high-reputation candidates."""
     ranked = sorted(
@@ -1554,7 +2053,9 @@ def run_village_steward_election(
             if are_coalition_allies(alliances, vid, cid):
                 score += 25
             if endorsed_candidate_id == cid and lookup_directed_trust(relationships, vid, "player") >= 40:
-                score += 20
+                # v2.26 (4A): Scale endorsement sway by Rowan's credibility tier (+10 Low / +20 Steady / +30 Trusted)
+                endorse_bonus = 30 if player_reputation >= 75 else (20 if player_reputation >= 45 else 10)
+                score += endorse_bonus
             if score > best_score:
                 best_score = score
                 best_cid = cid
@@ -1566,7 +2067,9 @@ def run_village_steward_election(
         winner_id,
         ("ARTISAN_APPRENTICE_GRANT", "Willowbrook Guild Grant", "+1 bonus craft XP on artisan sales"),
     )
-    winner.reputation = clamp_need(winner.reputation + 8)
+    # v2.27 REAL-V226-02: Cap civic award reputation bonus at 85 so repeat winners don't lock out the ballot forever
+    if winner.reputation < 85:
+        winner.reputation = min(85, winner.reputation + 8)
     apply_valence_boost(winner, 24)
     if winner.needs.hunger > 20 and winner.needs.energy > 20 and winner.emotion_valence >= 10:
         winner.mood = "proud"
@@ -1669,6 +2172,7 @@ def maybe_run_autonomous_town_vote(
         day=day,
         game_minute=game_minute,
         alliances=alliances,
+        convened_by_player=False,
     )
     # Rowan did not trigger this vote; do not mark Rowan as mediator
     target.player_side = None

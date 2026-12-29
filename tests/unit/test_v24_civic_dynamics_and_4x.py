@@ -117,7 +117,7 @@ def test_holistic_emotion_engine_prevents_always_happy_villagers() -> None:
         llm_mood_hint="happy",
     )
     assert mood2 in ("angry", "defiant", "bitter")
-    assert val2 <= -30
+    assert val2 <= -28  # v2.31: near_hostile + OPEN_CONFLICT cap softened from -35 to -28
     assert any("OPEN CONFLICT" in d for d in drivers2)
 
 

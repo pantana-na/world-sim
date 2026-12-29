@@ -6,6 +6,7 @@ import re
 import uuid
 from collections import Counter
 from datetime import UTC, datetime
+from typing import Any
 
 from world_sim.models import (
     ActivityType,
@@ -150,7 +151,8 @@ DEFAULT_VILLAGER_NAMES: dict[str, str] = {
 _TOPIC_STOPWORDS: frozenset[str] = frozenset(
     {
         "about", "after", "again", "always", "around", "before", "being", "clara", "bram", "owen",
-        "tariq", "nora", "could", "doing", "every", "first", "found", "going", "good", "great",
+        "tariq", "nora", "darius", "elena", "mateo", "priya", "rowan", "could", "doing", "every",
+        "first", "found", "going", "good", "great",
         "have", "hello", "here", "just", "know", "like", "little", "looks", "make", "might",
         "morning", "much", "need", "neighbor", "never", "nice", "nothing", "other", "over",
         "people", "really", "right", "should", "since", "some", "something", "still", "sure",
@@ -213,14 +215,16 @@ def pick_freshness_hook(
     quests: list[VillageQuest],
     turn_seed: int,
     current_day: int | None = None,
+    exclude_hook: str | None = None,
 ) -> str:
     """Select a grounded, rotating conversation curiosity hook from live Willowbrook state."""
     hooks: list[str] = []
     for evt in active_events:
         if evt.active:
-            hooks.append(f"React to the live event '{evt.title}' at {ZONE_BY_ID[evt.zone_id].name}: {evt.description}")
-    if weather.condition != WeatherType.SUNNY:
-        hooks.append(f"Mention the current {weather.condition.value.lower()} weather ({weather.temperature_c}C).")
+            hooks.append(f"React to the live event '{evt.title}' at {ZONE_BY_ID[evt.zone_id].name}: {truncate_clean(evt.description, 100)}")
+    # v2.31: Only surface weather hooks during active THUNDERSTORM (matches dialogue prompt rule).
+    if weather.condition == WeatherType.THUNDERSTORM:
+        hooks.append(f"Mention the disruptive thunderstorm ({weather.temperature_c}C).")
     for belief in villager.beliefs[-3:]:
         status = "debunked" if belief.debunked else ("verified" if belief.verified else "unverified rumor")
         hooks.append(f"Ask about or react to this {status}: '{belief.claim}' (from {friendly_entity_name(belief.source)}).")
@@ -231,7 +235,7 @@ def pick_freshness_hook(
     )
     if fresh_bulletins:
         latest = fresh_bulletins[-1]
-        hooks.append(f"Bring up the Town Square bulletin '{latest.title}': {latest.body[:90]}")
+        hooks.append(f"Bring up the Town Square bulletin '{latest.title}': {truncate_clean(latest.body, 90)}")
     open_q = [q for q in quests if q.status in ("OPEN", "ACTIVE")]
     if open_q:
         q = open_q[turn_seed % len(open_q)]
@@ -242,6 +246,10 @@ def pick_freshness_hook(
         hooks.append(f"Mention your current craft stock ({qty} {ITEM_BY_ID[sig].name}) or offer a trade.")
     if not hooks:
         return "Share a fresh observation about your craft, the village quarter, or a neighbor's plans."
+    if exclude_hook and len(hooks) > 1:
+        filtered = [h for h in hooks if h != exclude_hook]
+        if filtered:
+            hooks = filtered
     return hooks[turn_seed % len(hooks)]
 
 
@@ -326,11 +334,42 @@ def upsert_villager_belief(
     return created, debunked_source
 
 
+CRAFT_INPUT_RECIPES: dict[str, tuple[str, ...]] = {
+    # v2.29/v2.30: Soft-required inputs using existing 10 items. Consuming 1 listed input upgrades base 1 -> 2 output.
+    # Rebalanced in v2.30 so end-of-chain crafts (linen_cloaks, glazed_lanterns, starlight_almanac) have real upstream demand.
+    "tariq-farmer": ("iron_hinges", "linen_cloaks"),
+    "mateo-fisher": ("oak_planks",),
+    "clara-baker": ("wild_berries", "oak_planks", "glazed_lanterns"),
+    "nora-innkeeper": ("river_trout", "wild_berries", "starlight_almanac"),
+    "bram-blacksmith": ("oak_planks", "glazed_lanterns"),
+    "darius-carpenter": ("iron_hinges",),
+    "elena-tailor": ("chamomile_tea", "glazed_lanterns"),
+    "priya-potter": ("oak_planks", "iron_hinges"),
+    "mei-herbalist": ("wild_berries", "starlight_almanac"),
+    "owen-librarian": ("linen_cloaks", "glazed_lanterns"),
+}
+
+PRIMARY_EXTRACTOR_IDS: frozenset[str] = frozenset({"tariq-farmer", "mateo-fisher"})
+SHOP_REPAIR_ITEMS: tuple[str, ...] = ("oak_planks", "iron_hinges", "glazed_lanterns")
+
+
 def produce_villager_work_item(
     villager: VillagerState,
     weather_condition: WeatherType | None = None,
+    *,
+    day: int | None = None,
+    save_roll: int | None = None,
+    meta_out: dict[str, Any] | None = None,
 ) -> str | None:
-    """Craft/harvest 1 unit (+1 weather-driven bonus when stock <= 4) during WORKING blocks (bounded <= 8)."""
+    """Craft/harvest 1 base unit (+1 with soft-required input or primary-extractor weather bonus), bounded <= 8.
+
+    v2.29 rules:
+    - Always produces at least 1 unit without inputs (zero embargo deadlocks).
+    - If `shop_condition < 50`, output is capped at base 1 (degraded workshop) until repaired.
+    - Otherwise, consuming 1 listed craft input yields +1 bonus output (2 total); `GRANDMASTER` artisans
+      have a deterministic 25% input-save efficiency chance (`(day + craft_xp + cur_qty) % 4 == 0` unless `save_roll` given).
+    - Primary extractors (Tariq, Mateo) also receive +1 on favorable weather when stock <= 4 if no input was used.
+    """
     if villager.activity != ActivityType.WORKING or villager.current_zone != villager.work_zone:
         return None
     item_id = VILLAGER_SIGNATURE_ITEM.get(villager.id)
@@ -339,22 +378,51 @@ def produce_villager_work_item(
     cur_qty = villager.inventory.get(item_id, 0)
     if cur_qty >= MAX_VILLAGER_ITEM_STOCK:
         return None
+
     bonus = 0
-    if cur_qty <= 4 and weather_condition is not None:
-        if weather_condition in (WeatherType.SUNNY, WeatherType.BREEZY) and villager.id in (
-            "tariq-farmer",
-            "mateo-fisher",
-            "mei-herbalist",
-        ):
+    consumed_input: str | None = None
+    saved_input = False
+    shop_degraded = villager.shop_condition < 50
+
+    if not shop_degraded and cur_qty <= MAX_VILLAGER_ITEM_STOCK - 2:
+        recipe = CRAFT_INPUT_RECIPES.get(villager.id, ())
+        held_inputs = [inp for inp in recipe if villager.inventory.get(inp, 0) >= 1]
+        if held_inputs:
+            # v2.30: Consume the highest-held recipe input (rotating ties deterministically) to clear gluts naturally.
+            rot = ((day or 1) + villager.craft_xp) % len(held_inputs)
+            rotated = [*held_inputs[rot:], *held_inputs[:rot]]
+            inp = max(rotated, key=lambda x: villager.inventory.get(x, 0))
+            roll = ((day or 1) + villager.craft_xp + cur_qty) if save_roll is None else save_roll
+            if villager.craft_mastery_tier == "GRANDMASTER" and (roll % 4) == 0:
+                saved_input = True
+            else:
+                villager.inventory[inp] -= 1
+                if villager.inventory[inp] <= 0:
+                    del villager.inventory[inp]
+                consumed_input = inp
             bonus = 1
-        elif weather_condition in (WeatherType.RAIN, WeatherType.THUNDERSTORM) and villager.id in (
-            "bram-blacksmith",
-            "darius-carpenter",
-            "elena-tailor",
-            "priya-potter",
-        ):
+
+    if not shop_degraded and bonus == 0 and cur_qty <= 4 and weather_condition is not None:
+        if weather_condition in (WeatherType.SUNNY, WeatherType.BREEZY) and villager.id == "tariq-farmer":
             bonus = 1
-    villager.inventory[item_id] = min(MAX_VILLAGER_ITEM_STOCK, cur_qty + 1 + bonus)
+        elif weather_condition in (WeatherType.BREEZY, WeatherType.RAIN, WeatherType.FOG) and villager.id == "mateo-fisher":
+            bonus = 1
+
+    produced_qty = min(MAX_VILLAGER_ITEM_STOCK, cur_qty + 1 + bonus) - cur_qty
+    villager.inventory[item_id] = cur_qty + produced_qty
+    if day is not None and day > 0:
+        villager.last_crafted_day = day
+    if meta_out is not None:
+        meta_out.update(
+            {
+                "itemId": item_id,
+                "quantity": produced_qty,
+                "usedInput": consumed_input is not None or saved_input,
+                "consumedInput": consumed_input,
+                "savedInput": saved_input,
+                "shopDegraded": shop_degraded,
+            }
+        )
     return item_id
 
 
@@ -704,6 +772,7 @@ def adjust_relationship(
     delta_affinity: int,
     delta_trust: int,
     gossip: str | None = None,
+    count_interaction: bool = True,
 ) -> RelationshipEdge:
     """Update or create the canonical relationship edge symmetrically between `a` and `b`."""
     if a == b:
@@ -728,7 +797,8 @@ def adjust_relationship(
             edge.forward_grudge_hidden = False
             edge.reverse_grudge_hidden = False
             _sync_edge_summary(edge)
-            edge.interactions += 1
+            if count_interaction:
+                edge.interactions += 1
             if gossip:
                 edge.last_gossip = gossip[:200]
             return edge
@@ -742,7 +812,7 @@ def adjust_relationship(
         trust=new_trust,
         label=relationship_label(new_aff),
         hostilityTier=hostility_tier_for_affinity(new_aff),  # type: ignore[arg-type]
-        interactions=1,
+        interactions=1 if count_interaction else 0,
         lastGossip=gossip[:200] if gossip else None,
     )
     edges.append(created)
@@ -802,13 +872,17 @@ def create_initial_bulletin() -> list[BulletinPost]:
     ]
 
 
-def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
-    """Deterministically update villager needs with realistic v2.2 circadian physiology, clamped to [0, 100].
+def tick_villager_needs(villager: VillagerState, minutes_delta: int, *, tick_index: int = 0) -> None:
+    """Deterministically update villager needs with realistic v2.2/v2.26 circadian physiology, clamped to [0, 100].
 
-    - SLEEPING restores energy cleanly to 100 while flooring hunger >= 45 so nobody wakes starving.
+    - SLEEPING restores energy cleanly to 100, floors hunger >= 45, gently refreshes inspiration toward 30,
+      and softly drifts social toward 45 so villagers don't stay permanently pinned at 100.
     - EATING restores hunger rapidly (+14/step) & gently recovers energy.
-    - WORKING drains energy & hunger naturally across an 18h day (~25-40 energy by bedtime) and drains social.
-    - SOCIALIZING restores social & inspiration; REFLECTING restores inspiration & calm energy.
+    - WORKING drains energy & hunger naturally across an 18h day; with `step == 1` (8-min ticks), uses
+      `tick_index` modulo pacing so inspiration drains -1/3 ticks and social drains -1/2 ticks (no integer
+      floor collapse).
+    - SOCIALIZING restores social (+2/step) & inspiration (+1/2 ticks at `step == 1`, fixing `1 // 2 == 0`);
+      REFLECTING restores inspiration (+2/step) & calm energy.
     """
     if minutes_delta <= 0:
         return
@@ -818,6 +892,14 @@ def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
         n.energy = clamp_need(n.energy + step * 3)
         if n.hunger > SLEEP_HUNGER_FLOOR:
             n.hunger = max(SLEEP_HUNGER_FLOOR, n.hunger - max(1, step // 4))
+        # v2.26 BUG-V225-01 / REAL-V225-01: Gently refresh inspiration toward 30 during sleep &
+        # drift social softly toward 45 so villagers don't stay pinned at I=0 or S=100 overnight.
+        if n.inspiration < 30:
+            insp_rest = 1 if (step == 1 and tick_index % 4 == 0) else (step // 4)
+            n.inspiration = min(30, n.inspiration + insp_rest)
+        if n.social > 45:
+            soc_drift = 1 if (step == 1 and tick_index % 6 == 0) else (step // 6)
+            n.social = max(45, n.social - soc_drift)
     elif villager.activity == ActivityType.EATING:
         # v2.14/v2.15: Tiered EATING recovery so wealth visibly affects nourishment (+14 full / +8 modest / +4 broke).
         has_food = any(
@@ -836,19 +918,26 @@ def tick_villager_needs(villager: VillagerState, minutes_delta: int) -> None:
         n.hunger = clamp_need(n.hunger + step * h_rate)
         n.energy = clamp_need(n.energy + step * e_rate)
     elif villager.activity == ActivityType.SOCIALIZING:
-        n.social = clamp_need(n.social + step * 4)
-        n.inspiration = clamp_need(n.inspiration + max(1, step))
+        n.social = clamp_need(n.social + max(1, step * 2))
+        insp_gain = (1 if tick_index % 3 == 0 else 0) if step == 1 else max(1, step // 3)
+        n.inspiration = clamp_need(n.inspiration + insp_gain)
         n.energy = clamp_need(n.energy - max(1, step // 3))
         n.hunger = clamp_need(n.hunger - (step // 4))
     elif villager.activity == ActivityType.REFLECTING:
-        n.inspiration = clamp_need(n.inspiration + step * 3)
+        n.inspiration = clamp_need(n.inspiration + max(1, step))
         n.energy = clamp_need(n.energy + max(1, step // 2))
         n.hunger = clamp_need(n.hunger - (step // 4))
     elif villager.activity == ActivityType.WORKING:
         n.energy = clamp_need(n.energy - max(1, (step + 1) // 2))
         n.hunger = clamp_need(n.hunger - max(1, step // 3))
-        n.social = clamp_need(n.social - max(1, step // 3))
-        n.inspiration = clamp_need(n.inspiration - (step // 4))
+        soc_drain = (1 if tick_index % 2 == 0 else 0) if step == 1 else max(1, (step + 1) // 2)
+        insp_drain = (1 if tick_index % 2 == 0 else 0) if step == 1 else max(1, (step + 1) // 2)
+        n.social = clamp_need(n.social - soc_drain)
+        n.inspiration = clamp_need(n.inspiration - insp_drain)
+    elif villager.activity == ActivityType.SHOPPING:
+        n.energy = clamp_need(n.energy - max(1, step // 4))
+        n.hunger = clamp_need(n.hunger - (step // 4))
+        n.social = clamp_need(n.social + (1 if tick_index % 4 == 0 else 0))
     else:
         n.energy = clamp_need(n.energy - max(1, step // 4))
         n.hunger = clamp_need(n.hunger - (step // 4))
@@ -1174,6 +1263,8 @@ def build_chronicle_edition(
         summary=summary[:500],
         highlights=highlights[:6],
         weatherSummary=f"{dominant_condition.title()} ({dominant_temp}C)",
+        dialogueCount=dialogue_count,
+        style="STANDARD",
         createdAt=datetime.now(tz=UTC).isoformat(),
     )
 

@@ -91,8 +91,8 @@ def test_split_project_wages_conserve_gold_and_prevent_lead_builder_sink() -> No
 def test_traveling_caravan_factcheck_board_mastery_curve_and_centered_moods() -> None:
     _client, sim = _make_client()
 
-    # 1. Day 4 Traveling Merchant Caravan spawns once & lifts craft demand
-    d0 = sim.market.prices["glazed_lanterns"].recent_demand
+    # 1. Day 4 Traveling Merchant Caravan spawns once & lifts demand on its rotating boom items (v2.29)
+    before_demands = {iid: entry.recent_demand for iid, entry in sim.market.prices.items()}
     evt = maybe_spawn_traveling_caravan(
         market=sim.market,
         active_events=sim.active_events,
@@ -101,7 +101,8 @@ def test_traveling_caravan_factcheck_board_mastery_curve_and_centered_moods() ->
         game_minute=720,
     )
     assert evt is not None and "Caravan" in evt.title
-    assert sim.market.prices["glazed_lanterns"].recent_demand >= d0 + 2
+    assert len(sim.market.caravan_boom_items) == 2
+    assert all(sim.market.prices[iid].recent_demand >= before_demands[iid] + 2 for iid in sim.market.caravan_boom_items)
     assert (
         maybe_spawn_traveling_caravan(
             market=sim.market,

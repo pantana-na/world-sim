@@ -6,6 +6,7 @@ import json
 import logging
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
@@ -403,27 +404,44 @@ class FirestoreWorldRepository:
         return [AgentFeedbackItem.model_validate(d.to_dict()) for d in query.stream(timeout=FIRESTORE_TIMEOUT_SEC)]
 
     def _delete_refs_batched(self, refs: list[object]) -> None:
-        """Delete Firestore DocumentReferences in 400-doc WriteBatches (fixes BUG-RESET-500)."""
+        """Delete Firestore DocumentReferences in parallel 400-doc WriteBatches (v2.31: fast post-160d reset)."""
         if not refs:
             return
-        for i in range(0, len(refs), FIRESTORE_BATCH_LIMIT):
-            chunk = refs[i : i + FIRESTORE_BATCH_LIMIT]
+        batch_timeout = max(FIRESTORE_TIMEOUT_SEC, 25.0)
+        chunks = [refs[i : i + FIRESTORE_BATCH_LIMIT] for i in range(0, len(refs), FIRESTORE_BATCH_LIMIT)]
+
+        def _commit_chunk(chunk: list[object]) -> None:
             batch = self._client.batch()
             for ref in chunk:
                 batch.delete(ref)
-            batch.commit(timeout=FIRESTORE_TIMEOUT_SEC)
+            batch.commit(timeout=batch_timeout)
+
+        if len(chunks) == 1:
+            _commit_chunk(chunks[0])
+            return
+        with ThreadPoolExecutor(max_workers=min(6, len(chunks))) as pool:
+            for fut in [pool.submit(_commit_chunk, ch) for ch in chunks]:
+                fut.result()
 
     def clear_world(self, world_id: str) -> None:
         wdoc = self._world_doc(world_id)
+        stream_timeout = max(FIRESTORE_TIMEOUT_SEC, 30.0)
         refs_to_delete: list[object] = []
 
-        # Stream ID-only projections (`select([])`) and delete in chunked WriteBatches
-        for snap in wdoc.collection("dialogue").select([]).stream(timeout=FIRESTORE_TIMEOUT_SEC):
-            refs_to_delete.append(snap.reference)
-        for vdoc in wdoc.collection("villagers").list_documents():
-            for msnap in vdoc.collection("memories").select([]).stream(timeout=FIRESTORE_TIMEOUT_SEC):
-                refs_to_delete.append(msnap.reference)
-            refs_to_delete.append(vdoc)
+        # Stream ID-only projections (`select([])`) concurrently across dialogue + per-villager memories
+        def _collect_dialogue() -> list[object]:
+            return [snap.reference for snap in wdoc.collection("dialogue").select([]).stream(timeout=stream_timeout)]
+
+        def _collect_villager(vdoc: object) -> list[object]:
+            out = [msnap.reference for msnap in vdoc.collection("memories").select([]).stream(timeout=stream_timeout)]  # type: ignore[attr-defined]
+            out.append(vdoc)
+            return out
+
+        vdocs = list(wdoc.collection("villagers").list_documents())
+        with ThreadPoolExecutor(max_workers=min(8, max(2, len(vdocs) + 1))) as pool:
+            futs = [pool.submit(_collect_dialogue), *(pool.submit(_collect_villager, vd) for vd in vdocs)]
+            for fut in futs:
+                refs_to_delete.extend(fut.result())
         refs_to_delete.append(wdoc)
 
         self._delete_refs_batched(refs_to_delete)

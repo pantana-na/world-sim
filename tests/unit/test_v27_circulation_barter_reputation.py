@@ -30,7 +30,7 @@ def test_wholesale_artisan_orders_conserve_gold_and_revive_low_cash_artisans() -
     villagers["owen-librarian"].gold = 10
     villagers["owen-librarian"].inventory["starlight_almanac"] = 8
 
-    total_before = sum(v.gold for v in villagers.values())
+    total_before = sum(v.gold for v in villagers.values()) + market.treasury_gold
     notes = run_eatery_wholesale_orders(
         villagers=villagers,
         market=market,
@@ -39,7 +39,7 @@ def test_wholesale_artisan_orders_conserve_gold_and_revive_low_cash_artisans() -
         day=3,
         game_minute=720,
     )
-    total_after = sum(v.gold for v in villagers.values())
+    total_after = sum(v.gold for v in villagers.values()) + market.treasury_gold
     assert len(notes) >= 2
     assert total_before == total_after  # strict coin conservation!
     assert villagers["clara-baker"].gold < 350

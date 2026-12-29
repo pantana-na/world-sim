@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import struct
+import threading
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -19,8 +20,10 @@ DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts"
 DEFAULT_TTS_FALLBACK_MODEL = "gemini-3.8-flash-lite-tts"
 DEFAULT_TTS_LOCATION = "global"
 TTS_PCM_SAMPLE_RATE = 24000
-TTS_MAX_CACHE_ENTRIES = 64
+TTS_MAX_CACHE_ENTRIES = 128
 TTS_MAX_TEXT_CHARS = 400
+TTS_MAX_ATTEMPTS_PER_MODEL = 2
+TTS_CONCURRENCY_LIMIT = 6
 
 
 @dataclass(frozen=True)
@@ -111,6 +114,14 @@ VOICE_PROFILES: dict[str, VoiceProfile] = {
         voice_name="Enceladus",
         style_hint="easygoing, breezy river boatman male voice",
     ),
+    # v2.25: Dedicated 12th narrator voice for The Willowbrook Chronicle (tabloid morning edition)
+    "chronicle": VoiceProfile(
+        speaker_id="chronicle",
+        display_name="Willowbrook Tattler",
+        gender="female",
+        voice_name="Laomedeia",
+        style_hint="upbeat, playful, expressive village news narrator voice",
+    ),
 }
 
 
@@ -119,6 +130,8 @@ def resolve_voice_profile(speaker_id: str) -> VoiceProfile:
     key = (speaker_id or "player").strip().lower()
     if key in ("rowan", "visitor", "user", "me"):
         key = "player"
+    elif key in ("narrator", "news", "tattler", "newspaper", "town-crier"):
+        key = "chronicle"
     return VOICE_PROFILES.get(key, VOICE_PROFILES["player"])
 
 
@@ -186,6 +199,23 @@ class SynthesizedSpeech:
 SynthesizeFn = Callable[[str, str, str, str, str], bytes]
 
 
+_TTS_CLIENT_LOCK = threading.Lock()
+_TTS_CLIENTS: dict[tuple[str, str], Any] = {}
+
+
+def _get_vertex_tts_client(project: str, location: str) -> Any:
+    """Return a shared, thread-safe Vertex AI genai.Client (reuses HTTP pool, TLS & ADC tokens)."""
+    from google import genai
+
+    key = (project, location)
+    with _TTS_CLIENT_LOCK:
+        client = _TTS_CLIENTS.get(key)
+        if client is None:
+            client = genai.Client(vertexai=True, project=project, location=location)
+            _TTS_CLIENTS[key] = client
+        return client
+
+
 def _default_vertex_tts_call(
     project: str,
     location: str,
@@ -193,11 +223,10 @@ def _default_vertex_tts_call(
     voice_name: str,
     prompt_text: str,
 ) -> bytes:
-    """Call live Vertex AI Gemini TTS via google-genai SDK using Zero-Key ADC."""
-    from google import genai
+    """Call live Vertex AI Gemini TTS via google-genai SDK using Zero-Key ADC and pooled client."""
     from google.genai import types
 
-    client = genai.Client(vertexai=True, project=project, location=location)
+    client = _get_vertex_tts_client(project, location)
     resp = client.models.generate_content(
         model=model,
         contents=prompt_text,
@@ -241,8 +270,9 @@ class GeminiTtsService:
             fallback_model or os.getenv("GEMINI_TTS_FALLBACK_MODEL") or DEFAULT_TTS_FALLBACK_MODEL
         ).strip()
         self._synthesize_fn: SynthesizeFn = synthesize_fn or _default_vertex_tts_call
-        self._cache: OrderedDict[tuple[str, str, str], tuple[bytes, str]] = OrderedDict()
-        self._sem = asyncio.Semaphore(4)
+        self._cache: OrderedDict[tuple[str, str], tuple[bytes, str]] = OrderedDict()
+        self._sem = asyncio.Semaphore(TTS_CONCURRENCY_LIMIT)
+        self._max_attempts_per_model = TTS_MAX_ATTEMPTS_PER_MODEL
 
     async def synthesize(
         self,
@@ -263,8 +293,9 @@ class GeminiTtsService:
         safe_text = guard.sanitized_text
 
         profile = resolve_voice_profile(speaker_id)
-        mood_clean = (mood or "").strip().lower()[:24]
-        cache_key = (profile.speaker_id, mood_clean, safe_text)
+        # v2.24: Omit unused `mood` from cache key (pure verbatim text since BUG-TTS-01) to raise cache hits.
+        _ = mood
+        cache_key = (profile.speaker_id, safe_text)
         cached = self._cache.get(cache_key)
         if cached is not None:
             self._cache.move_to_end(cache_key)
@@ -294,35 +325,45 @@ class GeminiTtsService:
         last_err: Exception | None = None
         async with self._sem:
             for mdl in models_to_try:
-                try:
-                    wav_bytes = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            self._synthesize_fn,
-                            self.project,
-                            self.location,
+                for attempt in range(1, self._max_attempts_per_model + 1):
+                    try:
+                        wav_bytes = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                self._synthesize_fn,
+                                self.project,
+                                self.location,
+                                mdl,
+                                profile.voice_name,
+                                tts_prompt,
+                            ),
+                            timeout=22.0,
+                        )
+                        wav_bytes = wrap_pcm16_as_wav(wav_bytes)
+                        if len(wav_bytes) <= 44:
+                            raise RuntimeError(f"Empty WAV returned by {mdl}")
+                        self._cache[cache_key] = (wav_bytes, mdl)
+                        if len(self._cache) > TTS_MAX_CACHE_ENTRIES:
+                            self._cache.popitem(last=False)
+                        return SynthesizedSpeech(
+                            wav_bytes=wav_bytes,
+                            speaker_id=profile.speaker_id,
+                            display_name=profile.display_name,
+                            gender=profile.gender,
+                            voice_name=profile.voice_name,
+                            model=mdl,
+                            cache_hit=False,
+                        )
+                    except Exception as exc:
+                        last_err = exc
+                        logger.warning(
+                            "Gemini TTS model %s attempt %d/%d failed for %s: %s",
                             mdl,
-                            profile.voice_name,
-                            tts_prompt,
-                        ),
-                        timeout=25.0,
-                    )
-                    wav_bytes = wrap_pcm16_as_wav(wav_bytes)
-                    if len(wav_bytes) <= 44:
-                        raise RuntimeError(f"Empty WAV returned by {mdl}")
-                    self._cache[cache_key] = (wav_bytes, mdl)
-                    if len(self._cache) > TTS_MAX_CACHE_ENTRIES:
-                        self._cache.popitem(last=False)
-                    return SynthesizedSpeech(
-                        wav_bytes=wav_bytes,
-                        speaker_id=profile.speaker_id,
-                        display_name=profile.display_name,
-                        gender=profile.gender,
-                        voice_name=profile.voice_name,
-                        model=mdl,
-                        cache_hit=False,
-                    )
-                except Exception as exc:
-                    last_err = exc
-                    logger.warning("Gemini TTS model %s failed for %s: %s", mdl, profile.speaker_id, exc)
+                            attempt,
+                            self._max_attempts_per_model,
+                            profile.speaker_id,
+                            exc,
+                        )
+                        if attempt < self._max_attempts_per_model:
+                            await asyncio.sleep(0.35 * attempt)
 
         raise TtsUnavailableError(f"Gemini TTS unavailable across {models_to_try}: {last_err}") from last_err

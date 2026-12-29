@@ -200,8 +200,8 @@ def test_money_market_pricing_conservation_paid_meals_and_npc_friction() -> None
     assert berry_quote.current_price > berry_quote.base_price
     assert berry_quote.min_price <= berry_quote.current_price <= berry_quote.max_price
 
-    # Coin-settled NPC trade conserves total gold & items strictly
-    gold_before = clara.gold + tariq.gold
+    # Coin-settled NPC trade conserves total gold (incl. 5% sales tax transferred to Treasury in v2.29)
+    gold_before = clara.gold + tariq.gold + sim.market.treasury_gold
     msg, friction = maybe_npc_market_trade(
         v1=tariq,
         v2=clara,
@@ -212,7 +212,7 @@ def test_money_market_pricing_conservation_paid_meals_and_npc_friction() -> None
         game_minute=600,
     )
     assert msg is not None and friction is False
-    assert clara.gold + tariq.gold == gold_before
+    assert clara.gold + tariq.gold + sim.market.treasury_gold == gold_before
     assert clara.inventory.get("wild_berries", 0) == 1
     assert len(sim.market.trade_ledger) == 1
 
@@ -221,14 +221,14 @@ def test_money_market_pricing_conservation_paid_meals_and_npc_friction() -> None
     bram.inventory = {}
     bram.current_zone = ZoneId.INN
     bram.needs.hunger = 25
-    bram_g_before, nora_g_before = bram.gold, nora.gold
+    bram_g_before, nora_g_before, tr_before = bram.gold, nora.gold, sim.market.treasury_gold
     meal_note = settle_villager_meal(
         villager=bram, villagers=sim.villagers, market=sim.market, day=1, game_minute=720
     )
     assert meal_note is not None
     assert bram.gold < bram_g_before
     assert nora.gold > nora_g_before
-    assert bram.gold + nora.gold == bram_g_before + nora_g_before
+    assert bram.gold + nora.gold + sim.market.treasury_gold == bram_g_before + nora_g_before + tr_before
     assert bram.needs.hunger >= 65
 
     # Insufficient gold rejects trade cleanly without negative balances

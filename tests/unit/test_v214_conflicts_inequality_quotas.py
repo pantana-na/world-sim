@@ -218,10 +218,14 @@ def test_daily_upkeep_storm_shocks_and_overdue_loan_late_fee_conserve_gold() -> 
     vs = {v.id: v for v in create_initial_villagers()}
     before = sum(v.gold for v in vs.values())
     posts: list[BulletinPost] = []
+    # v2.29: Physical workshop & clothing wear (zero gold moved; storms knock workshops below 50% once worn)
+    for v in vs.values():
+        v.shop_condition = 60
     notes = apply_daily_upkeep_and_shocks(villagers=vs, weather_condition=WeatherType.THUNDERSTORM, day=4, bulletin_board=posts)
     assert sum(v.gold for v in vs.values()) == before
-    assert any("Storm damage" in n for n in notes)
-    assert any("Storm Damage Repairs" in p.title for p in posts)
+    assert all(v.shop_condition == 40 for v in vs.values())
+    assert any("wore down" in n for n in notes)
+    assert any("Storm Wear Alert" in p.title for p in posts)
 
     # Overdue loan (>= 3 days) adds +3g late fee and erodes trust/affinity
     owen = vs["owen-librarian"]
